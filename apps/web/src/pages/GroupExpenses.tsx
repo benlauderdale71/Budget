@@ -1,9 +1,10 @@
+import { useState } from "react";
 import { groupBalances, type GroupExpenseRecord } from "@budgetcents/domain/finance-expansion";
+import { api } from "../api.js";
 import { todayISO } from "../format.js";
-import { useSession } from "../session.js";
-import { Field, Money, Page } from "../ui.js";
-import { AmountField } from "./PlanningWorkspace.js";
-import { WorkspaceLibrary } from "./PlanningWorkspace.js";
+import { scoped, useSession } from "../session.js";
+import { ErrorNote, Field, Money, Page, useLoad } from "../ui.js";
+import { AmountField, WorkspaceLibrary } from "./PlanningWorkspace.js";
 
 type Expense = GroupExpenseRecord["expenses"][number];
 type Settlement = GroupExpenseRecord["settlements"][number];
@@ -11,9 +12,45 @@ const empty: GroupExpenseRecord = { kind: "group-expenses", people: [], expenses
 
 export function GroupExpenses() {
   const s = useSession();
-  return <Page title="Group expenses" lede="Split shared costs and record reimbursements after people pay. Each group is your private ledger in this workspace.">
-    <WorkspaceLibrary key={`${s.householdId}:${s.spaceId}`} kind="group-expenses" empty={empty} createTitle="Shared expenses" render={({ value, change }) => <GroupForm value={value} change={change} />} />
+  return <Page title="Group expenses" lede="Split costs, share an expense group with verified household members, and record reimbursements after people pay.">
+    <WorkspaceLibrary key={`${s.householdId}:${s.spaceId}`} kind="group-expenses" empty={empty} createTitle="Shared expenses" render={({ value, change, record }) => <>
+      {record?.owned && <GroupSharing key={record.id} recordId={record.id} />}
+      <GroupForm value={value} change={change} />
+    </>} />
   </Page>;
+}
+
+type PersonAccess = { id: string; name: string; eligibleToEdit: boolean; permission: "view" | "edit" | null };
+function GroupSharing({ recordId }: { recordId: string }) {
+  const s = useSession();
+  const url = scoped(s.householdId, `/planning-workspaces/${recordId}/group-access`, s.spaceId);
+  const [open, setOpen] = useState(false);
+  const [revision, setRevision] = useState(0);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const state = useLoad(() => open && !s.offline ? api<{ people: PersonAccess[] }>(url, { cache: "no-store" }) : Promise.resolve(undefined), [url, open, revision, s.offline]);
+  async function setPermission(userId: string, permission: string) {
+    setBusy(true); setError("");
+    try {
+      await api(url, { method: "POST", body: JSON.stringify({ userId, permission }) }, { queue: false });
+      setRevision((value) => value + 1);
+    } catch (caught) { setError(caught instanceof Error ? caught.message : "Could not change group access."); }
+    finally { setBusy(false); }
+  }
+  return <details className="card" onToggle={(event) => setOpen(event.currentTarget.open)}>
+    <summary>Share this group</summary>
+    <p>Choose which verified household members can view or edit this group. Permission applies to this group only.</p>
+    {error && <ErrorNote message={error} />}
+    {state.error && <ErrorNote message={state.error} onRetry={() => setRevision((value) => value + 1)} />}
+    {state.data?.people.length === 0 && <p>No other verified household members are available.</p>}
+    {state.data?.people.map((person) => <Field key={person.id} label={person.name}>
+      <select value={person.permission ?? "none"} disabled={busy || state.loading || s.offline} onChange={(event) => void setPermission(person.id, event.target.value)}>
+        <option value="none">No access</option><option value="view">Can view</option>
+        {(person.eligibleToEdit || person.permission === "edit") && <option value="edit" disabled={!person.eligibleToEdit}>Can edit</option>}
+      </select>
+    </Field>)}
+    <p>Record settlements after payment. Provider access is required for in-app payment collection.</p>
+  </details>;
 }
 
 function GroupForm({ value, change }: { value: GroupExpenseRecord; change: (next: GroupExpenseRecord) => void }) {

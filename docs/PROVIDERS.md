@@ -28,6 +28,14 @@ Enable background refresh on a connection to download posted history and referen
 
 The public SimpleFIN demo transport returned three accounts and 112 posted rows during this pass. It did not connect AmFirst or import personal data.
 
+## Amazon and Venmo statements
+
+For personal Amazon accounts, use the [Amazon data request](https://www.amazon.com/gp/privacycentral/dsar/preview.html) and upload the relevant order or refund CSV in **Amazon & Venmo matching**. Map a charge or item reference and optionally the order ID. For each group, select items with one currency and direction, review posted charge suggestions, and link the group when the totals balance. Save the record to see those details in Activity.
+
+**Provider needed for automatic Amazon Business retrieval.** The proposed option is the [Amazon Business Reconciliation API](https://docs.business.amazon.com/docs/reconciliation-api-overview). Use it only for authorized Amazon Business accounts after developer onboarding and approval for the relevant reporting roles. Keep the CSV workflow for personal accounts.
+
+Personal Venmo users can download an [account statement CSV](https://help.venmo.com/cs/articles/transaction-history-vhel281). **Provider needed for direct personal Venmo history.** Confirm that a proposed partner offers permissioned statement-level personal data, including notes and counterparties. [Braintree Venmo](https://developer.paypal.com/braintree/articles/guides/payment-methods/venmo) is a merchant checkout option.
+
 ## Prices, lots and retirement
 
 Set server-only `FINNHUB_API_KEY`. Investments can preview a USD stock/ETF quote and explicitly confirm its source/date. Confirmation changes investment valuation and potentially net worth; it does not post transactions or change cash/Ready to Assign. Stale/expired previews fail. Requests are rate limited across server processes. Delayed/stale dates stay visible. This is an on-request price client, not streaming or a brokerage connection.

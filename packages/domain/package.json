@@ -17,7 +17,8 @@
     "./finance-expansion": "./src/finance-expansion.ts",
     "./operations": "./src/operations.ts",
     "./lifetime-plan": "./src/lifetime-plan.ts",
-    "./currency-report": "./src/currency-report.ts"
+    "./currency-report": "./src/currency-report.ts",
+    "./amazon-matching": "./src/amazon-matching.ts"
   },
   "scripts": {
     "test": "vitest run",

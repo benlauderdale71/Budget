@@ -90,6 +90,20 @@ export function detailedSpending(input: EngineInput, filters: SpendingFilters) {
 }
 export type DetailedSpendingReport = ReturnType<typeof detailedSpending>;
 
+export const spendingLayouts = ["transactions", "categories", "merchants", "accounts", "daily", "monthly"] as const;
+export type SpendingLayout = typeof spendingLayouts[number];
+
+export function spendingFeedRows(report: DetailedSpendingReport, layout: SpendingLayout) {
+  if (layout === "transactions") {
+    const columns = ["Date", "Merchant", "Category", "Currency", "AmountMinor"];
+    return { columns, rows: report.lines.map((line) => ({ Date: line.date, Merchant: line.merchant, Category: line.category, Currency: report.currency, AmountMinor: line.amountMinor })) };
+  }
+  const columns = ["Label", "Currency", "GrossMinor", "RefundMinor", "NetMinor", "Transactions"];
+  const source = report[layout];
+  return { columns, rows: source.map((row) => ({ Label: "date" in row ? row.date : row.label, Currency: report.currency,
+    GrossMinor: row.grossMinor, RefundMinor: row.refundsMinor, NetMinor: row.netMinor, Transactions: row.count })) };
+}
+
 export interface AnnualSpendingRow {
   key: string; label: string; group?: string; grossMinor: number; refundsMinor: number;
   yearlyMinor: number; completeMonthAverageMinor: number | null; monthlyAverageMinor: number; monthlyMinor: number[]; count: number; merchantNames: string[];

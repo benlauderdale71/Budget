@@ -26,17 +26,17 @@ export function AmountField({ label, value, onValue, signed = false, currency }:
   }} onBlur={() => { setDraft(null); setError(""); }} />{error && <small role="status">{error} The previous valid value is kept.</small>}</Field>;
 }
 
-export function useWorkspaces(refreshHandoffs = false) {
+export function useWorkspaces(refreshShared = false) {
   const session = useSession();
   const [refresh, setRefresh] = useState(0);
   const url = scoped(session.householdId, "/planning-workspaces", session.spaceId);
   useEffect(() => {
-    if (!refreshHandoffs || session.offline) return;
+    if (!refreshShared || session.offline) return;
     const update = () => { if (!document.hidden) setRefresh((value) => value + 1); };
     const timer = window.setInterval(update, 15000);
     document.addEventListener("visibilitychange", update);
     return () => { window.clearInterval(timer); document.removeEventListener("visibilitychange", update); };
-  }, [refreshHandoffs, session.offline]);
+  }, [refreshShared, session.offline]);
   const state = useLoad(async () => ({ url, list: await api<WorkspaceList>(url, { cache: "no-store" }) }), [url, session.tick, session.incomingRevision, refresh, session.offline]);
   return { url, state, list: state.data?.url === url ? state.data.list : undefined };
 }
@@ -46,7 +46,7 @@ export function WorkspaceLibrary<T extends WorkspacePayload>({ kind, empty, crea
   render: (options: { value: T; change: (value: T) => void; record?: SavedWorkspace; list: WorkspaceList; busy: boolean }) => ReactNode;
 }) {
   const session = useSession();
-  const workspace = useWorkspaces(kind === "handoff");
+  const workspace = useWorkspaces(kind === "handoff" || kind === "group-expenses");
   const [selection, setSelection] = useState("");
   const [record, setRecord] = useState<SavedWorkspace>();
   const [title, setTitle] = useState(createTitle);
@@ -88,6 +88,8 @@ export function WorkspaceLibrary<T extends WorkspacePayload>({ kind, empty, crea
   if (!workspace.list) return workspace.state.error ? <ErrorNote message={workspace.state.error} onRetry={session.bump} /> : <Loading label="Opening workspace" />;
   const displayRecord = record?.owned ? record : current;
   const received = !!displayRecord && !displayRecord.owned;
+  const canEdit = !received || (kind === "group-expenses" && displayRecord.canEdit);
+  const groupChanged = kind === "group-expenses" && !!current && !!record && current.version > record.version;
   return <>
     <div className="card row">
       <Field label="Saved records"><select value={selection} disabled={busy} onChange={(event) => select(event.target.value)}>
@@ -95,13 +97,14 @@ export function WorkspaceLibrary<T extends WorkspacePayload>({ kind, empty, crea
         {record && !current ? <option value={record.id}>{record.title}</option> : null}
         {available.map((item) => <option key={item.id} value={item.id}>{item.title}{item.owned ? "" : " · Shared with you"}</option>)}
       </select></Field>
-      {received ? <strong>{displayRecord.title}</strong> : !receivedMissing ? <Field label="Record name"><input maxLength={150} value={title} disabled={busy} onChange={(event) => { setTitle(event.target.value); setDirty(true); }} /></Field> : null}
+      {received && !canEdit ? <strong>{displayRecord.title}</strong> : !receivedMissing ? <Field label="Record name"><input maxLength={150} value={title} disabled={busy} onChange={(event) => { setTitle(event.target.value); setDirty(true); }} /></Field> : null}
     </div>
-    {receivedMissing ? <Notice kind="bad">This handoff is unavailable. Reconnect or ask the owner to verify access.</Notice> : <fieldset className="workspace-editor" disabled={busy}>
-      {render({ value: received ? displayRecord.payload as T : value, change: (next) => { setValue(next); setDirty(true); setFeedback(""); }, record: displayRecord, list: workspace.list, busy })}
+    {groupChanged && canEdit && !receivedMissing && <Notice>There is a newer saved version of this group. <button className="btn-quiet" type="button" disabled={busy} onClick={() => select(selection)}>Load latest group</button></Notice>}
+    {receivedMissing ? <Notice kind="bad">This shared record is unavailable. Reconnect or ask the owner to verify access.</Notice> : <fieldset className="workspace-editor" disabled={busy || (kind === "group-expenses" && !canEdit)}>
+      {render({ value: received && !canEdit ? displayRecord.payload as T : value, change: (next) => { setValue(next); setDirty(true); setFeedback(""); }, record: displayRecord, list: workspace.list, busy })}
     </fieldset>}
-    {!received && !receivedMissing ? <div className="row workspace-save">
-      <button className="btn" type="button" disabled={busy || session.offline || !title.trim() || !dirty} onClick={save}>{kind === "handoff" && "recipientId" in value && value.recipientId ? "Save and share handoff" : "Save record"}</button>
+    {canEdit && !receivedMissing ? <div className="row workspace-save">
+      <button className="btn" type="button" disabled={busy || groupChanged || session.offline || !title.trim() || !dirty} onClick={save}>{kind === "handoff" && "recipientId" in value && value.recipientId ? "Save and share handoff" : "Save record"}</button>
       {record?.owned ? <button className="btn-quiet" type="button" disabled={busy || session.offline} onClick={remove}>Delete record</button> : null}
     </div> : null}
     {workspace.state.error && <ErrorNote message={workspace.state.error} onRetry={session.bump} />}

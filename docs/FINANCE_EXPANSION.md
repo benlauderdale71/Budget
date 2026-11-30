@@ -15,11 +15,11 @@ The numbering follows the 42-feature competitive review. “Implemented” means
 | 9 | Bill pay | Pending. Requires a payment partner, payee verification, settlement and retry handling, and payment activity audit. |
 | 10 | Envelope-enforced debit card | Pending. Requires an issuer and processor, real-time authorization, funding and fallback limits, and network settlement. |
 | 11 | Credit bureau monitoring | Pending. Requires a bureau or reseller contract, enrollment and identity consent, and report and alert delivery. |
-| 12 | Amazon purchase matching | Partial. Map user-supplied purchase and refund CSV columns and confirm suggested matches. Automatic data retrieval and many-to-many order and charge matching remain. |
-| 13 | Venmo enrichment | Partial. Import signed Venmo statement rows and see matched references and descriptions in the transaction editor. Direct sync remains. |
+| 12 | Amazon purchase matching | Implemented for user-supplied CSVs. Import items, orders and refunds, review exact single or split charge suggestions, and reconcile many-to-many groups. Provider needed for automatic Amazon Business retrieval. |
+| 13 | Venmo enrichment | Implemented for official statement CSVs. Attach sender, recipient, transfer type, note, masked funding or destination labels, and reported fees to verified Activity matches. Provider needed for direct personal-account sync. |
 | 14 | Apple Wallet | Pending. Requires approved FinanceKit entitlement, native iOS integration, Apple-device authorization, and ledger reconciliation. |
 | 15 | Expected refunds | Implemented. Track one return per ledger purchase, combine linked and explicitly selected posted refunds, and flag outstanding and overdue amounts. |
-| 16 | Group expenses and settlement | Partial. Private group books support equal, weighted, and exact splits, recorded reimbursements, and suggested settlements. Participant invitations, shared editing, and payment collection remain. |
+| 16 | Group expenses and settlement | Implemented for verified household members. Share a group with view or edit access, split expenses, suggest repayments, and record settlements. Provider needed for in-app collection. |
 | 17 | Consolidated multicurrency reporting | Implemented for posted cash flow and book balances in a space. Convert to the household currency using dated reference rates, show missing conversions, and export source and converted amounts. Market-valued consolidation is separate. |
 | 18 | Brokerage and trade imports | Partial. Preview and import brokerage position CSVs, optional dated prices and single lots, with atomic duplicate protection. Transaction-history and direct provider imports remain. |
 | 19 | Dividends and corporate actions | Pending. Apply verified events to holdings, cash, fractional shares, and cost basis with correction history. |
@@ -42,7 +42,7 @@ The numbering follows the 42-feature competitive review. “Implemented” means
 | 36 | Invoices and receivables | Partial. Save numbered invoices, download print-ready documents, record payments, and see balances and overdue amounts. Delivery, hosted checkout, and automatic payment matching remain. |
 | 37 | Rental operations | Implemented. Save property records, track leases and rent due, record rent, expenses and deposits, manage maintenance, and export annual rent rolls and cash statements. |
 | 38 | Mileage | Partial. Manual trip capture supports business and personal classification, miles or kilometers, a configurable rate, parking and tolls, and CSV export. Automatic trip detection remains. |
-| 39 | Spreadsheet feeds and custom reports | Partial. Save filtered reports with fixed or rolling dates, generate expiring report-only keys, and refresh the selected report in Excel through Power Query. Managed spreadsheet integrations and additional report families remain. |
+| 39 | Spreadsheet feeds and custom reports | Implemented. Save filter and date configurations with six detail or summary layouts, preview and export them, and refresh them in Excel or Google Sheets through expiring read-only report keys. Sheets can optionally refresh hourly. |
 | 40 | Public developer API and AI connectors | Partial. A versioned JSON/CSV endpoint can read a single opted-in saved spending report using a scoped, expiring, revocable key. Wider API coverage and AI connector authorization remain. |
 | 41 | Local-first and end-to-end encrypted sync | Pending. Requires a sync protocol, device keys, recovery and revocation design, and migration from existing server-side storage. |
 | 42 | Native Apple apps and widgets | Pending. Requires native Apple targets and signing, secure session storage, widgets, and device and distribution testing. |

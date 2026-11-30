@@ -2,6 +2,7 @@ import { addMonths, daysBetween, isIsoDate } from "./dates.js";
 import { divRoundHalfAway, minorFactor, multiplyDecimalByMinor } from "./money.js";
 import { spendingContributions } from "./reports.js";
 import type { EngineInput } from "./types.js";
+import type { ChargeGroup } from "./amazon-matching.js";
 
 export type TaxRecord = {
   kind: "tax-mapping";
@@ -107,10 +108,18 @@ export function rentalRecordError(value: RentalRecord, today: string) {
 export type CommerceRecord = {
   kind: "commerce";
   provider: "amazon" | "venmo";
-  rows: Array<{ key: string; reference: string; date: string; currency: string; amountMinor: number; description: string; transactionId: string }>;
+  rows: Array<{ key: string; reference: string; orderId?: string; date: string; currency: string; amountMinor: number; description: string; transactionId: string; venmo?: VenmoDetails }>;
+  groups?: ChargeGroup[];
 };
 
+type VenmoDetails = { from?: string; to?: string; type?: string; fundingSource?: string; destination?: string; feeMinor?: number };
+type CommerceColumn = "reference" | "date" | "amount" | "currency" | "description" | "status" | "orderId" | "from" | "to" | "type" | "fundingSource" | "destination" | "fee";
+export type CommerceColumns = Record<"reference" | "date" | "amount" | "currency" | "description" | "status", number> & Partial<Record<CommerceColumn, number>>;
 export type MatchableTransaction = { id: string; date: string; currency: string; amountMinor: number; payee: string };
+
+export function commerceReference(row: Pick<CommerceRecord["rows"][number], "reference" | "orderId" | "amountMinor">, provider: CommerceRecord["provider"]) {
+  return provider === "amazon" ? JSON.stringify([row.orderId === row.reference ? "" : row.orderId ?? "", row.reference, Math.sign(row.amountMinor)]) : row.reference;
+}
 
 export type WalletBook = { kind: "wallet-book"; wallets: Array<{ key: string; label: string; chain: "bitcoin" | "solana"; address: string }> };
 export type FundReview = { kind: "fund-review"; assessments: Array<{ key: string; holdingId: string; expenseBps: number | null; stressBps: number | null; source: string }> };
@@ -162,34 +171,58 @@ export function formatChainUnits(raw: string, decimals: number) {
   return `${value < 0n ? "-" : ""}${absolute / factor}${fraction ? `.${fraction}` : ""}`;
 }
 
-export function commerceCsvRows(rows: string[][], columns: { reference: number; date: number; amount: number; currency: number; description: number; status: number }, provider: CommerceRecord["provider"], currency: string) {
+function statementNumber(value: string, currency: string) {
+  const number = value.trim().replace(/[\s,$£€]/g, "").replace(/^\((.+)\)$/, "-$1").replace(/^\+/, "");
+  if (!/^-?\d+(\.\d+)?$/.test(number)) throw new Error("Use a decimal amount.");
+  const parsed = multiplyDecimalByMinor(number, minorFactor(currency));
+  if (!Number.isSafeInteger(parsed) || Math.abs(parsed) > 1e13) throw new Error("Enter an amount in range.");
+  return parsed;
+}
+
+export function maskPaymentReference(value: string) {
+  return value.replace(/\d(?:[ -]?\d){7,}/g, (match) => `•••• ${match.replace(/\D/g, "").slice(-4)}`);
+}
+
+export function commerceCsvRows(rows: string[][], columns: CommerceColumns, provider: CommerceRecord["provider"], currency: string, positiveRefunds = false) {
   const output: CommerceRecord["rows"] = [];
   const references = new Set<string>();
   const errors: Array<{ row: number; message: string }> = [];
   let ignored = 0;
   let duplicate = 0;
   for (const [index, row] of rows.entries()) {
-    const reference = row[columns.reference]?.trim();
+    const cell = (key: CommerceColumn) => row[columns[key] ?? -1]?.trim() || "";
+    const reference = cell("reference");
     if (!reference) { ignored++; continue; }
     try {
-      const status = row[columns.status]?.trim().toLowerCase();
-      if (status && !["complete", "completed", "posted", "shipped", "delivered", "settled"].includes(status)) { ignored++; continue; }
-      const dayText = row[columns.date]?.trim() ?? "";
+      const status = cell("status").toLowerCase();
+      if (status && !["complete", "completed", "posted", "shipped", "delivered", "settled", "fulfilled", "refunded", "closed"].includes(status)) { ignored++; continue; }
+      const dayText = cell("date");
       const iso = dayText.match(/^\d{4}-\d{2}-\d{2}(?=$|[T ])/);
       const us = dayText.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})(?=$| )/);
       const date = iso?.[0] ?? (us ? `${us[3]}-${us[1].padStart(2, "0")}-${us[2].padStart(2, "0")}` : "");
       if (!isIsoDate(date)) throw new Error("Use an ISO or U.S. date.");
-      const unit = (row[columns.currency]?.trim() || currency).toUpperCase();
+      const unit = (cell("currency") || currency).toUpperCase();
       if (!/^[A-Z]{3}$/.test(unit)) throw new Error("Use a three-letter currency.");
-      const number = (row[columns.amount] ?? "").trim().replace(/[\s,$£€]/g, "").replace(/^\((.+)\)$/, "-$1").replace(/^\+/, "");
-      if (!/^-?\d+(\.\d+)?$/.test(number)) throw new Error("Use a decimal amount.");
-      const parsed = multiplyDecimalByMinor(number, minorFactor(unit));
-      if (!Number.isSafeInteger(parsed) || Math.abs(parsed) > 1e13 || parsed === 0) throw new Error("Enter a nonzero amount in range.");
-      const amountMinor = provider === "amazon" ? -parsed : parsed;
+      const parsed = statementNumber(cell("amount"), unit);
+      if (!parsed) throw new Error("Enter a nonzero amount.");
+      const amountMinor = provider === "amazon" ? positiveRefunds ? Math.abs(parsed) : -parsed : parsed;
       if (reference.length > 150) throw new Error("Shorten the source reference.");
-      if (references.has(reference)) { duplicate++; continue; }
-      references.add(reference);
-      output.push({ key: `row-${index + 1}`, reference, date, currency: unit, amountMinor, description: (row[columns.description] ?? "").trim().slice(0, 500), transactionId: "" });
+      const orderId = provider === "amazon" ? cell("orderId") || undefined : undefined;
+      if (orderId && orderId.length > 150) throw new Error("Shorten the order ID.");
+      const identity = commerceReference({ reference, orderId, amountMinor }, provider);
+      if (references.has(identity)) { duplicate++; continue; }
+      const details: VenmoDetails = {};
+      if (provider === "venmo") {
+        for (const key of ["from", "to", "type", "fundingSource", "destination"] as const) {
+          const detail = cell(key);
+          if (detail) details[key] = (key === "fundingSource" || key === "destination" ? maskPaymentReference(detail) : detail).slice(0, 150);
+        }
+        const fee = cell("fee");
+        if (fee && !/^(?:[-—]|n\/?a)$/i.test(fee)) details.feeMinor = Math.abs(statementNumber(fee, unit));
+      }
+      references.add(identity);
+      output.push({ key: `row-${index + 1}`, reference, ...(orderId ? { orderId } : {}), date, currency: unit, amountMinor,
+        description: cell("description").slice(0, 500), transactionId: "", ...(Object.keys(details).length ? { venmo: details } : {}) });
     } catch (error) { errors.push({ row: index + 1, message: error instanceof Error ? error.message : "Invalid row." }); }
   }
   return { output, errors, ignored, duplicate };
@@ -200,6 +233,6 @@ export function commerceCandidates(row: CommerceRecord["rows"][number], provider
   return ledger.flatMap((txn) => {
     if (txn.amountMinor !== row.amountMinor || txn.currency !== row.currency) return [];
     const distance = Math.abs(daysBetween(row.date, txn.date));
-    return distance <= 10 ? [{ ...txn, distance, merchantMatch: merchant.test(txn.payee) }] : [];
+    return distance <= 10 ? [{ id: txn.id, date: txn.date, amountMinor: txn.amountMinor, currency: txn.currency, payee: txn.payee, distance, merchantMatch: merchant.test(txn.payee) }] : [];
   }).sort((a, b) => Number(b.merchantMatch) - Number(a.merchantMatch) || a.distance - b.distance || a.id.localeCompare(b.id)).slice(0, 10);
 }

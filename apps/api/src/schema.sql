@@ -1187,6 +1187,17 @@ CREATE TABLE IF NOT EXISTS planning_workspaces (
 );
 CREATE INDEX IF NOT EXISTS planning_workspaces_owner ON planning_workspaces(household_id,space_id,owner_user_id);
 CREATE INDEX IF NOT EXISTS planning_workspaces_recipient ON planning_workspaces(household_id,recipient_user_id,expires_on);
+CREATE TABLE IF NOT EXISTS group_expense_access (
+  record_id text NOT NULL REFERENCES planning_workspaces(id) ON DELETE CASCADE,
+  household_id text NOT NULL,
+  owner_user_id text NOT NULL,
+  member_user_id text NOT NULL,
+  permission text NOT NULL CHECK(permission IN ('view','edit')),
+  PRIMARY KEY(record_id,member_user_id),
+  FOREIGN KEY (household_id,owner_user_id) REFERENCES memberships(household_id,user_id) ON DELETE CASCADE,
+  FOREIGN KEY (household_id,member_user_id) REFERENCES memberships(household_id,user_id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS group_expense_access_member ON group_expense_access(household_id,member_user_id);
 CREATE TABLE IF NOT EXISTS report_read_tokens (
   id text PRIMARY KEY,
   record_id text NOT NULL REFERENCES planning_workspaces(id) ON DELETE CASCADE,

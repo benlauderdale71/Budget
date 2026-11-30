@@ -2,17 +2,18 @@ import type { Context, Hono } from "hono";
 import { randomBytes } from "node:crypto";
 import { bodyLimit } from "hono/body-limit";
 import { z } from "zod";
-import { addDays, detailedSpending, displayBalance, incomeRows, isIsoDate, isLiability, isOnBudgetCash, localDate, multiplyDecimalByMinor, presetSpendingRange, spendingRangeError, spendingRows, toCsv, type WorkspacePayload, type WorkspaceRecord } from "@budgetcents/domain";
+import { addDays, detailedSpending, displayBalance, incomeRows, isIsoDate, isLiability, isOnBudgetCash, localDate, multiplyDecimalByMinor, presetSpendingRange, spendingFeedRows, spendingLayouts, spendingRangeError, spendingRows, toCsv, type WorkspacePayload, type WorkspaceRecord } from "@budgetcents/domain";
 import { id, nowIso, sha256 } from "./crypto.js";
 import type { Database } from "./db.js";
-import { ApiError, audit, guidanceFor, loadSpace, lockHousehold, requireMember, type Actor } from "./finance.js";
+import { ApiError, audit, canWrite, guidanceFor, loadSpace, lockHousehold, requireMember, type Actor, type Loaded } from "./finance.js";
 import { coverageFor } from "./household-tools.js";
 import { expectedIncomeEvents } from "./income.js";
 import { evidenceZip } from "./evidence-zip.js";
 import { findRecurringCharges, groupBalances, invoiceTotals, merchantKey, refundProgress } from "@budgetcents/domain/finance-expansion";
-import { commerceCandidates, isPublicWalletAddress, rentalRecordError, taxWorksheet } from "@budgetcents/domain/operations";
+import { commerceCandidates, commerceReference, isPublicWalletAddress, maskPaymentReference, rentalRecordError, taxWorksheet } from "@budgetcents/domain/operations";
 import { longPlanError } from "@budgetcents/domain/lifetime-plan";
 import { publicWallet, readWalletBalance } from "./wallet-balances.js";
+import { amazonChargeSuggestions, amazonGroupError } from "@budgetcents/domain/amazon-matching";
 
 const identifier = z.string().min(1).max(180);
 const label = z.string().trim().min(1).max(150);
@@ -32,8 +33,13 @@ const tasks = z.array(task).max(100).refine((values) => new Set(values.map((item
 const horizon = z.number().int().min(7).max(180);
 const rule = z.object({ id: identifier, defer: z.boolean(), feeMinor: money, annualRate: z.number().min(0).max(1000) });
 const uniqueRows = <T extends { key: string }>(values: T[]) => new Set(values.map((item) => item.key)).size === values.length;
-const commerceRow = z.object({ key: identifier, reference: label, date, currency: z.string().regex(/^[A-Z]{3}$/),
-  amountMinor: signedMoney.refine((value) => value !== 0, "Enter a nonzero amount."), description: small, transactionId: small });
+const instrumentLabel = label.transform(maskPaymentReference);
+const venmoDetails = z.object({ from: label.optional(), to: label.optional(), type: label.optional(),
+  fundingSource: instrumentLabel.optional(), destination: instrumentLabel.optional(), feeMinor: money.optional() });
+const commerceRow = z.object({ key: identifier, reference: label, orderId: label.optional(), date, currency: z.string().regex(/^[A-Z]{3}$/),
+  amountMinor: signedMoney.refine((value) => value !== 0, "Enter a nonzero amount."), description: small, transactionId: small, venmo: venmoDetails.optional() });
+const nonemptyIds = ids.refine((values) => values.length > 0, "Select at least one item.");
+const commerceGroup = z.object({ key: identifier, rowKeys: nonemptyIds, transactionIds: nonemptyIds });
 const payload = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("fund-review"), assessments: z.array(z.object({
     key: identifier, holdingId: identifier, expenseBps: bps.nullable(), stressBps: returnBps.nullable(), source: small,
@@ -52,7 +58,8 @@ const payload = z.discriminatedUnion("kind", [
     })).max(80).refine(uniqueRows),
     history: z.array(z.object({ year, returnBps, inflationBps })).max(100),
   }),
-  z.object({ kind: z.literal("commerce"), provider: z.enum(["amazon", "venmo"]), rows: z.array(commerceRow).max(100).refine(uniqueRows) }),
+  z.object({ kind: z.literal("commerce"), provider: z.enum(["amazon", "venmo"]), rows: z.array(commerceRow).max(100).refine(uniqueRows),
+    groups: z.array(commerceGroup).max(100).refine(uniqueRows).optional() }),
   z.object({
     kind: z.literal("tax-mapping"), year: z.number().int().min(1900).max(2200), accountId: small,
     mappings: z.array(z.object({ key: identifier, source: z.enum(["category", "code", "income"]), sourceId: small, form: label, line: label, label: small })).max(150).refine(uniqueRows),
@@ -65,7 +72,7 @@ const payload = z.discriminatedUnion("kind", [
   }),
   z.object({ kind: z.literal("return"), purchaseId: identifier, expectedMinor: money.positive(), dueDate: date, reference: small, refundIds: ids, cancelled: z.boolean(), notes }),
   z.object({
-    kind: z.literal("spending-report"), period: z.enum(["fixed", "month", "last-month", "90-days", "year", "last-year"]),
+    kind: z.literal("spending-report"), period: z.enum(["fixed", "month", "last-month", "90-days", "year", "last-year"]), layout: z.enum(spendingLayouts).optional(),
     filters: z.object({ from: date, to: date, accountId: small.optional(), bucketId: small.optional(), group: small.optional(), merchant: small.optional(),
       merchantGroup: small.optional(), tag: small.optional(), q: small.optional(), review: small.optional() }),
   }),
@@ -96,6 +103,15 @@ const payload = z.discriminatedUnion("kind", [
 ]);
 type Row = { id: string; household_id: string; space_id: string; owner_user_id: string; recipient_user_id: string | null; expires_on: string | null; kind: WorkspacePayload["kind"]; title: string; payload_json: string; version: number; updated_at: string };
 type Evidence = { id: string; filename: string; data_base64: string };
+type GroupAccess = { id: string; permission: "view" | "edit" };
+const groupGrants = `SELECT g.record_id AS id,g.permission FROM group_expense_access g
+  JOIN users u ON u.id=g.member_user_id AND u.deleted_at IS NULL AND u.email_verified_at IS NOT NULL
+  WHERE g.household_id=$1 AND g.member_user_id=$2`;
+
+function commerceLedger(loaded: Loaded) {
+  return loaded.input.transactions.filter((txn) => !txn.deleted && txn.date <= loaded.input.asOf && txn.bankStatus === "posted"
+    && loaded.visibleAccountIds.has(txn.accountId) && !["opening", "reconciliation"].includes(txn.type));
+}
 
 function view(row: Row, userId: string): WorkspaceRecord {
   return { id: row.id, title: row.title, version: Number(row.version), updatedAt: row.updated_at, owned: row.owner_user_id === userId, payload: payload.parse(JSON.parse(row.payload_json)) };
@@ -120,15 +136,36 @@ export function mountPlanningWorkspaces(app: Hono, db: Database, actor: (context
   }
   const feeds = `${base}/:id/read-tokens`;
   const publicFeed = "/api/v1/saved-spending";
+  function savedReportView(loaded: Loaded, row: Row, userId: string) {
+    const saved = view(row, userId).payload;
+    if (saved.kind !== "spending-report" || (saved.filters.accountId && !loaded.visibleAccountIds.has(saved.filters.accountId))) return null;
+    const filters = saved.period === "fixed" ? saved.filters : { ...saved.filters, ...presetSpendingRange(saved.period, loaded.input.asOf) };
+    const scopedIds = new Set(loaded.input.accounts.filter((account) => account.spaceId === row.space_id && loaded.visibleAccountIds.has(account.id)).map(({ id }) => id));
+    const scopedInput = { ...loaded.input, transactions: loaded.input.transactions.filter((txn) => scopedIds.has(txn.accountId)) };
+    const report = detailedSpending(scopedInput, filters);
+    const layout = saved.layout ?? "transactions";
+    return { from: report.from, to: report.to, currency: report.currency, layout, ...spendingFeedRows(report, layout) };
+  }
+
   async function reportOwner(c: Context) {
     const { me, hid, today } = await context(c);
     const loaded = await loadSpace(db, me, hid, c.req.query("spaceId"));
     const report = await readRow(hid, me.id, today, c.req.param("id")!);
     if (report.owner_user_id !== me.id || report.space_id !== loaded.spaceId || report.kind !== "spending-report") throw new ApiError(404, "Saved spending report unavailable.");
-    return report;
+    return { report, loaded, me };
   }
+  app.get(`${base}/:id/report-output`, async (c) => {
+    const { report, loaded, me } = await reportOwner(c);
+    const result = savedReportView(loaded, report, me.id);
+    if (!result) throw new ApiError(404, "The selected report account is unavailable.");
+    if (c.req.query("format") === "csv") {
+      const csv = result.rows.length ? toCsv(result.rows) : `${result.columns.join(",")}\n`;
+      return c.body(csv, 200, { "Content-Type": "text/csv; charset=utf-8", "Content-Disposition": 'attachment; filename="saved-spending.csv"' });
+    }
+    return c.json({ ...result, rows: result.rows.slice(0, 25), rowCount: result.rows.length });
+  });
   app.get(feeds, async (c) => {
-    const report = await reportOwner(c);
+    const { report } = await reportOwner(c);
     const tokens = await db.query(`SELECT id,label,created_at,expires_at,last_read_at FROM report_read_tokens WHERE record_id=$1 AND record_version=$2 AND expires_at>$3 ORDER BY created_at DESC`, [report.id, report.version, nowIso()]);
     return c.json({ path: publicFeed, tokens });
   });
@@ -137,7 +174,7 @@ export function mountPlanningWorkspaces(app: Hono, db: Database, actor: (context
     const hid = c.req.param("hid")!;
     const issued = await db.tx(async () => {
       await lockHousehold(db, hid);
-      const report = await reportOwner(c);
+      const { report } = await reportOwner(c);
       const issuedAt = nowIso();
       await db.query("DELETE FROM report_read_tokens WHERE record_id=$1 AND (expires_at<=$2 OR record_version<>$3)", [report.id, issuedAt, report.version]);
       const [count] = await db.query<{ count: number }>("SELECT COUNT(*) AS count FROM report_read_tokens WHERE record_id=$1", [report.id]);
@@ -153,7 +190,7 @@ export function mountPlanningWorkspaces(app: Hono, db: Database, actor: (context
   app.delete(`${feeds}/:tokenId`, async (c) => {
     await db.tx(async () => {
       await lockHousehold(db, c.req.param("hid")!);
-      const report = await reportOwner(c);
+      const { report } = await reportOwner(c);
       await db.query("DELETE FROM report_read_tokens WHERE id=$1 AND record_id=$2", [c.req.param("tokenId"), report.id]);
     });
     return c.json({ ok: true });
@@ -178,19 +215,13 @@ export function mountPlanningWorkspaces(app: Hono, db: Database, actor: (context
       limit(`saved-spending:${row.token_id}`, 12);
       const reporter: Actor = { id: row.owner_user_id, email: "", displayName: "", locale: "en-US", timeZone: "UTC", theme: "", privacyMode: false, aiEnabled: false, weekStart: 0 };
       const loaded = await loadSpace(db, reporter, hid, row.space_id);
-      const saved = view(row, reporter.id).payload;
-      if (saved.kind !== "spending-report" || (saved.filters.accountId && !loaded.visibleAccountIds.has(saved.filters.accountId))) throw unavailable();
-      const filters = saved.period === "fixed" ? saved.filters : { ...saved.filters, ...presetSpendingRange(saved.period, loaded.input.asOf) };
-      const scopedInput = { ...loaded.input, transactions: loaded.input.transactions.filter((txn) =>
-        loaded.visibleAccountIds.has(txn.accountId) && loaded.input.accounts.some((account) => account.id === txn.accountId && account.spaceId === row.space_id)) };
-      const report = detailedSpending(scopedInput, filters);
+      const report = savedReportView(loaded, row, reporter.id);
+      if (!report) throw unavailable();
       await db.query("UPDATE report_read_tokens SET last_read_at=$1 WHERE id=$2", [nowIso(), row.token_id]);
-      return { from: report.from, to: report.to, currency: report.currency, rows: report.lines.map((line) => ({
-        Date: line.date, Merchant: line.merchant, Category: line.category, Currency: report.currency, AmountMinor: line.amountMinor,
-      })) };
+      return report;
     });
     if (format === "csv") {
-      const csv = result.rows.length ? toCsv(result.rows) : "Date,Merchant,Category,Currency,AmountMinor\n";
+      const csv = result.rows.length ? toCsv(result.rows) : `${result.columns.join(",")}\n`;
       return c.body(csv, 200, { "Content-Type": "text/csv; charset=utf-8", Vary: "Authorization" });
     }
     c.header("Vary", "Authorization");
@@ -349,23 +380,40 @@ export function mountPlanningWorkspaces(app: Hono, db: Database, actor: (context
     const loaded = await loadSpace(db, me, hid, c.req.query("spaceId"));
     const body = z.object({ provider: z.enum(["amazon", "venmo"]), rows: z.array(commerceRow).max(100).refine(uniqueRows) }).parse(await c.req.json());
     const amounts = new Set(body.rows.map((row) => `${row.currency}:${row.amountMinor}`));
-    const ledger = loaded.input.transactions.filter((txn) => !txn.deleted && txn.date <= loaded.input.asOf && txn.bankStatus === "posted" && loaded.visibleAccountIds.has(txn.accountId) && !["opening", "reconciliation"].includes(txn.type) && amounts.has(`${txn.currency}:${txn.amountMinor}`));
+    const ledger = commerceLedger(loaded).filter((txn) => amounts.has(`${txn.currency}:${txn.amountMinor}`));
     c.header("Cache-Control", "no-store");
     return c.json({ results: body.rows.map((row) => ({ key: row.key, candidates: commerceCandidates(row, body.provider, ledger) })) });
+  });
+
+  app.post(`${base}/amazon-charge-suggestions`, bodyLimit({ maxSize: 120_000 }), async (c) => {
+    const { me, hid } = await context(c);
+    limit(`amazon-matching:${me.id}`, 20);
+    const { rows, used } = z.object({ rows: z.array(commerceRow).min(1).max(100).refine(uniqueRows), used: z.array(identifier).max(300) }).parse(await c.req.json());
+    const loaded = await loadSpace(db, me, hid, c.req.query("spaceId"));
+    const blocked = new Set(used);
+    c.header("Cache-Control", "no-store");
+    return c.json(amazonChargeSuggestions(rows, commerceLedger(loaded).filter(({ id }) => !blocked.has(id))));
   });
 
   app.get(`${base}/commerce-details/:transactionId`, async (c) => {
     const { me, hid } = await context(c);
     const loaded = await loadSpace(db, me, hid, c.req.query("spaceId"));
-    const txn = loaded.input.transactions.find((row) => row.id === c.req.param("transactionId") && row.bankStatus === "posted" && !row.deleted
-      && loaded.visibleAccountIds.has(row.accountId));
+    const ledger = new Map(commerceLedger(loaded).map((row) => [row.id, row]));
+    const txn = ledger.get(c.req.param("transactionId"));
     if (!txn) throw new ApiError(404, "Transaction unavailable.");
     const records = await db.query<Row>("SELECT * FROM planning_workspaces WHERE household_id=$1 AND space_id=$2 AND owner_user_id=$3 AND kind='commerce'", [hid, loaded.spaceId, me.id]);
     const details = records.flatMap((record) => {
       const { payload: saved } = view(record, me.id);
       if (saved.kind !== "commerce") return [];
-      return saved.rows.filter((row) => row.transactionId === txn.id && commerceCandidates(row, saved.provider, [txn]).length)
-        .map(({ reference, date, description }) => ({ provider: saved.provider, reference, date, description, recordName: record.title }));
+      const direct = saved.rows.filter((row) => row.transactionId === txn.id && commerceCandidates(row, saved.provider, [txn]).length);
+      const grouped = (saved.groups ?? []).filter((group) => group.transactionIds.includes(txn.id)).flatMap((group) => {
+        const rows = saved.rows.filter((row) => group.rowKeys.includes(row.key));
+        const posted = group.transactionIds.flatMap((id) => ledger.has(id) ? [ledger.get(id)!] : []);
+        return posted.length === group.transactionIds.length && !amazonGroupError(rows, posted) ? rows : [];
+      });
+      return [...direct, ...grouped].map(({ reference, orderId, date, description, currency, venmo }) => ({
+        provider: saved.provider, reference, orderId, date, description, currency, venmo: saved.provider === "venmo" ? venmo : undefined, recordName: record.title,
+      }));
     });
     c.header("Cache-Control", "no-store");
     return c.json({ details });
@@ -396,20 +444,63 @@ export function mountPlanningWorkspaces(app: Hono, db: Database, actor: (context
   app.get(base, async (c) => {
     const { me, hid, today } = await context(c);
     const loaded = await loadSpace(db, me, hid, c.req.query("spaceId"));
-    const rows = await db.query<Row>(`SELECT w.* FROM planning_workspaces w WHERE w.household_id=$1 AND (
+    const rows = await db.query<Row & { group_permission?: "view" | "edit" }>(`SELECT w.*,g.permission AS group_permission FROM planning_workspaces w
+      LEFT JOIN (${groupGrants}) AS g ON g.id=w.id WHERE w.household_id=$1 AND (
       (w.owner_user_id=$2 AND w.space_id=$3) OR (w.kind='handoff' AND w.recipient_user_id=$2 AND w.expires_on>=$4
       AND EXISTS (SELECT 1 FROM memberships m WHERE m.household_id=w.household_id AND m.user_id=w.owner_user_id)
-      AND EXISTS (SELECT 1 FROM users u WHERE u.id=$2 AND u.email_verified_at IS NOT NULL AND u.deleted_at IS NULL))) ORDER BY updated_at DESC,id`, [hid, me.id, loaded.spaceId, today]);
+      AND EXISTS (SELECT 1 FROM users u WHERE u.id=$2 AND u.email_verified_at IS NOT NULL AND u.deleted_at IS NULL))
+      OR (w.kind='group-expenses' AND g.id IS NOT NULL)) ORDER BY updated_at DESC,id`, [hid, me.id, loaded.spaceId, today]);
     const recipients = await db.query<{ id: string; name: string }>(`SELECT u.id,u.display_name AS name FROM memberships m JOIN users u ON u.id=m.user_id
       WHERE m.household_id=$1 AND u.id<>$2 AND u.email_verified_at IS NOT NULL AND u.deleted_at IS NULL ORDER BY u.display_name,u.id`, [hid, me.id]);
     c.header("Cache-Control", "no-store");
     const records = await Promise.all(rows.map(async (row) => {
       const record = view(row, me.id);
+      if (record.payload.kind === "group-expenses" && !record.owned) return { ...record, canEdit: row.group_permission === "edit" && canWrite(loaded.member.role) };
       if (record.payload.kind !== "handoff" || !record.payload.documentIds.length) return record;
       const documents = await db.query<{ id: string; filename: string }>("SELECT id,filename FROM physical_asset_documents WHERE household_id=$1 AND owner_user_id=$2 AND id=ANY($3::text[])", [hid, row.owner_user_id, record.payload.documentIds]);
       return { ...record, documents };
     }));
     return c.json({ records, recipients });
+  });
+
+  const groupShare = `${base}/:id/group-access`;
+  async function groupOwner(c: Context) {
+    const { me, hid } = await context(c);
+    const loaded = await loadSpace(db, me, hid, c.req.query("spaceId"));
+    const [record] = await db.query<Row>(`SELECT * FROM planning_workspaces WHERE id=$1 AND household_id=$2 AND owner_user_id=$3 AND space_id=$4 AND kind='group-expenses'`,
+      [c.req.param("id"), hid, me.id, loaded.spaceId]);
+    if (!record) throw new ApiError(404, "Expense group unavailable.");
+    return record;
+  }
+  app.get(groupShare, async (c) => {
+    const record = await groupOwner(c);
+    const people = await db.query<{ id: string; name: string; role: string; permission: "view" | "edit" | null }>(`SELECT u.id,u.display_name AS name,m.role,g.permission
+      FROM memberships m JOIN users u ON u.id=m.user_id AND u.deleted_at IS NULL AND u.email_verified_at IS NOT NULL
+      LEFT JOIN group_expense_access g ON g.member_user_id=m.user_id AND g.record_id=$2
+      WHERE m.household_id=$1 AND u.id<>$3 ORDER BY u.display_name,u.id`, [record.household_id, record.id, record.owner_user_id]);
+    c.header("Cache-Control", "no-store");
+    return c.json({ people: people.map(({ role, ...person }) => ({ ...person, eligibleToEdit: canWrite(role) })) });
+  });
+  app.post(groupShare, bodyLimit({ maxSize: 4000 }), async (c) => {
+    const body = z.object({ userId: identifier, permission: z.enum(["view", "edit", "none"]) }).parse(await c.req.json());
+    await db.tx(async () => {
+      await lockHousehold(db, c.req.param("hid")!);
+      const record = await groupOwner(c);
+      const params = [record.id, body.userId];
+      if (body.permission === "none") {
+        await db.query("DELETE FROM group_expense_access WHERE record_id=$1 AND member_user_id=$2", params);
+        await audit(db, record.household_id, record.owner_user_id, "group.access_revoke", "Revoked access to an expense group.", "planning_workspace", record.id, { visibility: "private", ownerUserId: record.owner_user_id });
+        return;
+      }
+      const [person] = await db.query<{ role: string }>(`SELECT m.role FROM memberships m JOIN users u ON u.id=m.user_id AND u.deleted_at IS NULL AND u.email_verified_at IS NOT NULL
+        WHERE m.household_id=$1 AND m.user_id=$2 AND u.id<>$3`, [record.household_id, body.userId, record.owner_user_id]);
+      if (!person || (body.permission === "edit" && !canWrite(person.role))) throw new ApiError(400, "Select a verified household member with the required access.");
+      await db.query(`INSERT INTO group_expense_access(record_id,member_user_id,household_id,owner_user_id,permission)
+        VALUES($1,$2,$3,$4,$5) ON CONFLICT(record_id,member_user_id) DO UPDATE SET permission=EXCLUDED.permission`,
+        [...params, record.household_id, record.owner_user_id, body.permission]);
+      await audit(db, record.household_id, record.owner_user_id, "group.access_grant", "Updated access to an expense group.", "planning_workspace", record.id, { visibility: "private", ownerUserId: record.owner_user_id });
+    });
+    return c.json({ ok: true });
   });
 
   app.get(`${base}/documents`, async (c) => {
@@ -462,18 +553,35 @@ export function mountPlanningWorkspaces(app: Hono, db: Database, actor: (context
       }
       if (value.kind === "commerce") {
         const links = value.rows.filter((row) => row.transactionId);
-        const references = new Set(value.rows.map((row) => row.reference));
-        const transactionIds = new Set(links.map((row) => row.transactionId));
-        if (references.size !== value.rows.length || transactionIds.size !== links.length) throw new ApiError(400, "Use each source reference and ledger transaction only once within an import.");
-        const ledger = new Map(loaded.input.transactions.filter((txn) => !txn.deleted && txn.date <= loaded.input.asOf && txn.bankStatus === "posted" && loaded.visibleAccountIds.has(txn.accountId) && !["opening", "reconciliation"].includes(txn.type)).map((txn) => [txn.id, txn]));
+        const groups = value.groups ?? [];
+        if (value.provider !== "amazon" && groups.length) throw new ApiError(400, "Grouped matches are available for Amazon statements.");
+        if (value.rows.some((row) => value.provider === "amazon" ? !!row.venmo : !!row.orderId)) throw new ApiError(400, "Statement details must belong to the selected provider.");
+        const references = new Set(value.rows.map((row) => commerceReference(row, value.provider)));
+        const allLinked = [...links.map((row) => row.transactionId), ...groups.flatMap((group) => group.transactionIds)];
+        const usedRows = [...links.map((row) => row.key), ...groups.flatMap((group) => group.rowKeys)];
+        const transactionIds = new Set(allLinked);
+        if (allLinked.length > 300) throw new ApiError(400, "Use up to 300 posted transactions per saved statement.");
+        if (references.size !== value.rows.length || transactionIds.size !== allLinked.length || new Set(usedRows).size !== usedRows.length) throw new ApiError(400, "Use each source row and ledger entry only once within an import.");
+        const ledger = new Map(commerceLedger(loaded).map((txn) => [txn.id, txn]));
         if (links.some((row) => {
           const txn = ledger.get(row.transactionId);
           return !txn || !commerceCandidates(row, value.provider, [txn]).length;
         })) throw new ApiError(400, "Check that each match is a visible posted transaction with the same currency and amount within ten days.");
+        const byKey = new Map(value.rows.map((row) => [row.key, row]));
+        for (const group of groups) {
+          const rows = group.rowKeys.flatMap((key) => byKey.has(key) ? [byKey.get(key)!] : []);
+          const posted = group.transactionIds.flatMap((id) => ledger.has(id) ? [ledger.get(id)!] : []);
+          if (rows.length !== group.rowKeys.length || posted.length !== group.transactionIds.length) throw new ApiError(400, "Choose available statement rows and visible posted transactions.");
+          const invalid = amazonGroupError(rows, posted);
+          if (invalid) throw new ApiError(400, invalid);
+        }
         const prior = await db.query<Row>("SELECT * FROM planning_workspaces WHERE household_id=$1 AND space_id=$2 AND owner_user_id=$3 AND kind='commerce' AND id<>$4", [hid, loaded.spaceId, me.id, body.id ?? ""]);
         if (prior.some((record) => {
           const saved = view(record, me.id).payload;
-          return saved.kind === "commerce" && saved.provider === value.provider && saved.rows.some((row) => references.has(row.reference) || (row.transactionId && transactionIds.has(row.transactionId)));
+          return saved.kind === "commerce" && saved.provider === value.provider && (
+            saved.rows.some((row) => references.has(commerceReference(row, saved.provider)) || (row.transactionId && transactionIds.has(row.transactionId)))
+            || saved.groups?.some((group) => group.transactionIds.some((id) => transactionIds.has(id)))
+          );
         })) throw new ApiError(409, "A source reference or matched ledger entry from this provider already belongs to another saved import.");
       }
       if (value.kind === "tax-mapping") {
@@ -544,6 +652,16 @@ export function mountPlanningWorkspaces(app: Hono, db: Database, actor: (context
         if (value.policyId && !(await db.query("SELECT id FROM planning_workspaces WHERE id=$1 AND household_id=$2 AND space_id=$3 AND owner_user_id=$4 AND kind='policy'", [value.policyId, hid, loaded.spaceId, me.id])).length) throw new ApiError(400, "Choose an available policy in this workspace.");
       }
       if (body.id) {
+        if (value.kind === "group-expenses" && canWrite(loaded.member.role)) {
+          const [grant] = await db.query<GroupAccess>(`SELECT * FROM (${groupGrants}) AS grants WHERE id=$3 AND permission='edit'`, [hid, me.id, body.id]);
+          if (grant) {
+            const [shared] = await db.query<Row>(`UPDATE planning_workspaces SET title=$1,payload_json=$2,updated_at=$3,version=version+1
+              WHERE id=$4 AND household_id=$5 AND kind='group-expenses' AND version=$6 RETURNING *`,
+              [body.title, JSON.stringify(value), nowIso(), body.id, hid, body.version ?? -1]);
+            if (!shared) throw new ApiError(409, "The group changed. Reload it before saving your changes.");
+            return { ...view(shared, me.id), canEdit: true };
+          }
+        }
         const [updated] = await db.query<Row>(`UPDATE planning_workspaces SET title=$1,payload_json=$2,recipient_user_id=$3,expires_on=$4,updated_at=$5,version=version+1
           WHERE id=$6 AND household_id=$7 AND space_id=$8 AND owner_user_id=$9 AND version=$10 AND kind=$11 RETURNING *`,
         [body.title, JSON.stringify(value), recipient, expires, nowIso(), body.id, hid, loaded.spaceId, me.id, body.version ?? -1, value.kind]);

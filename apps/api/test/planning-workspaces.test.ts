@@ -110,6 +110,78 @@ it("requires a visible matching transaction and prevents repeated statement asso
   expect((await f.call(details, f.helper.token)).status).toBe(404);
 });
 
+it("matches multiple Amazon order items to multiple posted charges, shows their evidence, and prevents reuse", async () => {
+  const f = await fixture();
+  const account = await f.call(`${f.root}/accounts`, f.owner.token, { name: "Private Amazon group", visibility: "private", kind: "checking", spaceId: f.spaceId, openingBalanceMinor: 8000, openingDate: f.today });
+  expect(account.status).toBe(201);
+  async function addCharge(amount: number) {
+    const created = await f.call(`${f.root}/transactions`, f.owner.token, { spaceId: f.spaceId, accountId: account.data.id, date: f.today, payee: "AMZN", amountMinor: -amount, type: "expense", bankStatus: "posted", splits: [] });
+    expect(created.status).toBe(201);
+    return String(created.data.id);
+  }
+  const first = await addCharge(1500);
+  const second = await addCharge(500);
+  const rows = [
+    { key: "item-1", reference: "line-1", orderId: "order-1", date: f.today, currency: "USD", amountMinor: -1200, description: "Item one", transactionId: "" },
+    { key: "item-2", reference: "line-2", orderId: "order-1", date: f.today, currency: "USD", amountMinor: -800, description: "Item two", transactionId: "" },
+  ];
+  const suggestions = `${f.base}/amazon-charge-suggestions`;
+  expect((await f.call(suggestions, f.owner.token, { rows, used: [] })).data.suggestions[0].sort()).toEqual([first, second].sort());
+  expect((await f.call(suggestions, f.helper.token, { rows, used: [] })).data.candidates).toEqual([]);
+  const group = { key: "group-1", rowKeys: rows.map((row) => row.key), transactionIds: [first, second] };
+  const payload = { kind: "commerce", provider: "amazon", rows, groups: [group] };
+  expect((await f.call(f.base, f.owner.token, { title: "Unbalanced", payload: { ...payload, groups: [{ ...group, transactionIds: [first] }] } })).status).toBe(400);
+  const saved = await f.call(f.base, f.owner.token, { title: "Balanced", payload });
+  expect(saved.status).toBe(200);
+  const posted = `${f.base}/commerce-details/${second}`;
+  expect((await f.call(posted, f.owner.token)).data.details).toMatchObject([{ description: "Item one", orderId: "order-1" }, { description: "Item two", orderId: "order-1" }]);
+  expect((await f.call(posted, f.helper.token)).status).toBe(404);
+  expect((await f.call(f.base, f.owner.token, { title: "Reused ledger entry", payload: { ...payload, rows: rows.map((row) => ({ ...row, orderId: "different-order" })) } })).status).toBe(409);
+  expect((await f.call(f.base, f.owner.token, { title: "Unlinked", id: saved.data.id, version: saved.data.version, payload: { ...payload, groups: [] } })).status).toBe(200);
+  expect((await f.call(posted, f.owner.token)).data.details).toEqual([]);
+});
+
+it("stores private Venmo statement details with masked source account identifiers", async () => {
+  const f = await fixture();
+  const account = await f.call(`${f.root}/accounts`, f.owner.token, { name: "Private Venmo ledger", visibility: "private", kind: "checking", spaceId: f.spaceId, openingBalanceMinor: 5000, openingDate: f.today });
+  expect(account.status).toBe(201);
+  const posted = await f.call(`${f.root}/transactions`, f.owner.token, { spaceId: f.spaceId, accountId: account.data.id, date: f.today, payee: "Venmo", amountMinor: -1250, type: "expense", bankStatus: "posted", splits: [], notes: "Other private ledger notes" });
+  expect(posted.status).toBe(201);
+  const rows = [{ key: "one", reference: "v-123", date: f.today, currency: "USD", amountMinor: -1250, description: "Dinner split", transactionId: posted.data.id,
+    venmo: { from: "Pat", to: "Lee", type: "Payment", fundingSource: "Card 4250-0000-0000-1111", feeMinor: 0 } }];
+  const saved = await f.call(f.base, f.owner.token, { title: "Venmo", payload: { kind: "commerce", provider: "venmo", rows } });
+  expect(saved.status).toBe(200);
+  expect(JSON.stringify(saved.data)).not.toContain("4250-0000");
+  const path = `${f.base}/commerce-details/${posted.data.id}`;
+  expect((await f.call(path, f.owner.token)).data.details[0]).toMatchObject({ provider: "venmo", description: "Dinner split", venmo: { to: "Lee", fundingSource: "Card •••• 1111", feeMinor: 0 } });
+  expect((await f.call(path, f.helper.token)).status).toBe(404);
+  const preview = await f.call(`${f.base}/commerce-matches`, f.owner.token, { provider: "venmo", rows });
+  expect(JSON.stringify(preview.data)).not.toContain("Other private ledger notes");
+});
+
+it("shares a group only with verified members and versions edits without reviving access after rejoining", async () => {
+  const f = await fixture();
+  const payload = { kind: "group-expenses", people: [{ key: "first", name: "One" }, { key: "second", name: "Two" }], expenses: [], settlements: [] };
+  const record = await f.call(f.base, f.owner.token, { title: "Group", payload });
+  expect(record.status).toBe(200);
+  const endpoint = `${f.base}/${record.data.id}/group-access`;
+  expect((await f.call(endpoint, f.helper.token)).status).toBe(404);
+  expect((await f.call(endpoint, f.owner.token, { userId: f.helper.id, permission: "edit" })).status).toBe(400);
+  expect((await f.call(endpoint, f.owner.token, { userId: f.helper.id, permission: "view" })).status).toBe(200);
+  expect((await f.call(f.base, f.helper.token)).data.records).toMatchObject([{ id: record.data.id, owned: false, canEdit: false }]);
+  expect((await f.call(f.base, f.helper.token, { id: record.data.id, version: 1, title: "Denied", payload })).status).toBe(409);
+  await db.query("UPDATE memberships SET role='editor' WHERE household_id=$1 AND user_id=$2", [f.hid, f.helper.id]);
+  expect((await f.call(endpoint, f.owner.token, { userId: f.helper.id, permission: "edit" })).status).toBe(200);
+  const saved = await f.call(f.base, f.helper.token, { id: record.data.id, version: 1, title: "Updated by contributor", payload });
+  expect(saved.data).toMatchObject({ version: 2, owned: false, canEdit: true });
+  expect((await f.call(f.base, f.owner.token, { id: record.data.id, version: 1, title: "Stale", payload })).status).toBe(409);
+  expect((await f.call(`${f.base}/${record.data.id}?version=2`, f.helper.token, undefined, "DELETE")).status).toBe(409);
+  expect((await f.call(f.base, f.other.token)).data.records).toEqual([]);
+  await db.query("DELETE FROM memberships WHERE household_id=$1 AND user_id=$2", [f.hid, f.helper.id]);
+  await db.query("INSERT INTO memberships(household_id,user_id,role,created_at) VALUES($1,$2,'editor',$3)", [f.hid, f.helper.id, new Date().toISOString()]);
+  expect((await f.call(f.base, f.helper.token)).data.records).toEqual([]);
+});
+
 it("imports investment positions and lots atomically and uses priced holdings in a private plan seed", async () => {
   const f = await fixture();
   const account = await f.call(`${f.root}/accounts`, f.owner.token, { name: "Private brokerage", kind: "brokerage", visibility: "private", spaceId: f.spaceId, openingBalanceMinor: 0, openingDate: f.today });
@@ -227,6 +299,17 @@ it("issues report keys that only read one saved report and stop working after a 
   const second = await issue();
   expect((await f.call(f.base, f.owner.token, { title: "Changed", payload, id: saved.data.id, version: saved.data.version })).status).toBe(200);
   expect((await f.call(second.data.path, second.data.token)).status).toBe(401);
+  const grouped = await f.call(f.base, f.owner.token, { title: "By category", payload: { ...payload, layout: "categories" }, id: saved.data.id, version: 2 });
+  expect(grouped.status).toBe(200);
+  const third = await issue();
+  const groupedResult = (await f.call(third.data.path, third.data.token)).data;
+  expect(groupedResult).toMatchObject({ layout: "categories", columns: ["Label", "Currency", "GrossMinor", "RefundMinor", "NetMinor", "Transactions"],
+    rows: [{ Label: "Uncategorized", NetMinor: 300, Transactions: 1 }] });
+  const direct = `${f.base}/${saved.data.id}/report-output`;
+  expect((await f.call(direct, f.owner.token)).data).toMatchObject({ ...groupedResult, rowCount: 1 });
+  expect((await f.call(direct, f.helper.token)).status).toBe(404);
+  const csv = await f.request(`${third.data.path}?format=csv`, third.data.token);
+  expect(await csv.text()).toContain("Uncategorized,USD,300,0,300,1");
 });
 
 it("limits handoff files to the named verified member, expires access, and revokes persistently when a member leaves", async () => {

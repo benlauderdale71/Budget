@@ -1,16 +1,21 @@
 import { useState } from "react";
 import type { SpendingFilters, WorkspacePayload } from "@budgetcents/domain";
-import { api } from "../api.js";
+import { api, downloadFile } from "../api.js";
 import { todayISO } from "../format.js";
 import { scoped, useSession } from "../session.js";
 import { presetSpendingRange } from "../spending-filters.js";
 import { ErrorNote, Field, useLoad } from "../ui.js";
 import { type SavedWorkspace, useWorkspaces } from "./PlanningWorkspace.js";
+import { googleSheetsFeedScript } from "../sheets-feed.js";
 
 type Definition = Extract<WorkspacePayload, { kind: "spending-report" }>;
 const periods: Array<[Definition["period"], string]> = [
   ["fixed", "Keep the applied dates"], ["month", "This month to date"], ["last-month", "Last month"], ["90-days", "Last 90 days"], ["year", "This year to date"], ["last-year", "Last year"],
 ];
+const layouts: Record<NonNullable<Definition["layout"]>, string> = {
+  transactions: "Transaction rows", categories: "Category totals", merchants: "Merchant totals", accounts: "Account totals",
+  daily: "Daily totals", monthly: "Monthly totals",
+};
 
 export function SavedSpendingReports({ current, onApply }: { current: SpendingFilters; onApply: (filters: SpendingFilters) => void }) {
   const [open, setOpen] = useState(false);
@@ -25,9 +30,11 @@ function SavedReports({ current, onApply }: { current: SpendingFilters; onApply:
   const workspace = useWorkspaces();
   const [title, setTitle] = useState("");
   const [period, setPeriod] = useState<Definition["period"]>("fixed");
+  const [layout, setLayout] = useState<NonNullable<Definition["layout"]>>("transactions");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [sharing, setSharing] = useState("");
+  const [preview, setPreview] = useState("");
   const records = workspace.list?.records.filter((record) => record.payload.kind === "spending-report") ?? [];
 
   async function save(event: React.FormEvent<HTMLFormElement>) {
@@ -35,7 +42,7 @@ function SavedReports({ current, onApply }: { current: SpendingFilters; onApply:
     setBusy(true);
     setError("");
     try {
-      await api(workspace.url, { method: "POST", body: JSON.stringify({ title, payload: { kind: "spending-report", filters: current, period } }) }, { queue: false });
+      await api(workspace.url, { method: "POST", body: JSON.stringify({ title, payload: { kind: "spending-report", filters: current, period, layout } }) }, { queue: false });
       setTitle("");
       s.bump();
     } catch (caught) { setError(caught instanceof Error ? caught.message : "Could not save the report."); }
@@ -59,17 +66,20 @@ function SavedReports({ current, onApply }: { current: SpendingFilters; onApply:
     <form className="row" onSubmit={save}>
       <Field label="Save applied filters as"><input maxLength={150} required value={title} onChange={(event) => setTitle(event.target.value)} /></Field>
       <Field label="Date range on reopen"><select value={period} onChange={(event) => setPeriod(event.target.value as Definition["period"])}>{periods.map(([key, label]) => <option key={key} value={key}>{label}</option>)}</select></Field>
+      <Field label="Report output"><select value={layout} onChange={(event) => setLayout(event.target.value as NonNullable<Definition["layout"]>)}>{Object.entries(layouts).map(([key, title]) => <option key={key} value={key}>{title}</option>)}</select></Field>
       <button className="btn-secondary" disabled={!workspace.list || s.offline || busy || !title.trim()}>Save report</button>
     </form>
     {!!records.length && <ul className="workspace-list">{records.map((record) => {
       if (record.payload.kind !== "spending-report") return null;
-      const { filters, period } = record.payload;
+      const { filters, period, layout } = record.payload;
       const dates = period === "fixed" ? {} : presetSpendingRange(period, todayISO());
-      return <li key={record.id}><strong>{record.title}</strong><span>{period === "fixed" ? `${filters.from} through ${filters.to}` : periods.find(([key]) => key === period)?.[1]}</span>
+      return <li key={record.id}><strong>{record.title}</strong><span>{period === "fixed" ? `${filters.from} through ${filters.to}` : periods.find(([key]) => key === period)?.[1]} · {layouts[layout ?? "transactions"]}</span>
         <button className="btn-secondary" type="button" onClick={() => onApply({ ...filters, ...dates })}>Open report</button>
+        <button className="btn-secondary" type="button" disabled={s.offline || !!s.user?.privacyMode} onClick={() => setPreview(preview === record.id ? "" : record.id)}>{preview === record.id ? "Close output" : "Preview output"}</button>
         <button className="btn-secondary" type="button" disabled={s.offline || !!s.user?.privacyMode} onClick={() => setSharing(sharing === record.id ? "" : record.id)}>{sharing === record.id ? "Close report feeds" : "Manage report feeds"}</button>
         <button className="btn-quiet" type="button" disabled={busy || s.offline} onClick={() => remove(record)}>Delete saved report</button>
         {sharing === record.id && !s.user?.privacyMode && <ReportFeed key={record.id} recordId={record.id} />}
+        {preview === record.id && !s.user?.privacyMode && <ReportOutput key={record.id} recordId={record.id} />}
       </li>;
     })}</ul>}
   </>;
@@ -77,6 +87,29 @@ function SavedReports({ current, onApply }: { current: SpendingFilters; onApply:
 
 type Feed = { id: string; label: string; expires_at: string; last_read_at: string | null };
 type Issued = { token: string; expiresAt: string; path: string };
+
+function ReportOutput({ recordId }: { recordId: string }) {
+  const s = useSession();
+  const url = scoped(s.householdId, `/planning-workspaces/${recordId}/report-output`, s.spaceId);
+  const state = useLoad(() => api<{ from: string; to: string; columns: string[]; rowCount: number; rows: Array<Record<string, string | number>> }>(url, { cache: "no-store" }), [url, s.tick, s.incomingRevision]);
+  const [error, setError] = useState("");
+  const report = state.data;
+  return <section className="card"><h3>Saved report output</h3>
+    {state.error && <ErrorNote message={state.error} onRetry={s.bump} />}
+    {error && <ErrorNote message={error} />}
+    {report && <>
+      <p>{report.from} through {report.to} · Showing {report.rows.length} of {report.rowCount} rows. Amount columns show minor currency units.</p>
+      <div className="table-scroll"><table><thead><tr>{report.columns.map((column) => <th key={column}>{column}</th>)}</tr></thead><tbody>
+        {report.rows.map((row, index) => <tr key={index}>{report.columns.map((column) => <td key={column}>{row[column]}</td>)}</tr>)}
+      </tbody></table></div>
+      <button className="btn-secondary" type="button" disabled={s.offline || !report.rowCount} onClick={async () => {
+        setError("");
+        try { await downloadFile(`${url}${url.includes("?") ? "&" : "?"}format=csv`, "saved-spending.csv"); }
+        catch (caught) { setError(caught instanceof Error ? caught.message : "Could not download the report."); }
+      }}>Export saved layout CSV</button>
+    </>}
+  </section>;
+}
 
 function ReportFeed({ recordId }: { recordId: string }) {
   const s = useSession();
@@ -124,6 +157,10 @@ function ReportFeed({ recordId }: { recordId: string }) {
       <details><summary>Excel Power Query setup</summary>
         <p>In Excel, create a blank query, open Advanced Editor, and paste the query below. Choose Anonymous for the URL connection if Excel asks. Use Refresh All to pull fresh rows.</p>
         <Field label="Power Query formula"><textarea readOnly rows={5} value={`let\n  Source = Csv.Document(Web.Contents("${endpoint}?format=csv", [Headers=[Authorization="Bearer ${issued.token}"]]), [Delimiter=",", Encoding=65001, QuoteStyle=QuoteStyle.Csv]),\n  Result = Table.PromoteHeaders(Source, [PromoteAllScalars=true])\nin\n  Result`} onFocus={(event) => event.target.select()} /></Field>
+      </details>
+      <details><summary>Google Sheets setup</summary>
+        <p>In a private Sheet, open Extensions → Apps Script and paste this script. Add a Script Property named BHQ_REPORT_KEY with the report key. Run refreshBudgetReport to create the report tab, and run enableHourlyBudgetRefresh if you want hourly updates.</p>
+        <Field label="Google Sheets Apps Script"><textarea readOnly rows={8} value={googleSheetsFeedScript(endpoint)} onFocus={(event) => event.target.select()} /></Field>
       </details>
     </>}
     {!!feeds.data?.tokens.length && <ul className="workspace-list">{feeds.data.tokens.map((item) => <li key={item.id}>

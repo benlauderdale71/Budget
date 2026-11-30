@@ -64,6 +64,14 @@ it("preserves signed Venmo amounts and matches Amazon charges conservatively", (
   expect(hits.map((row) => row.id)).toEqual(["amazon", "other-payee"]);
 });
 
+it("extracts Venmo counterparties and masks instrument identifiers before saving the preview", () => {
+  const result = commerceCsvRows([["v-1", "11/14/2026", "- $26.50", "Lunch", "Complete", "Sam", "Jamie", "Payment", "VISA 4250-0000-0000-1111", "Venmo balance", "$0.50"]],
+    { reference: 0, date: 1, amount: 2, description: 3, status: 4, from: 5, to: 6, type: 7, fundingSource: 8, destination: 9, fee: 10, currency: -1 }, "venmo", "USD");
+  expect(result.errors).toEqual([]);
+  expect(result.output[0]).toMatchObject({ amountMinor: -2650, venmo: { from: "Sam", to: "Jamie", type: "Payment", fundingSource: "VISA •••• 1111", destination: "Venmo balance", feeMinor: 50 } });
+  expect(JSON.stringify(result)).not.toContain("4250-0000");
+});
+
 it("calculates coverage separately for fees and shocks and aggregates symbol exposure", () => {
   const metrics = portfolioCoverage([
     { holdingId: "a", symbol: "CORE", marketValueMinor: 60000 },
