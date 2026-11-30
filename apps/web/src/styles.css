@@ -409,6 +409,30 @@ td.num, th.num { text-align: right; }
 .tool-list strong,.tool-list small,.mobile-brand span>* { display:block; }
 .tool-list small { margin-top:3px; color:var(--muted); line-height:1.35; }
 .tool-list a>span:last-child { color:var(--teal); font-size:1.35rem; }
+.calculator-filters { display:grid; grid-template-columns:minmax(0,2fr) minmax(0,1fr); gap:12px; max-width:760px; }
+.calculator-group { margin:24px 0; }
+.calculator-group h2 { margin:0 0 10px; }
+.calculator-catalog { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,245px),1fr)); gap:10px; }
+.calculator-link { display:grid; gap:5px; align-content:start; color:var(--ink); text-decoration:none; margin:0; }
+.calculator-link:hover,.calculator-link:focus-visible { border-color:var(--teal); background:var(--teal-soft); }
+.calculator-controls,.calculator-scenario-header { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:12px; }
+.calculator-scenario-header h2 { margin:0; }
+.calculator-scenarios { display:grid; grid-template-columns:minmax(0,1fr); gap:16px; align-items:start; }
+.calculator-scenarios.two { grid-template-columns:repeat(2,minmax(0,1fr)); }
+.calculator-scenario { min-width:0; }
+.calculator-inputs { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,175px),1fr)); gap:10px 14px; margin-block:16px; }
+.calculator-inputs input,.calculator-inputs textarea { width:100%; min-width:0; }
+.calculator-wide { grid-column:1/-1; }
+.calculator-results { margin-top:12px; border-top:1px solid var(--line); }
+.calculator-results h3 { margin:12px 0; }
+.calculator-results dl { display:grid; gap:8px; }
+.calculator-results dl div { display:flex; flex-wrap:wrap; justify-content:space-between; gap:4px 12px; }
+.calculator-results dd { margin:0; font-weight:700; font-variant-numeric:tabular-nums; overflow-wrap:anywhere; }
+.calculator-schedule summary { cursor:pointer; padding:10px 0; font-weight:600; }
+.calculator-table-wrap { overflow:auto; max-height:25rem; }
+.calculator-table-wrap table { width:100%; white-space:nowrap; }
+@media(max-width:1040px) { .calculator-scenarios.two { grid-template-columns:minmax(0,1fr); } }
+@media(max-width:540px) { .calculator-filters { grid-template-columns:minmax(0,1fr); } }
 .asset-value-choice { margin:16px 0; border:1px solid var(--line); border-radius:12px; padding:12px; min-width:0; }
 .asset-value-choice legend { font-weight:700; padding:0 5px; }
 .asset-research { display:grid; gap:9px; margin:10px 0 16px; }
