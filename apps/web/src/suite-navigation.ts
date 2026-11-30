@@ -6,6 +6,7 @@ export const suiteGroups = [
     ["/physical-assets","Physical assets","Inventory, photos, imports and resale values"],["/stocks-crypto/","Stocks & Crypto","Market Pulse charts, research, watchlists and paper trading"],["/wealth","Net worth","Assets, debts and household net worth"],["/investments","Investments","Holdings, lots and prices"],["/retirement","Retirement","Monthly projections and scenarios"],
   ]},
   {name:"Planning", tools:[
+    ["/calculators","Financial calculators","Compare budget, mortgage, loan, savings, investing, retirement, tax and business scenarios"],
     ["/paychecks","Paychecks","Expected income and pay periods"],["/calendar","Calendar","Paychecks, bills and due dates"],["/bills","Bills","Recurring bills and subscriptions"],["/bills/import","Import bills","Preview and import bill records"],["/goals","Goals","Savings targets and envelopes"],["/debts","Debts","Loan, payment and refinance plans"],["/forecast","Forecast","Cash and paycheck projections"],["/catch-up","Paycheck catch-up","Overdue bills and installments"],["/alerts","Alerts","Upcoming bills and balance alerts"],
   ]},
   {name:"Reports & data", tools:[

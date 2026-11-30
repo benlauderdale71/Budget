@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useState } from "react";
 import { NavLink, Navigate, Route, Routes, useNavigate } from "react-router-dom";
 import { mobileTabs, suiteGroups } from "./suite-navigation.js";
 import { SuiteIcon } from "./SuiteIcon.js";
@@ -26,6 +26,9 @@ import { Receipts } from "./pages/Receipts.js";
 import { Investments, Reports, Retirement, Wealth } from "./pages/Wealth.js";
 import { Assistant, Cases, Checklists, Credit, HelpCenter, Household, ImportPage, Learn, More, Providers, Rules, Settings } from "./pages/Tools.js";
 import { AccountDeletion, PrivacyPolicy } from "./pages/Legal.js";
+import { Loading } from "./ui.js";
+
+const FinancialCalculators = lazy(() => import("./pages/FinancialCalculators.js").then((module) => ({ default: module.FinancialCalculators })));
 
 interface InstallPrompt extends Event {
   prompt: () => Promise<void>;
@@ -168,6 +171,7 @@ export function App() {
         <Route path="/statement-coverage" element={<StatementCoverage/>}/>
         <Route path="/catch-up" element={<CatchUp/>}/>
         <Route path="/forecast" element={<Forecast />} />
+        <Route path="/calculators" element={<Suspense fallback={<Loading label="Loading financial calculators" />}><FinancialCalculators /></Suspense>} />
         <Route path="/receipts" element={<Receipts />} />
         <Route path="/paychecks" element={<Paychecks />} />
         <Route path="/calendar" element={<CalendarPage />} />
