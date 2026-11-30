@@ -35,6 +35,21 @@ export function periodFromDate(iso: string): Period {
   return monthPeriod(year, month);
 }
 
+export function presetSpendingRange(preset: string, today: string) {
+  const month = periodFromDate(today);
+  if (preset === "last-month") {
+    const previous = periodFromDate(addMonths(month.start, -1));
+    return { from: previous.start, to: previous.end };
+  }
+  if (preset === "90-days") return { from: addDays(today, -89), to: today };
+  if (preset === "year") return { from: `${today.slice(0, 4)}-01-01`, to: today };
+  if (preset === "last-year") {
+    const previous = Number(today.slice(0, 4)) - 1;
+    return { from: `${previous}-01-01`, to: `${previous}-12-31` };
+  }
+  return { from: month.start, to: today };
+}
+
 export function addMonths(iso: string, count: number): string {
   assertDate(iso);
   const y = Number(iso.slice(0, 4));

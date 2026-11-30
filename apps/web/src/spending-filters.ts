@@ -1,5 +1,6 @@
 import type { SpendingFilters } from "@budgetcents/domain";
-import { addDays, addMonths, isIsoDate, periodFromDate } from "@budgetcents/domain/dates";
+import { isIsoDate, periodFromDate, presetSpendingRange } from "@budgetcents/domain/dates";
+export { presetSpendingRange };
 
 export const spendingFilterKeys = ["accountId", "bucketId", "group", "merchant", "merchantGroup", "tag", "review", "q"] as const;
 
@@ -10,15 +11,6 @@ export function spendingYearRange(year: number) {
 export function spendingMonthRange(year: number, month: number) {
   const period = periodFromDate(`${year}-${String(month + 1).padStart(2, "0")}-01`);
   return { from: period.start, to: period.end };
-}
-
-export function presetSpendingRange(preset: string, today: string) {
-  const month = periodFromDate(today);
-  if (preset === "last-month") { const last = periodFromDate(addMonths(month.start, -1)); return { from: last.start, to: last.end }; }
-  if (preset === "90-days") return { from: addDays(today, -89), to: today };
-  if (preset === "year") return { from: `${today.slice(0, 4)}-01-01`, to: today };
-  if (preset === "last-year") return spendingYearRange(Number(today.slice(0, 4)) - 1);
-  return { from: month.start, to: today };
 }
 
 export function spendingFiltersFrom(params: URLSearchParams, today: string): SpendingFilters {

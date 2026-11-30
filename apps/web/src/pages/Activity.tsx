@@ -3,7 +3,7 @@ import { useEffect, useId, useRef, useState } from "react";
 import { MerchantCorrections } from "./MerchantCorrections.js";
 import { ImportCategorization } from "./ImportCategorization.js";
 import { CsvSourceDetails, type SourceCell } from "../CsvSourceDetails.js";
-import { useSearchParams } from "react-router-dom";
+import { Link, useSearchParams } from "react-router-dom";
 import { api } from "../api.js";
 import { allows } from "@budgetcents/domain/access";
 import { OwnershipFilter, useHouseholdPeople } from "../ownership.js";
@@ -191,6 +191,20 @@ export function Activity() {
   );
 }
 
+function CommerceDetails({ id, spaceId }: { id: string; spaceId: string }) {
+  const s = useSession();
+  const url = scoped(s.householdId, `/planning-workspaces/commerce-details/${encodeURIComponent(id)}`, spaceId);
+  const result = useLoad(() => api<{ details: Array<{ provider: "amazon" | "venmo"; reference: string; date: string; description: string; recordName: string }> }>(url, { cache: "no-store" }), [url, s.tick, s.incomingRevision]);
+  if (s.user?.privacyMode || !result.data?.details.length) return null;
+  return <details className="card"><summary>Matched Amazon or Venmo statement</summary>
+    <ul className="workspace-list">{result.data.details.map((row) => <li key={JSON.stringify([row.provider, row.reference])}>
+      <strong>{row.provider === "amazon" ? "Amazon" : "Venmo"} · {row.date} · {row.reference}</strong>
+      <span>{row.description || row.recordName}</span>
+    </li>)}</ul>
+    <Link to="/statement-matching">Review statement matches</Link>
+  </details>;
+}
+
 function ImportSource({ txn, onClose }: { txn: Txn; onClose: () => void }) {
   const session = useSession();
   const source = useLoad(() => api<{ rows: { rowNumber: number; cells: SourceCell[] }[] }>(scoped(session.householdId, `/transactions/${txn.id}/import-source`)), [session.householdId, txn.id, session.tick]);
@@ -289,6 +303,7 @@ function TxnForm({ accounts, buckets, expenses, currency, spaceId, existing, onR
   return (
     <Modal title={existing ? "Edit transaction" : "New transaction"} onClose={onClose}>
       <TransactionChangeNotice change={change} onReload={onReload} />
+      {existing?.bankStatus === "posted" && !session.offline && !session.user?.privacyMode && <CommerceDetails id={existing.id} spaceId={spaceId} />}
       {!access.canWrite ? <Notice kind="bad">Your current access does not allow changes to transactions.</Notice> : null}
       <form onSubmit={(event) => form.run(event, async () => {
         if (change.blocked || !access.canWrite) throw new Error("Check your access and load the latest transaction before saving.");

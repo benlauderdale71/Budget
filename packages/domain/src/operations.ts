@@ -1,5 +1,5 @@
 import { addMonths, daysBetween, isIsoDate } from "./dates.js";
-import { minorFactor, multiplyDecimalByMinor } from "./money.js";
+import { divRoundHalfAway, minorFactor, multiplyDecimalByMinor } from "./money.js";
 import { spendingContributions } from "./reports.js";
 import type { EngineInput } from "./types.js";
 
@@ -111,6 +111,56 @@ export type CommerceRecord = {
 };
 
 export type MatchableTransaction = { id: string; date: string; currency: string; amountMinor: number; payee: string };
+
+export type WalletBook = { kind: "wallet-book"; wallets: Array<{ key: string; label: string; chain: "bitcoin" | "solana"; address: string }> };
+export type FundReview = { kind: "fund-review"; assessments: Array<{ key: string; holdingId: string; expenseBps: number | null; stressBps: number | null; source: string }> };
+
+export function portfolioCoverage(positions: Array<{ holdingId: string; symbol: string; marketValueMinor: number | null }>, review: FundReview) {
+  const assessments = new Map(review.assessments.map((item) => [item.holdingId, item]));
+  const symbols = new Map<string, bigint>();
+  let total = 0n, feeCoverage = 0n, expense = 0n, stressCoverage = 0n, shock = 0n;
+  for (const { holdingId, symbol, marketValueMinor } of positions) {
+    if (marketValueMinor == null || !Number.isSafeInteger(marketValueMinor) || marketValueMinor <= 0) continue;
+    const value = BigInt(marketValueMinor);
+    const detail = assessments.get(holdingId);
+    total += value;
+    symbols.set(symbol, (symbols.get(symbol) ?? 0n) + value);
+    if (detail?.expenseBps != null && Number.isInteger(detail.expenseBps)) {
+      feeCoverage += value;
+      expense += value * BigInt(detail.expenseBps);
+    }
+    if (detail?.stressBps != null && Number.isInteger(detail.stressBps)) {
+      stressCoverage += value;
+      shock += value * BigInt(detail.stressBps);
+    }
+  }
+  function safe(value: bigint) {
+    const number = Number(value);
+    return Number.isSafeInteger(number) ? number : null;
+  }
+  return {
+    totalMinor: safe(total), annualFeeMinor: feeCoverage ? safe(divRoundHalfAway(expense, 10_000n)) : null,
+    feeBps: feeCoverage ? safe(divRoundHalfAway(expense, feeCoverage)) : null,
+    feeCoverageBps: total ? safe(divRoundHalfAway(feeCoverage * 10_000n, total)) : null,
+    stressChangeMinor: stressCoverage ? safe(divRoundHalfAway(shock, 10_000n)) : null,
+    stressCoverageBps: total ? safe(divRoundHalfAway(stressCoverage * 10_000n, total)) : null,
+    concentration: [...symbols.entries()].map(([symbol, value]) => ({ symbol, weightBps: Number(divRoundHalfAway(value * 10_000n, total)) }))
+      .sort((a, b) => b.weightBps - a.weightBps || a.symbol.localeCompare(b.symbol)),
+  };
+}
+
+export function isPublicWalletAddress(chain: WalletBook["wallets"][number]["chain"], address: string) {
+  if (chain === "solana") return /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(address);
+  return /^[13][1-9A-HJ-NP-Za-km-z]{25,34}$/.test(address) || /^bc1[qp][023456789acdefghjklmnpqrstuvwxyz]{11,71}$/.test(address);
+}
+
+export function formatChainUnits(raw: string, decimals: number) {
+  const value = BigInt(raw);
+  const factor = 10n ** BigInt(decimals);
+  const absolute = value < 0n ? -value : value;
+  const fraction = String(absolute % factor).padStart(decimals, "0").replace(/0+$/, "");
+  return `${value < 0n ? "-" : ""}${absolute / factor}${fraction ? `.${fraction}` : ""}`;
+}
 
 export function commerceCsvRows(rows: string[][], columns: { reference: number; date: number; amount: number; currency: number; description: number; status: number }, provider: CommerceRecord["provider"], currency: string) {
   const output: CommerceRecord["rows"] = [];

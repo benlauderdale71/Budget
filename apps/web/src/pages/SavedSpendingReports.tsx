@@ -4,7 +4,7 @@ import { api } from "../api.js";
 import { todayISO } from "../format.js";
 import { scoped, useSession } from "../session.js";
 import { presetSpendingRange } from "../spending-filters.js";
-import { ErrorNote, Field } from "../ui.js";
+import { ErrorNote, Field, useLoad } from "../ui.js";
 import { type SavedWorkspace, useWorkspaces } from "./PlanningWorkspace.js";
 
 type Definition = Extract<WorkspacePayload, { kind: "spending-report" }>;
@@ -27,6 +27,7 @@ function SavedReports({ current, onApply }: { current: SpendingFilters; onApply:
   const [period, setPeriod] = useState<Definition["period"]>("fixed");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [sharing, setSharing] = useState("");
   const records = workspace.list?.records.filter((record) => record.payload.kind === "spending-report") ?? [];
 
   async function save(event: React.FormEvent<HTMLFormElement>) {
@@ -66,8 +67,68 @@ function SavedReports({ current, onApply }: { current: SpendingFilters; onApply:
       const dates = period === "fixed" ? {} : presetSpendingRange(period, todayISO());
       return <li key={record.id}><strong>{record.title}</strong><span>{period === "fixed" ? `${filters.from} through ${filters.to}` : periods.find(([key]) => key === period)?.[1]}</span>
         <button className="btn-secondary" type="button" onClick={() => onApply({ ...filters, ...dates })}>Open report</button>
+        <button className="btn-secondary" type="button" disabled={s.offline || !!s.user?.privacyMode} onClick={() => setSharing(sharing === record.id ? "" : record.id)}>{sharing === record.id ? "Close report feeds" : "Manage report feeds"}</button>
         <button className="btn-quiet" type="button" disabled={busy || s.offline} onClick={() => remove(record)}>Delete saved report</button>
+        {sharing === record.id && !s.user?.privacyMode && <ReportFeed key={record.id} recordId={record.id} />}
       </li>;
     })}</ul>}
   </>;
+}
+
+type Feed = { id: string; label: string; expires_at: string; last_read_at: string | null };
+type Issued = { token: string; expiresAt: string; path: string };
+
+function ReportFeed({ recordId }: { recordId: string }) {
+  const s = useSession();
+  const url = scoped(s.householdId, `/planning-workspaces/${recordId}/read-tokens`, s.spaceId);
+  const [tick, setTick] = useState(0);
+  const feeds = useLoad(() => api<{ path: string; tokens: Feed[] }>(url, { cache: "no-store" }), [url, tick]);
+  const [name, setName] = useState("Spreadsheet");
+  const [days, setDays] = useState(30);
+  const [issued, setIssued] = useState<Issued>();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const endpoint = issued ? new URL(issued.path, window.location.origin).href : "";
+
+  async function revoke(id: string) {
+    if (!window.confirm("Revoke access for this report key?")) return;
+    setBusy(true); setError("");
+    try {
+      await api(scoped(s.householdId, `/planning-workspaces/${recordId}/read-tokens/${id}`, s.spaceId), { method: "DELETE" }, { queue: false });
+      setIssued(undefined); setTick((value) => value + 1);
+    } catch (caught) { setError(caught instanceof Error ? caught.message : "Could not revoke report access."); }
+    finally { setBusy(false); }
+  }
+
+  return <section className="card"><h3>Report feed access</h3>
+    <p>Each key reads this saved report and expires automatically. Anyone with the key can read the rows it exports. Keep connected spreadsheets and keys private.</p>
+    {feeds.error && <ErrorNote message={feeds.error} />}
+    {error && <ErrorNote message={error} />}
+    <form className="row" onSubmit={async (event) => {
+      event.preventDefault();
+      setBusy(true); setError(""); setIssued(undefined);
+      try {
+        const received = await api<Issued>(url, { method: "POST", body: JSON.stringify({ label: name, validDays: days }) }, { queue: false });
+        setIssued(received); setTick((value) => value + 1);
+      } catch (caught) { setError(caught instanceof Error ? caught.message : "Could not issue a report key."); }
+      finally { setBusy(false); }
+    }}>
+      <Field label="Key label"><input required value={name} maxLength={150} onChange={(event) => setName(event.target.value)} /></Field>
+      <Field label="Valid for days"><input required type="number" min={1} max={90} value={days} onChange={(event) => setDays(Number(event.target.value))} /></Field>
+      <button className="btn-secondary" disabled={busy || s.offline || !name.trim()}>Create read-only key</button>
+    </form>
+    {issued && <>
+      <p>Copy this key now. It appears once and expires {new Date(issued.expiresAt).toLocaleString()}.</p>
+      <Field label="Report key"><input readOnly value={issued.token} onFocus={(event) => event.target.select()} /></Field>
+      <Field label="JSON endpoint"><input readOnly value={endpoint} onFocus={(event) => event.target.select()} /></Field>
+      <details><summary>Excel Power Query setup</summary>
+        <p>In Excel, create a blank query, open Advanced Editor, and paste the query below. Choose Anonymous for the URL connection if Excel asks. Use Refresh All to pull fresh rows.</p>
+        <Field label="Power Query formula"><textarea readOnly rows={5} value={`let\n  Source = Csv.Document(Web.Contents("${endpoint}?format=csv", [Headers=[Authorization="Bearer ${issued.token}"]]), [Delimiter=",", Encoding=65001, QuoteStyle=QuoteStyle.Csv]),\n  Result = Table.PromoteHeaders(Source, [PromoteAllScalars=true])\nin\n  Result`} onFocus={(event) => event.target.select()} /></Field>
+      </details>
+    </>}
+    {!!feeds.data?.tokens.length && <ul className="workspace-list">{feeds.data.tokens.map((item) => <li key={item.id}>
+      <strong>{item.label}</strong><span>Expires {new Date(item.expires_at).toLocaleString()} · {item.last_read_at ? `Last read ${new Date(item.last_read_at).toLocaleString()}` : "No reads yet"}</span>
+      <button type="button" className="btn-quiet" disabled={busy || s.offline} onClick={() => void revoke(item.id)}>Revoke key</button>
+    </li>)}</ul>}
+  </section>;
 }

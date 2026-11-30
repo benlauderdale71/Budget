@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { commerceCandidates, commerceCsvRows, rentalRecordError, rentalStatement, taxWorksheet, type RentalRecord, type TaxRecord } from "../src/operations.js";
+import { commerceCandidates, commerceCsvRows, portfolioCoverage, rentalRecordError, rentalStatement, taxWorksheet, type RentalRecord, type TaxRecord } from "../src/operations.js";
 import type { EngineInput, Transaction } from "../src/types.js";
 
 it("maps each eligible split once, preserves refunds, and keeps hidden and pending amounts out", () => {
@@ -62,4 +62,18 @@ it("preserves signed Venmo amounts and matches Amazon charges conservatively", (
     { ...seed, id: "too-old", payee: "Amazon", date: "2026-10-20" },
   ]);
   expect(hits.map((row) => row.id)).toEqual(["amazon", "other-payee"]);
+});
+
+it("calculates coverage separately for fees and shocks and aggregates symbol exposure", () => {
+  const metrics = portfolioCoverage([
+    { holdingId: "a", symbol: "CORE", marketValueMinor: 60000 },
+    { holdingId: "b", symbol: "CORE", marketValueMinor: 20000 },
+    { holdingId: "c", symbol: "BOND", marketValueMinor: 20000 },
+    { holdingId: "d", symbol: "MISSING", marketValueMinor: null },
+  ], { kind: "fund-review", assessments: [
+    { key: "fee", holdingId: "a", expenseBps: 20, stressBps: null, source: "" },
+    { key: "shock", holdingId: "c", expenseBps: null, stressBps: -500, source: "" },
+  ] });
+  expect(metrics).toMatchObject({ totalMinor: 100000, annualFeeMinor: 120, feeBps: 20, feeCoverageBps: 6000, stressChangeMinor: -1000,
+    stressCoverageBps: 2000, concentration: [{ symbol: "CORE", weightBps: 8000 }, { symbol: "BOND", weightBps: 2000 }] });
 });

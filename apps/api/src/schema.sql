@@ -383,6 +383,15 @@ CREATE TABLE IF NOT EXISTS quotes (
   currency text NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS brokerage_imports (
+  household_id text NOT NULL REFERENCES households(id) ON DELETE CASCADE,
+  user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  op_id text NOT NULL,
+  fingerprint text NOT NULL,
+  result_json text NOT NULL,
+  PRIMARY KEY(household_id,user_id,op_id)
+);
+
 CREATE TABLE IF NOT EXISTS provider_rate_limits (
   provider text PRIMARY KEY,
   next_at bigint NOT NULL
@@ -1178,6 +1187,17 @@ CREATE TABLE IF NOT EXISTS planning_workspaces (
 );
 CREATE INDEX IF NOT EXISTS planning_workspaces_owner ON planning_workspaces(household_id,space_id,owner_user_id);
 CREATE INDEX IF NOT EXISTS planning_workspaces_recipient ON planning_workspaces(household_id,recipient_user_id,expires_on);
+CREATE TABLE IF NOT EXISTS report_read_tokens (
+  id text PRIMARY KEY,
+  record_id text NOT NULL REFERENCES planning_workspaces(id) ON DELETE CASCADE,
+  record_version integer NOT NULL,
+  token_hash text NOT NULL UNIQUE,
+  label text NOT NULL,
+  created_at text NOT NULL,
+  expires_at text NOT NULL,
+  last_read_at text
+);
+CREATE INDEX IF NOT EXISTS report_read_tokens_record ON report_read_tokens(record_id);
 CREATE TABLE IF NOT EXISTS recurring_suggestion_dismissals (
   user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   space_id text NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,

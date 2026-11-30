@@ -5,6 +5,9 @@ export const suiteGroups = [
     ["/","Home","Household dashboard and recent changes"],["/activity","Activity","Transactions, splits, matching and reconciliation"],["/plan","Budget plan","Categories, envelopes and assignments"],["/accounts","Accounts","Balances, transfers and account access"],["/receipts","Receipts","Scan and review receipts"],["/spending","Spending report","Categories, merchants and purchases"],
   ]},
   {name:"Assets & markets", tools:[
+    ["/portfolio-review","Portfolio fees & risk","Estimate fees, symbol concentration and the impact of price shocks"],
+    ["/wallet-balances","Crypto wallet balances","Check native Bitcoin and Solana balances from public addresses"],
+    ["/brokerage-import","Import brokerage positions","Preview statement holdings, share quantities and optional single lots"],
     ["/rentals","Rental operations","Manage leases, rent, deposits and property maintenance"],
     ["/private-commitments","Investment commitments","Schedule capital calls and track remaining commitments"],
     ["/employee-equity","Employee equity","Track grants, vesting dates and option exercise costs"],
@@ -12,11 +15,13 @@ export const suiteGroups = [
     ["/physical-assets","Physical assets","Inventory, photos, imports and resale values"],["/stocks-crypto/","Stocks & Crypto","Market Pulse charts, research, watchlists and paper trading"],["/wealth","Net worth","Assets, debts and household net worth"],["/investments","Investments","Holdings, lots and prices"],["/retirement","Retirement","Monthly projections and scenarios"],
   ]},
   {name:"Planning", tools:[
+    ["/long-range-plan","Long-range household plan","Project assets, debt, retirement, taxes and healthcare year by year"],
     ["/payment-planner","Paycheck payment planner","Compare what to pay each payday while protecting a cash cushion"],["/what-if","Household what-if planner","Test multiple changes against your forecast and save an action checklist"],
     ["/calculators","Financial calculators","Compare budget, mortgage, loan, savings, investing, retirement, tax and business scenarios"],
     ["/paychecks","Paychecks","Expected income and pay periods"],["/calendar","Calendar","Paychecks, bills and due dates"],["/bills","Bills","Recurring bills and subscriptions"],["/bills/import","Import bills","Preview and import bill records"],["/goals","Goals","Savings targets and envelopes"],["/debts","Debts","Loan, payment and refinance plans"],["/forecast","Forecast","Cash and paycheck projections"],["/catch-up","Paycheck catch-up","Overdue bills and installments"],["/alerts","Alerts","Upcoming bills and balance alerts"],
   ]},
   {name:"Reports & data", tools:[
+    ["/currency-report","Multicurrency report","Consolidate posted activity and account balances using dated exchange rates"],
     ["/statement-matching","Amazon & Venmo matching","Link statements and their descriptions to posted activity"],
     ["/tax-worksheet","Tax worksheet","Map ledger splits to tax labels and export reviewed records"],
     ["/mileage","Business mileage","Record trips and export annual mileage"],

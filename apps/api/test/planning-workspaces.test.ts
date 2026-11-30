@@ -105,6 +105,41 @@ it("requires a visible matching transaction and prevents repeated statement asso
   const payload = { ...body, kind: "commerce", rows: [{ ...row, transactionId: txn.data.id }] };
   expect((await f.call(f.base, f.owner.token, { title: "Order", payload })).status).toBe(200);
   expect((await f.call(f.base, f.owner.token, { title: "Repeated", payload })).status).toBe(409);
+  const details = `${f.base}/commerce-details/${txn.data.id}`;
+  expect((await f.call(details, f.owner.token)).data.details).toEqual([expect.objectContaining({ provider: "amazon", description: "Private order" })]);
+  expect((await f.call(details, f.helper.token)).status).toBe(404);
+});
+
+it("imports investment positions and lots atomically and uses priced holdings in a private plan seed", async () => {
+  const f = await fixture();
+  const account = await f.call(`${f.root}/accounts`, f.owner.token, { name: "Private brokerage", kind: "brokerage", visibility: "private", spaceId: f.spaceId, openingBalanceMinor: 0, openingDate: f.today });
+  expect(account.status).toBe(201);
+  const root = `${f.root}/brokerage-import`;
+  const body = { accountId: account.data.id, currency: "USD", statementDate: f.today, opId: "fixture-import-once", positions: [
+    { symbol: "FUND", name: "Fixture Fund", assetClass: "Equity", quantity: "2.5", basisMinor: 10000, priceMinor: 5500, acquired: addDays(f.today, -60) },
+  ] };
+  expect((await f.call(root, f.owner.token, body)).status).toBe(201);
+  expect((await f.call(root, f.owner.token, body)).data).toEqual({ duplicate: true, holdings: 1, lots: 1 });
+  expect((await f.call(root, f.owner.token, { ...body, opId: "different-operation" })).status).toBe(409);
+  expect((await f.call(root, f.helper.token)).data.accounts).toEqual([]);
+  const { lots } = (await f.call(`${f.root}/lots`, f.owner.token)).data;
+  expect(lots).toEqual([expect.objectContaining({ symbol: "FUND", quantityMicro: 2500000, costBasisMinor: 10000 })]);
+  const seed = `${f.base}/long-plan-start`;
+  expect((await f.call(seed, f.owner.token)).data.investmentsMinor).toBe(13750);
+  expect((await f.call(seed, f.helper.token)).data.investmentsMinor).toBe(0);
+});
+
+it("reports domestic cash flow without calling a currency provider and keeps private balances out of shared views", async () => {
+  const f = await fixture();
+  const account = await f.call(`${f.root}/accounts`, f.owner.token, { name: "Private report account", kind: "checking", visibility: "private", spaceId: f.spaceId, openingBalanceMinor: 9000, openingDate: f.today });
+  expect(account.status).toBe(201);
+  expect((await f.call(`${f.root}/transactions`, f.owner.token, { accountId: account.data.id, spaceId: f.spaceId, date: f.today, type: "expense", amountMinor: -450, payee: "Fixture", bankStatus: "posted", splits: [] })).status).toBe(201);
+  const url = `${f.root}/currency-report`;
+  expect((await f.call(url, f.owner.token)).data).toMatchObject({ base: "USD", balanceMinor: 8550, spendingMinor: 450, missing: [], providerUnavailable: false });
+  expect((await f.call(url, f.helper.token)).data).toMatchObject({ balanceMinor: 0, spendingMinor: 0 });
+  const csv = await f.request(`${url}?format=csv`, f.owner.token);
+  expect(csv.headers.get("cache-control")).toBe("no-store");
+  expect(await csv.text()).toContain("Private report account");
 });
 
 it("keeps recurring detections and expected refunds scoped to visible posted transactions", async () => {
@@ -159,6 +194,39 @@ it("saves a private report definition and rejects unusable ranges or accounts", 
   expect((await f.call(f.base, f.helper.token)).data.records).toEqual([]);
   expect((await f.call(f.base, f.owner.token, { title: "Bad range", payload: { ...payload, filters: { ...payload.filters, from: "1990-01-01" } } })).status).toBe(400);
   expect((await f.call(f.base, f.owner.token, { title: "Bad account", payload: { ...payload, filters: { ...payload.filters, accountId: "missing" } } })).status).toBe(404);
+});
+
+it("issues report keys that only read one saved report and stop working after a change or revocation", async () => {
+  const f = await fixture();
+  const make = async (name: string, amount: number) => {
+    const account = await f.call(`${f.root}/accounts`, f.owner.token, { name, kind: "checking", visibility: "private", spaceId: f.spaceId, openingBalanceMinor: 10000, openingDate: f.today });
+    expect(account.status).toBe(201);
+    expect((await f.call(`${f.root}/transactions`, f.owner.token, { accountId: account.data.id, spaceId: f.spaceId, date: f.today, type: "expense", amountMinor: -amount, payee: name, notes: "Do not export me", bankStatus: "posted", splits: [] })).status).toBe(201);
+    return account.data.id;
+  };
+  const accountId = await make("In scope", 300);
+  await make("Out of scope", 400);
+  const payload = { kind: "spending-report", period: "month", filters: { accountId, from: f.today, to: f.today } };
+  const saved = await f.call(f.base, f.owner.token, { title: "Feed fixture", payload });
+  expect(saved.status).toBe(200);
+  const route = `${f.base}/${saved.data.id}/read-tokens`;
+  const issue = () => f.call(route, f.owner.token, { label: "Worksheet", validDays: 30 });
+  expect((await f.call(route, f.helper.token)).status).toBe(404);
+  const first = await issue();
+  expect(first.status).toBe(201);
+  const auth = first.data.token;
+  const report = await f.call(first.data.path, auth);
+  expect(report.data.rows).toEqual([{ Date: f.today, Merchant: "In scope", Category: "Uncategorized", Currency: "USD", AmountMinor: 300 }]);
+  expect((await f.call("/api/households", auth)).status).toBe(401);
+  expect((await f.call(first.data.path, f.owner.token)).status).toBe(401);
+  const state = await f.call(route, f.owner.token);
+  expect(JSON.stringify(state.data)).not.toContain(auth);
+  expect(state.data.tokens[0].last_read_at).toBeTruthy();
+  expect((await f.call(`${route}/${state.data.tokens[0].id}`, f.owner.token, undefined, "DELETE")).status).toBe(200);
+  expect((await f.call(first.data.path, auth)).status).toBe(401);
+  const second = await issue();
+  expect((await f.call(f.base, f.owner.token, { title: "Changed", payload, id: saved.data.id, version: saved.data.version })).status).toBe(200);
+  expect((await f.call(second.data.path, second.data.token)).status).toBe(401);
 });
 
 it("limits handoff files to the named verified member, expires access, and revokes persistently when a member leaves", async () => {

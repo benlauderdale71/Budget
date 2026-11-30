@@ -43,6 +43,11 @@ const Invoices = lazy(() => import("./pages/Invoices.js").then((module) => ({ de
 const Rentals = lazy(() => import("./pages/Rentals.js").then((module) => ({ default: module.Rentals })));
 const TaxWorksheet = lazy(() => import("./pages/TaxWorksheet.js").then((module) => ({ default: module.TaxWorksheet })));
 const StatementMatching = lazy(() => import("./pages/StatementMatching.js").then((module) => ({ default: module.StatementMatching })));
+const LongRangePlan = lazy(() => import("./pages/LongRangePlan.js").then((module) => ({ default: module.LongRangePlan })));
+const CurrencyReport = lazy(() => import("./pages/CurrencyReport.js").then((module) => ({ default: module.CurrencyReport })));
+const BrokerageImport = lazy(() => import("./pages/BrokerageImport.js").then((module) => ({ default: module.BrokerageImport })));
+const WalletBalances = lazy(() => import("./pages/WalletBalances.js").then((module) => ({ default: module.WalletBalances })));
+const FundReview = lazy(() => import("./pages/FundReview.js").then((module) => ({ default: module.FundReview })));
 
 interface InstallPrompt extends Event {
   prompt: () => Promise<void>;
@@ -200,6 +205,11 @@ export function App() {
         <Route path="/rentals" element={<Suspense fallback={<Loading />}><Rentals /></Suspense>} />
         <Route path="/tax-worksheet" element={<Suspense fallback={<Loading />}><TaxWorksheet /></Suspense>} />
         <Route path="/statement-matching" element={<Suspense fallback={<Loading />}><StatementMatching /></Suspense>} />
+        <Route path="/long-range-plan" element={<Suspense fallback={<Loading />}><LongRangePlan /></Suspense>} />
+        <Route path="/currency-report" element={<Suspense fallback={<Loading />}><CurrencyReport /></Suspense>} />
+        <Route path="/brokerage-import" element={<Suspense fallback={<Loading />}><BrokerageImport /></Suspense>} />
+        <Route path="/wallet-balances" element={<Suspense fallback={<Loading />}><WalletBalances /></Suspense>} />
+        <Route path="/portfolio-review" element={<Suspense fallback={<Loading />}><FundReview /></Suspense>} />
         <Route path="/receipts" element={<Receipts />} />
         <Route path="/paychecks" element={<Paychecks />} />
         <Route path="/calendar" element={<CalendarPage />} />

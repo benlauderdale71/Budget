@@ -1,7 +1,8 @@
 import type { Context, Hono } from "hono";
+import { randomBytes } from "node:crypto";
 import { bodyLimit } from "hono/body-limit";
 import { z } from "zod";
-import { addDays, displayBalance, isIsoDate, isOnBudgetCash, localDate, spendingRangeError, toCsv, type WorkspacePayload, type WorkspaceRecord } from "@budgetcents/domain";
+import { addDays, detailedSpending, displayBalance, incomeRows, isIsoDate, isLiability, isOnBudgetCash, localDate, multiplyDecimalByMinor, presetSpendingRange, spendingRangeError, spendingRows, toCsv, type WorkspacePayload, type WorkspaceRecord } from "@budgetcents/domain";
 import { id, nowIso, sha256 } from "./crypto.js";
 import type { Database } from "./db.js";
 import { ApiError, audit, guidanceFor, loadSpace, lockHousehold, requireMember, type Actor } from "./finance.js";
@@ -9,7 +10,9 @@ import { coverageFor } from "./household-tools.js";
 import { expectedIncomeEvents } from "./income.js";
 import { evidenceZip } from "./evidence-zip.js";
 import { findRecurringCharges, groupBalances, invoiceTotals, merchantKey, refundProgress } from "@budgetcents/domain/finance-expansion";
-import { commerceCandidates, rentalRecordError, taxWorksheet } from "@budgetcents/domain/operations";
+import { commerceCandidates, isPublicWalletAddress, rentalRecordError, taxWorksheet } from "@budgetcents/domain/operations";
+import { longPlanError } from "@budgetcents/domain/lifetime-plan";
+import { publicWallet, readWalletBalance } from "./wallet-balances.js";
 
 const identifier = z.string().min(1).max(180);
 const label = z.string().trim().min(1).max(150);
@@ -19,6 +22,10 @@ const date = z.string().refine(isIsoDate, "Enter a valid date.");
 const optionalDate = z.union([date, z.literal("")]);
 const money = z.number().int().min(0).max(1e13);
 const signedMoney = z.number().int().min(-1e13).max(1e13);
+const year = z.number().int().min(1900).max(2200);
+const bps = z.number().int().min(0).max(10000);
+const returnBps = z.number().int().min(-10000).max(50000);
+const inflationBps = z.number().int().min(-5000).max(15000);
 const ids = z.array(identifier).max(100).refine((values) => new Set(values).size === values.length, "Each item can be selected once.");
 const task = z.object({ key: identifier, label, date: optionalDate, owner: small, done: z.boolean(), amountMinor: money.optional() });
 const tasks = z.array(task).max(100).refine((values) => new Set(values.map((item) => item.key)).size === values.length, "Each task needs a unique identifier.");
@@ -28,6 +35,23 @@ const uniqueRows = <T extends { key: string }>(values: T[]) => new Set(values.ma
 const commerceRow = z.object({ key: identifier, reference: label, date, currency: z.string().regex(/^[A-Z]{3}$/),
   amountMinor: signedMoney.refine((value) => value !== 0, "Enter a nonzero amount."), description: small, transactionId: small });
 const payload = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("fund-review"), assessments: z.array(z.object({
+    key: identifier, holdingId: identifier, expenseBps: bps.nullable(), stressBps: returnBps.nullable(), source: small,
+  })).max(200).refine(uniqueRows) }),
+  z.object({ kind: z.literal("wallet-book"), wallets: z.array(z.object({
+    key: identifier, label, chain: z.enum(["bitcoin", "solana"]), address: z.string().trim().min(26).max(90),
+  })).max(25).refine(uniqueRows) }),
+  z.object({
+    kind: z.literal("long-plan"), currency: z.string().regex(/^[A-Z]{3}$/), startYear: year, years: z.number().int().min(1).max(80), retirementYear: year,
+    cashMinor: money, investmentsMinor: money, traditionalMinor: money, rothMinor: money, debtMinor: money, annualDebtPaymentMinor: money, debtBps: bps,
+    workingIncomeMinor: money, retirementIncomeMinor: money, livingMinor: money, healthMinor: money, postRetirementHealthMinor: money, reserveMinor: money,
+    growthBps: returnBps, inflationBps, stateTaxBps: bps, terminalTaxBps: bps, deductionMinor: money,
+    brackets: z.array(z.object({ key: identifier, startsMinor: money, rateBps: bps })).max(12).refine(uniqueRows),
+    overrides: z.array(z.object({ key: identifier, year, incomeMinor: money.optional(), spendingMinor: money.optional(), healthcareMinor: money.optional(),
+      subsidyMinor: money.optional(), deductionMinor: money.optional(), traditionalDrawMinor: money.optional(), conversionMinor: money.optional(), oneTimeMinor: signedMoney.optional(),
+    })).max(80).refine(uniqueRows),
+    history: z.array(z.object({ year, returnBps, inflationBps })).max(100),
+  }),
   z.object({ kind: z.literal("commerce"), provider: z.enum(["amazon", "venmo"]), rows: z.array(commerceRow).max(100).refine(uniqueRows) }),
   z.object({
     kind: z.literal("tax-mapping"), year: z.number().int().min(1900).max(2200), accountId: small,
@@ -77,7 +101,7 @@ function view(row: Row, userId: string): WorkspaceRecord {
   return { id: row.id, title: row.title, version: Number(row.version), updatedAt: row.updated_at, owned: row.owner_user_id === userId, payload: payload.parse(JSON.parse(row.payload_json)) };
 }
 
-export function mountPlanningWorkspaces(app: Hono, db: Database, actor: (context: Context) => Promise<Actor>) {
+export function mountPlanningWorkspaces(app: Hono, db: Database, actor: (context: Context) => Promise<Actor>, limit: (key: string, max: number) => void) {
   const base = "/api/households/:hid/planning-workspaces";
   app.use(base, bodyLimit({ maxSize: 160_000 }));
   app.use(`${base}/documents`, bodyLimit({ maxSize: 8_200_000 }));
@@ -94,6 +118,84 @@ export function mountPlanningWorkspaces(app: Hono, db: Database, actor: (context
     if (!row) throw new ApiError(404, "Planning record unavailable.");
     return row;
   }
+  const feeds = `${base}/:id/read-tokens`;
+  const publicFeed = "/api/v1/saved-spending";
+  async function reportOwner(c: Context) {
+    const { me, hid, today } = await context(c);
+    const loaded = await loadSpace(db, me, hid, c.req.query("spaceId"));
+    const report = await readRow(hid, me.id, today, c.req.param("id")!);
+    if (report.owner_user_id !== me.id || report.space_id !== loaded.spaceId || report.kind !== "spending-report") throw new ApiError(404, "Saved spending report unavailable.");
+    return report;
+  }
+  app.get(feeds, async (c) => {
+    const report = await reportOwner(c);
+    const tokens = await db.query(`SELECT id,label,created_at,expires_at,last_read_at FROM report_read_tokens WHERE record_id=$1 AND record_version=$2 AND expires_at>$3 ORDER BY created_at DESC`, [report.id, report.version, nowIso()]);
+    return c.json({ path: publicFeed, tokens });
+  });
+  app.post(feeds, bodyLimit({ maxSize: 4000 }), async (c) => {
+    const body = z.object({ label, validDays: z.number().int().min(1).max(90) }).parse(await c.req.json());
+    const hid = c.req.param("hid")!;
+    const issued = await db.tx(async () => {
+      await lockHousehold(db, hid);
+      const report = await reportOwner(c);
+      const issuedAt = nowIso();
+      await db.query("DELETE FROM report_read_tokens WHERE record_id=$1 AND (expires_at<=$2 OR record_version<>$3)", [report.id, issuedAt, report.version]);
+      const [count] = await db.query<{ count: number }>("SELECT COUNT(*) AS count FROM report_read_tokens WHERE record_id=$1", [report.id]);
+      if (Number(count.count) >= 10) throw new ApiError(409, "Revoke a key before adding another one for this report.");
+      const token = `bhq_report_${randomBytes(32).toString("base64url")}`;
+      const expiresAt = new Date(Date.parse(issuedAt) + body.validDays * 86_400_000).toISOString();
+      await db.query(`INSERT INTO report_read_tokens(id,record_id,record_version,token_hash,label,created_at,expires_at)
+        VALUES($1,$2,$3,$4,$5,$6,$7)`, [id(), report.id, report.version, sha256(token), body.label, issuedAt, expiresAt]);
+      return { token, expiresAt, path: publicFeed };
+    });
+    return c.json(issued, 201);
+  });
+  app.delete(`${feeds}/:tokenId`, async (c) => {
+    await db.tx(async () => {
+      await lockHousehold(db, c.req.param("hid")!);
+      const report = await reportOwner(c);
+      await db.query("DELETE FROM report_read_tokens WHERE id=$1 AND record_id=$2", [c.req.param("tokenId"), report.id]);
+    });
+    return c.json({ ok: true });
+  });
+  app.get(publicFeed, async (c) => {
+    const format = z.enum(["json", "csv"]).parse(c.req.query("format") ?? "json");
+    const credential = c.req.header("Authorization")?.match(/^Bearer (bhq_report_[A-Za-z0-9_-]{43})$/i)?.[1];
+    const unavailable = () => new ApiError(401, "A valid report key is required.");
+    if (!credential) throw unavailable();
+    const hash = sha256(credential);
+    const [hint] = await db.query<{ household_id: string }>(`SELECT w.household_id FROM report_read_tokens t JOIN planning_workspaces w ON w.id=t.record_id WHERE t.token_hash=$1`, [hash]);
+    if (!hint) throw unavailable();
+    const result = await db.tx(async () => {
+      const hid = hint.household_id;
+      await lockHousehold(db, hid);
+      const [row] = await db.query<Row & { token_id: string }>(`SELECT w.*,t.id AS token_id FROM report_read_tokens t
+        JOIN planning_workspaces w ON w.id=t.record_id AND w.version=t.record_version
+        JOIN users u ON u.id=w.owner_user_id AND u.deleted_at IS NULL
+        JOIN memberships m ON m.household_id=w.household_id AND m.user_id=w.owner_user_id
+        WHERE t.token_hash=$1 AND t.expires_at>$2 AND w.kind='spending-report'`, [hash, nowIso()]);
+      if (!row) throw unavailable();
+      limit(`saved-spending:${row.token_id}`, 12);
+      const reporter: Actor = { id: row.owner_user_id, email: "", displayName: "", locale: "en-US", timeZone: "UTC", theme: "", privacyMode: false, aiEnabled: false, weekStart: 0 };
+      const loaded = await loadSpace(db, reporter, hid, row.space_id);
+      const saved = view(row, reporter.id).payload;
+      if (saved.kind !== "spending-report" || (saved.filters.accountId && !loaded.visibleAccountIds.has(saved.filters.accountId))) throw unavailable();
+      const filters = saved.period === "fixed" ? saved.filters : { ...saved.filters, ...presetSpendingRange(saved.period, loaded.input.asOf) };
+      const scopedInput = { ...loaded.input, transactions: loaded.input.transactions.filter((txn) =>
+        loaded.visibleAccountIds.has(txn.accountId) && loaded.input.accounts.some((account) => account.id === txn.accountId && account.spaceId === row.space_id)) };
+      const report = detailedSpending(scopedInput, filters);
+      await db.query("UPDATE report_read_tokens SET last_read_at=$1 WHERE id=$2", [nowIso(), row.token_id]);
+      return { from: report.from, to: report.to, currency: report.currency, rows: report.lines.map((line) => ({
+        Date: line.date, Merchant: line.merchant, Category: line.category, Currency: report.currency, AmountMinor: line.amountMinor,
+      })) };
+    });
+    if (format === "csv") {
+      const csv = result.rows.length ? toCsv(result.rows) : "Date,Merchant,Category,Currency,AmountMinor\n";
+      return c.body(csv, 200, { "Content-Type": "text/csv; charset=utf-8", Vary: "Authorization" });
+    }
+    c.header("Vary", "Authorization");
+    return c.json(result);
+  });
 
   app.get(`${base}/snapshot`, async (c) => {
     const { me, hid } = await context(c);
@@ -200,6 +302,48 @@ export function mountPlanningWorkspaces(app: Hono, db: Database, actor: (context
     return c.json({ accounts: accounts.map(({ id, name }) => ({ id, name })), categories: loaded.input.buckets.map(({ id, name, group }) => ({ id, name, group })) });
   });
 
+  app.post(`${base}/wallet-balance`, bodyLimit({ maxSize: 4000 }), async (c) => {
+    const { me } = await context(c);
+    limit(`wallet-balance:${me.id}`, 12);
+    const wallet = publicWallet.parse(await c.req.json());
+    return c.json(await readWalletBalance(wallet));
+  });
+
+  app.get(`${base}/long-plan-start`, async (c) => {
+    const { me, hid } = await context(c);
+    const loaded = await loadSpace(db, me, hid, c.req.query("spaceId"));
+    const { input, balanceTransactions, spaceId } = loaded;
+    const accounts = input.accounts.filter((row) => row.spaceId === spaceId && !row.archived && loaded.visibleAccountIds.has(row.id));
+    const same = accounts.filter((row) => row.currency === input.currency);
+    const amounts = same.map((account) => ({ account, balance: displayBalance(account, balanceTransactions, input.asOf) }));
+    const cashMinor = amounts.filter(({ account }) => ["checking", "savings", "cash"].includes(account.kind)).reduce((sum, item) => sum + item.balance, 0);
+    const debts = amounts.filter(({ account, balance }) => isLiability(account) && balance > 0);
+    const debtMinor = debts.reduce((sum, row) => sum + row.balance, 0);
+    const debtBps = debtMinor && debts.every(({ account }) => account.aprBps != null) ? Math.round(debts.reduce((sum, row) => sum + row.balance * (row.account.aprBps ?? 0), 0) / debtMinor) : null;
+    const annualDebtPaymentMinor = debts.reduce((sum, row) => sum + (row.account.minimumPaymentMinor ?? 0) * 12, 0);
+    const ids = new Map(same.filter((row) => ["brokerage", "retirement", "education", "crypto"].includes(row.kind)).map((row) => [row.id, row.kind]));
+    const holdings = await db.query("SELECT * FROM holdings WHERE household_id=$1 AND account_id=ANY($2::text[])", [hid, [...ids.keys()]]);
+    const symbols = [...new Set(holdings.map((row) => String(row.symbol)))];
+    const quotes = await db.query("SELECT DISTINCT ON(symbol,currency) symbol,currency,price_minor FROM quotes WHERE household_id=$1 AND symbol=ANY($2::text[]) AND as_of<=$3 ORDER BY symbol,currency,as_of DESC,saved_sequence DESC", [hid, symbols, input.asOf]);
+    const latest = new Map(quotes.map((row) => [`${row.symbol}:${row.currency}`, Number(row.price_minor)]));
+    let investmentsMinor = 0, unclassifiedRetirementMinor = 0, unpriced = 0;
+    for (const row of holdings) {
+      const price = row.currency === input.currency ? latest.get(`${row.symbol}:${row.currency}`) : undefined;
+      if (price == null) { unpriced++; continue; }
+      const marketValueMinor = multiplyDecimalByMinor(String(row.quantity), price);
+      if (ids.get(String(row.account_id)) === "retirement") unclassifiedRetirementMinor += marketValueMinor;
+      if (ids.get(String(row.account_id)) === "brokerage" || ids.get(String(row.account_id)) === "crypto") investmentsMinor += marketValueMinor;
+    }
+    const sameIds = new Set(same.map((row) => row.id));
+    const from = addDays(input.asOf, -364);
+    const sample = { ...input, transactions: input.transactions.filter((row) => sameIds.has(row.accountId) && row.currency === input.currency && row.bankStatus === "posted") };
+    const incomeMinor = incomeRows(sample, from, input.asOf).reduce((sum, row) => sum + row.amountMinor, 0);
+    const spendingMinor = spendingRows({ ...sample, transactions: sample.transactions.filter((row) => row.type !== "loan_payment") }, from, input.asOf, () => "total").reduce((sum, row) => sum + row.amountMinor, 0);
+    c.header("Cache-Control", "no-store");
+    return c.json({ asOf: input.asOf, from, currency: input.currency, cashMinor, investmentsMinor, unclassifiedRetirementMinor, unpriced, debtMinor,
+      debtBps, annualDebtPaymentMinor, incomeMinor, spendingMinor, omittedOtherCurrency: accounts.length - same.length });
+  });
+
   app.post(`${base}/commerce-matches`, bodyLimit({ maxSize: 160_000 }), async (c) => {
     const { me, hid } = await context(c);
     const loaded = await loadSpace(db, me, hid, c.req.query("spaceId"));
@@ -208,6 +352,23 @@ export function mountPlanningWorkspaces(app: Hono, db: Database, actor: (context
     const ledger = loaded.input.transactions.filter((txn) => !txn.deleted && txn.date <= loaded.input.asOf && txn.bankStatus === "posted" && loaded.visibleAccountIds.has(txn.accountId) && !["opening", "reconciliation"].includes(txn.type) && amounts.has(`${txn.currency}:${txn.amountMinor}`));
     c.header("Cache-Control", "no-store");
     return c.json({ results: body.rows.map((row) => ({ key: row.key, candidates: commerceCandidates(row, body.provider, ledger) })) });
+  });
+
+  app.get(`${base}/commerce-details/:transactionId`, async (c) => {
+    const { me, hid } = await context(c);
+    const loaded = await loadSpace(db, me, hid, c.req.query("spaceId"));
+    const txn = loaded.input.transactions.find((row) => row.id === c.req.param("transactionId") && row.bankStatus === "posted" && !row.deleted
+      && loaded.visibleAccountIds.has(row.accountId));
+    if (!txn) throw new ApiError(404, "Transaction unavailable.");
+    const records = await db.query<Row>("SELECT * FROM planning_workspaces WHERE household_id=$1 AND space_id=$2 AND owner_user_id=$3 AND kind='commerce'", [hid, loaded.spaceId, me.id]);
+    const details = records.flatMap((record) => {
+      const { payload: saved } = view(record, me.id);
+      if (saved.kind !== "commerce") return [];
+      return saved.rows.filter((row) => row.transactionId === txn.id && commerceCandidates(row, saved.provider, [txn]).length)
+        .map(({ reference, date, description }) => ({ provider: saved.provider, reference, date, description, recordName: record.title }));
+    });
+    c.header("Cache-Control", "no-store");
+    return c.json({ details });
   });
 
   app.get(`${base}/:id/tax-export`, async (c) => {
@@ -287,6 +448,18 @@ export function mountPlanningWorkspaces(app: Hono, db: Database, actor: (context
       await lockHousehold(db, hid);
       const loaded = await loadSpace(db, me, hid, c.req.query("spaceId"));
       const value = body.payload;
+      if (value.kind === "fund-review") {
+        const ids = value.assessments.map((row) => row.holdingId);
+        if (new Set(ids).size !== ids.length) throw new ApiError(400, "Use each holding once within a review.");
+        const visible = await db.query<{ id: string }>("SELECT id FROM holdings WHERE household_id=$1 AND id=ANY($2::text[]) AND account_id=ANY($3::text[])", [hid, ids, [...loaded.visibleAccountIds]]);
+        if (visible.length !== ids.length) throw new ApiError(404, "One or more reviewed holdings are unavailable.");
+      }
+      if (value.kind === "wallet-book" && (value.wallets.some(({ chain, address }) => !isPublicWalletAddress(chain, address))
+        || new Set(value.wallets.map((row) => `${row.chain}:${row.address}`)).size !== value.wallets.length)) throw new ApiError(400, "Use distinct public mainnet addresses for the selected networks.");
+      if (value.kind === "long-plan") {
+        const invalid = longPlanError(value);
+        if (invalid) throw new ApiError(400, invalid);
+      }
       if (value.kind === "commerce") {
         const links = value.rows.filter((row) => row.transactionId);
         const references = new Set(value.rows.map((row) => row.reference));

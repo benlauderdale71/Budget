@@ -16,23 +16,23 @@ The numbering follows the 42-feature competitive review. “Implemented” means
 | 10 | Envelope-enforced debit card | Pending. Requires an issuer and processor, real-time authorization, funding and fallback limits, and network settlement. |
 | 11 | Credit bureau monitoring | Pending. Requires a bureau or reseller contract, enrollment and identity consent, and report and alert delivery. |
 | 12 | Amazon purchase matching | Partial. Map user-supplied purchase and refund CSV columns and confirm suggested matches. Automatic data retrieval and many-to-many order and charge matching remain. |
-| 13 | Venmo enrichment | Partial. Import signed Venmo statement rows and save reviewed references and descriptions against posted activity. Direct sync and enrichment inside the transaction editor remain. |
+| 13 | Venmo enrichment | Partial. Import signed Venmo statement rows and see matched references and descriptions in the transaction editor. Direct sync remains. |
 | 14 | Apple Wallet | Pending. Requires approved FinanceKit entitlement, native iOS integration, Apple-device authorization, and ledger reconciliation. |
 | 15 | Expected refunds | Implemented. Track one return per ledger purchase, combine linked and explicitly selected posted refunds, and flag outstanding and overdue amounts. |
 | 16 | Group expenses and settlement | Partial. Private group books support equal, weighted, and exact splits, recorded reimbursements, and suggested settlements. Participant invitations, shared editing, and payment collection remain. |
-| 17 | Consolidated multicurrency reporting | Pending. Define dated FX conversion rules, configure a rate provider, and distinguish transaction and valuation currencies. |
-| 18 | Brokerage and trade imports | Pending. Add statement or provider ingestion that reconciles transactions, positions, and lots. |
+| 17 | Consolidated multicurrency reporting | Implemented for posted cash flow and book balances in a space. Convert to the household currency using dated reference rates, show missing conversions, and export source and converted amounts. Market-valued consolidation is separate. |
+| 18 | Brokerage and trade imports | Partial. Preview and import brokerage position CSVs, optional dated prices and single lots, with atomic duplicate protection. Transaction-history and direct provider imports remain. |
 | 19 | Dividends and corporate actions | Pending. Apply verified events to holdings, cash, fractional shares, and cost basis with correction history. |
 | 20 | Automatic historical benchmarks and performance | Pending. Add adjusted historical series, cash-flow-adjusted performance, and date and currency alignment. |
-| 21 | Holding-level fund fees and risk | Pending. Add fund reference data, classifications, fee coverage, holding weights, and an explained risk methodology. |
+| 21 | Holding-level fund fees and risk | Partial. Weight entered expense ratios and stress shocks using priced holdings, track coverage, and aggregate symbol concentration. Automated fund reference data and underlying holdings look-through remain. |
 | 22 | Tax-aware lot selection and gains reports | Partial. Preview FIFO, LIFO, highest basis per share, or selected lots, see holding-period classification, then review or export realized gains by year. Wash-sale tracking and jurisdiction-specific adjustments remain. |
-| 23 | Live crypto wallet and exchange balances | Pending. Add read-only chain and exchange adapters, balance freshness, and fee, token, and transfer reconciliation. |
+| 23 | Live crypto wallet and exchange balances | Partial. Save public Bitcoin and Solana addresses and fetch native balances on demand with source and observation time. Token assets, exchange balances, and transfer reconciliation remain. |
 | 24 | Scheduled property and vehicle valuations | Pending. Requires permitted address and VIN valuation feeds, scheduled updates, coverage reporting, and valuation dates. |
 | 25 | Capital calls and commitments | Implemented. Record funds, call and distribution dates, paid amounts, overdue calls, unfunded commitments, and net contributions. |
-| 26 | Integrated multidecade plan | Pending. Join assets, debts, retirement, income, and household scenarios in a common annual model. |
-| 27 | Historical stress testing | Pending. Provide historical return and inflation series and replay them against cash flows and rebalancing. |
-| 28 | Year-by-year taxes and healthcare | Pending. Model tax years, jurisdictions, premiums, subsidies, and statutory updates in a multiyear plan. |
-| 29 | Roth conversion optimization | Pending. Compare conversion paths using multiyear tax rules, benefits interactions, and configurable objectives. |
+| 26 | Integrated multidecade plan | Implemented. Seed the plan from visible cash, debt, priced holdings, and posted activity. Save and export up to 80 annual projections with separate retirement balances and year-specific changes. |
+| 27 | Historical stress testing | Partial. Replay an uploaded sequence of actual returns and inflation against plan cash flows. Built-in licensed historical series and asset-level portfolio rebalancing remain. |
+| 28 | Year-by-year taxes and healthcare | Partial. Model entered progressive tax bands, deductions, health costs, and annual subsidies. Automatic statutory rates, eligibility, and jurisdiction rules remain. |
+| 29 | Roth conversion optimization | Partial. Compare entered conversions with filling user-defined tax bands after retirement. Rank modeled paths by unfunded expenses and after-tax ending position. Statutory limits, benefit interactions, and broader optimization remain. |
 | 30 | Employee equity vesting | Implemented. Save stock grants and dated vesting, distinguish vested and unallocated units, and model entered prices, option exercise cost, and withholding. |
 | 31 | Federal and state filing | Pending. Requires filing coverage, forms and tax-year updates, submission access, verification, and acceptance handling. |
 | 32 | Tax mapping and export | Implemented. Save tax-year, account, and form and line labels, map posted splits or existing codes, review unmapped activity, and export a traceable CSV worksheet. Filing and tax-provider-specific formats are separate. |
@@ -42,7 +42,7 @@ The numbering follows the 42-feature competitive review. “Implemented” means
 | 36 | Invoices and receivables | Partial. Save numbered invoices, download print-ready documents, record payments, and see balances and overdue amounts. Delivery, hosted checkout, and automatic payment matching remain. |
 | 37 | Rental operations | Implemented. Save property records, track leases and rent due, record rent, expenses and deposits, manage maintenance, and export annual rent rolls and cash statements. |
 | 38 | Mileage | Partial. Manual trip capture supports business and personal classification, miles or kilometers, a configurable rate, parking and tolls, and CSV export. Automatic trip detection remains. |
-| 39 | Spreadsheet feeds and custom reports | Partial. Save and reopen private spending reports with fixed or rolling dates and the existing filters and exports. Live spreadsheet refresh and additional report families remain. |
-| 40 | Public developer API and AI connectors | Pending. Add scoped user consent, revocable credentials, stable versions, quotas, and external documentation. |
+| 39 | Spreadsheet feeds and custom reports | Partial. Save filtered reports with fixed or rolling dates, generate expiring report-only keys, and refresh the selected report in Excel through Power Query. Managed spreadsheet integrations and additional report families remain. |
+| 40 | Public developer API and AI connectors | Partial. A versioned JSON/CSV endpoint can read a single opted-in saved spending report using a scoped, expiring, revocable key. Wider API coverage and AI connector authorization remain. |
 | 41 | Local-first and end-to-end encrypted sync | Pending. Requires a sync protocol, device keys, recovery and revocation design, and migration from existing server-side storage. |
 | 42 | Native Apple apps and widgets | Pending. Requires native Apple targets and signing, secure session storage, widgets, and device and distribution testing. |
