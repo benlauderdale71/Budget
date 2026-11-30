@@ -1169,6 +1169,12 @@ CREATE TABLE IF NOT EXISTS planning_workspaces (
 );
 CREATE INDEX IF NOT EXISTS planning_workspaces_owner ON planning_workspaces(household_id,space_id,owner_user_id);
 CREATE INDEX IF NOT EXISTS planning_workspaces_recipient ON planning_workspaces(household_id,recipient_user_id,expires_on);
+CREATE TABLE IF NOT EXISTS recurring_suggestion_dismissals (
+  user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  space_id text NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+  merchant_key text NOT NULL,
+  PRIMARY KEY (user_id,space_id,merchant_key)
+);
 CREATE TABLE IF NOT EXISTS merchant_corrections (
   id text PRIMARY KEY, account_id text NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
   creator_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE, merchant_key text NOT NULL,

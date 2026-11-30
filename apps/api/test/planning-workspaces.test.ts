@@ -35,6 +35,60 @@ async function fixture() {
   return { app, request, call, owner, helper, other, root, base, hid, today, spaceId, evidence };
 }
 
+it("keeps recurring detections and expected refunds scoped to visible posted transactions", async () => {
+  const f = await fixture();
+  const account = await f.call(`${f.root}/accounts`, f.owner.token, { name: "Private purchases", kind: "checking", visibility: "private", spaceId: f.spaceId, openingBalanceMinor: 100000, openingDate: addDays(f.today, -100) });
+  expect(account.status).toBe(201);
+  async function post(day: number, amountMinor: number, type: "expense" | "refund" = "expense", bankStatus = "posted") {
+    const txn = await f.call(`${f.root}/transactions`, f.owner.token, { spaceId: f.spaceId, accountId: account.data.id, date: addDays(f.today, day), payee: "Fixture recurring", amountMinor, type, bankStatus, splits: [] });
+    expect(txn.status).toBe(201);
+    return txn.data.id as string;
+  }
+  await post(-18, -2000);
+  await post(-11, -2000);
+  const purchaseId = await post(-4, -2000);
+  await post(-1, -2000, "expense", "pending");
+  const recurring = `${f.base}/recurring`;
+  const candidates = await f.call(recurring, f.owner.token);
+  expect(candidates.data.suggestions).toEqual([expect.objectContaining({ payee: "Fixture recurring", cadence: "weekly", dismissed: false })]);
+  expect((await f.call(recurring, f.helper.token)).data.suggestions).toEqual([]);
+  const key = candidates.data.suggestions[0].key;
+  expect((await f.call(recurring, f.owner.token, { key, dismissed: true })).status).toBe(200);
+  expect((await f.call(recurring, f.owner.token)).data.suggestions[0].dismissed).toBe(true);
+  expect((await f.call(recurring, f.owner.token, { key, dismissed: false })).status).toBe(200);
+  const { cadence, nextDate, amountMinor, payee } = candidates.data.suggestions[0];
+  expect((await f.call(`${f.root}/schedules`, f.owner.token, { spaceId: f.spaceId, name: "Renamed monthly bill", cadence, nextDate, amountMinor, payee, accountId: account.data.id, direction: "outflow", type: "bill" })).status).toBe(201);
+  expect((await f.call(recurring, f.owner.token)).data.suggestions).toEqual([]);
+  const refundId = await post(-2, 500, "refund");
+  const payload = { kind: "return", purchaseId, expectedMinor: 2000, dueDate: addDays(f.today, -1), reference: "", refundIds: [refundId], cancelled: false, notes: "" };
+  const saved = await f.call(f.base, f.owner.token, { title: "Return fixture", payload });
+  expect(saved.status).toBe(200);
+  expect((await f.call(`${f.base}/returns`, f.owner.token)).data.saved).toEqual([expect.objectContaining({ id: saved.data.id, status: "Overdue", postedMinor: 500, remainderMinor: 1500 })]);
+  expect((await f.call(f.base, f.owner.token, { title: "Duplicate", payload })).status).toBe(409);
+  expect((await f.call(`${f.base}/returns`, f.helper.token)).data).toMatchObject({ purchases: [], refunds: [], saved: [] });
+});
+
+it("saves valid invoice records privately and rejects duplicate numbers and overpayments", async () => {
+  const f = await fixture();
+  const payload = { kind: "invoice", number: "F-01", issuer: "Seller", customer: "Buyer", issueDate: f.today, dueDate: addDays(f.today, 30), state: "issued", taxBps: 0, notes: "", items: [{ key: "work", description: "Work", quantity: 2, unitMinor: 1000 }], payments: [] };
+  const saved = await f.call(f.base, f.owner.token, { title: "Fixture invoice", payload });
+  expect(saved.status).toBe(200);
+  expect((await f.call(f.base, f.owner.token, { title: "Duplicate", payload: { ...payload, number: "f-01" } })).status).toBe(409);
+  expect((await f.call(f.base, f.owner.token, { id: saved.data.id, version: saved.data.version, title: "Fixture invoice", payload: { ...payload, payments: [{ key: "payment", date: f.today, amountMinor: 2001, reference: "" }] } })).status).toBe(400);
+  expect((await f.call(f.base, f.helper.token)).data.records).toEqual([]);
+});
+
+it("saves a private report definition and rejects unusable ranges or accounts", async () => {
+  const f = await fixture();
+  const payload = { kind: "spending-report", period: "last-month", filters: { from: addDays(f.today, -10), to: f.today, tag: "travel" } };
+  const saved = await f.call(f.base, f.owner.token, { title: "Travel expenses", payload });
+  expect(saved.status).toBe(200);
+  expect((await f.call(f.base, f.owner.token)).data.records).toEqual([expect.objectContaining({ payload })]);
+  expect((await f.call(f.base, f.helper.token)).data.records).toEqual([]);
+  expect((await f.call(f.base, f.owner.token, { title: "Bad range", payload: { ...payload, filters: { ...payload.filters, from: "1990-01-01" } } })).status).toBe(400);
+  expect((await f.call(f.base, f.owner.token, { title: "Bad account", payload: { ...payload, filters: { ...payload.filters, accountId: "missing" } } })).status).toBe(404);
+});
+
 it("limits handoff files to the named verified member, expires access, and revokes persistently when a member leaves", async () => {
   const f = await fixture();
   const form = new FormData();

@@ -5,6 +5,7 @@ import { api } from "../api.js";
 import { minorToInput, parseAmount, todayISO } from "../format.js";
 import { scoped, useSession } from "../session.js";
 import { LoanPlans } from "./LoanPlans.js";
+import { RecurringSuggestions } from "./RecurringSuggestions.js";
 import { ErrorNote, Field, Loading, Money, Notice, Page, Spark, useFormError, useLoad } from "../ui.js";
 
 export function Forecast() {
@@ -129,6 +130,7 @@ export function Bills() {
   return (
     <Page title="Bills and subscriptions" lede="A bill schedule is an estimate until it is paid. Skipping one date does not delete the series. Irregular pay belongs on Paychecks and does not add cash.">
       <p><Link className="btn-secondary" to="/bills/import">Upload bills from a file</Link></p>
+      <RecurringSuggestions key={`${session.householdId}:${session.spaceId}`} />
       {focus && !state.data.schedules.some((item) => item.id === focus) ? <Notice kind="bad">That bill is not available in this view.</Notice> : null}
       <ul className="list card">
         {state.data.schedules.map((item) => (

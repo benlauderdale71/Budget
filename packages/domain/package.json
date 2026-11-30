@@ -13,7 +13,8 @@
     "./importers": "./src/importers.ts",
     "./dates": "./src/dates.ts",
     "./asset-identity": "./src/asset-identity.ts",
-    "./household-planning": "./src/household-planning.ts"
+    "./household-planning": "./src/household-planning.ts",
+    "./finance-expansion": "./src/finance-expansion.ts"
   },
   "scripts": {
     "test": "vitest run",

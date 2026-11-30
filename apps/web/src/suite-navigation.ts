@@ -1,8 +1,12 @@
 export const suiteGroups = [
   {name:"Everyday money", tools:[
+    ["/expected-refunds","Expected refunds","Track posted, partial and overdue refunds against purchases"],
+    ["/group-expenses","Group expenses","Split shared costs and track who has been reimbursed"],
     ["/","Home","Household dashboard and recent changes"],["/activity","Activity","Transactions, splits, matching and reconciliation"],["/plan","Budget plan","Categories, envelopes and assignments"],["/accounts","Accounts","Balances, transfers and account access"],["/receipts","Receipts","Scan and review receipts"],["/spending","Spending report","Categories, merchants and purchases"],
   ]},
   {name:"Assets & markets", tools:[
+    ["/private-commitments","Investment commitments","Schedule capital calls and track remaining commitments"],
+    ["/employee-equity","Employee equity","Track grants, vesting dates and option exercise costs"],
     ["/insurance","Insurance inventory & claims","Policies, riders, evidence packets and recovery expenses"],
     ["/physical-assets","Physical assets","Inventory, photos, imports and resale values"],["/stocks-crypto/","Stocks & Crypto","Market Pulse charts, research, watchlists and paper trading"],["/wealth","Net worth","Assets, debts and household net worth"],["/investments","Investments","Holdings, lots and prices"],["/retirement","Retirement","Monthly projections and scenarios"],
   ]},
@@ -12,6 +16,8 @@ export const suiteGroups = [
     ["/paychecks","Paychecks","Expected income and pay periods"],["/calendar","Calendar","Paychecks, bills and due dates"],["/bills","Bills","Recurring bills and subscriptions"],["/bills/import","Import bills","Preview and import bill records"],["/goals","Goals","Savings targets and envelopes"],["/debts","Debts","Loan, payment and refinance plans"],["/forecast","Forecast","Cash and paycheck projections"],["/catch-up","Paycheck catch-up","Overdue bills and installments"],["/alerts","Alerts","Upcoming bills and balance alerts"],
   ]},
   {name:"Reports & data", tools:[
+    ["/mileage","Business mileage","Record trips and export annual mileage"],
+    ["/invoices","Invoices & receivables","Prepare invoices and track payments received"],
     ["/data-verification","Financial data verification","Trace reports to statements, find stale bank feeds and review overlapping imports"],
     ["/reports","Reports","Spending, savings and exports"],["/statement-coverage","Statement coverage","Statement gaps and balance comparisons"],["/import","Import","Bank files, statement PDFs and merchant categories"],["/providers","Connections","Bank and other provider connections"],["/rules","Rules","Payee and category rules"],["/assistant","Assistant","Questions about your ledger"],
   ]},

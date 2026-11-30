@@ -1,13 +1,14 @@
 import type { Context, Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { z } from "zod";
-import { addDays, displayBalance, isIsoDate, isOnBudgetCash, localDate, type WorkspacePayload, type WorkspaceRecord } from "@budgetcents/domain";
+import { addDays, displayBalance, isIsoDate, isOnBudgetCash, localDate, spendingRangeError, type WorkspacePayload, type WorkspaceRecord } from "@budgetcents/domain";
 import { id, nowIso, sha256 } from "./crypto.js";
 import type { Database } from "./db.js";
 import { ApiError, audit, guidanceFor, loadSpace, lockHousehold, requireMember, type Actor } from "./finance.js";
 import { coverageFor } from "./household-tools.js";
 import { expectedIncomeEvents } from "./income.js";
 import { evidenceZip } from "./evidence-zip.js";
+import { findRecurringCharges, groupBalances, invoiceTotals, merchantKey, refundProgress } from "@budgetcents/domain/finance-expansion";
 
 const identifier = z.string().min(1).max(180);
 const label = z.string().trim().min(1).max(150);
@@ -22,7 +23,30 @@ const task = z.object({ key: identifier, label, date: optionalDate, owner: small
 const tasks = z.array(task).max(100).refine((values) => new Set(values.map((item) => item.key)).size === values.length, "Each task needs a unique identifier.");
 const horizon = z.number().int().min(7).max(180);
 const rule = z.object({ id: identifier, defer: z.boolean(), feeMinor: money, annualRate: z.number().min(0).max(1000) });
+const uniqueRows = <T extends { key: string }>(values: T[]) => new Set(values.map((item) => item.key)).size === values.length;
 const payload = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("return"), purchaseId: identifier, expectedMinor: money.positive(), dueDate: date, reference: small, refundIds: ids, cancelled: z.boolean(), notes }),
+  z.object({
+    kind: z.literal("spending-report"), period: z.enum(["fixed", "month", "last-month", "90-days", "year", "last-year"]),
+    filters: z.object({ from: date, to: date, accountId: small.optional(), bucketId: small.optional(), group: small.optional(), merchant: small.optional(),
+      merchantGroup: small.optional(), tag: small.optional(), q: small.optional(), review: small.optional() }),
+  }),
+  z.object({
+    kind: z.literal("group-expenses"),
+    people: z.array(z.object({ key: identifier, name: label })).max(12).refine(uniqueRows),
+    expenses: z.array(z.object({ key: identifier, date, label, payer: identifier, amountMinor: money.positive(),
+      split: z.enum(["equal", "weighted", "exact"]), shares: z.array(z.object({ person: identifier, value: money })).min(1).max(12) })).max(100).refine(uniqueRows),
+    settlements: z.array(z.object({ key: identifier, date, from: identifier, to: identifier, amountMinor: money.positive() })).max(100).refine(uniqueRows),
+  }),
+  z.object({
+    kind: z.literal("invoice"), number: label, issuer: label, customer: label, issueDate: date, dueDate: date,
+    state: z.enum(["draft", "issued", "void"]), taxBps: z.number().int().min(0).max(10000), notes,
+    items: z.array(z.object({ key: identifier, description: label, quantity: z.number().int().min(1).max(10000), unitMinor: z.number().int().min(0).max(100000000) })).max(50).refine(uniqueRows),
+    payments: z.array(z.object({ key: identifier, date, amountMinor: money.positive(), reference: small })).max(100).refine(uniqueRows),
+  }),
+  z.object({ kind: z.literal("mileage"), year: z.number().int().min(1900).max(2200), unit: z.enum(["mi", "km"]), rateMinor: z.number().min(0).max(100000), trips: z.array(z.object({ key: identifier, date, origin: label, destination: label, purpose: small, distanceHundredths: z.number().int().min(1).max(10000000), business: z.boolean(), parkingMinor: money, tollsMinor: money })).max(365).refine(uniqueRows), }),
+  z.object({ kind: z.literal("commitment"), committedMinor: money, events: z.array(z.object({ key: identifier, date, label, type: z.enum(["call", "distribution"]), amountMinor: money.positive(), settled: z.boolean() })).max(150).refine(uniqueRows), notes }),
+  z.object({ kind: z.literal("grant"), grantType: z.enum(["rsu", "iso", "nso", "shares"]), ticker: label, grantDate: date, expiration: optionalDate, grantedUnits: z.number().int().min(1).max(10000000), sharePriceMinor: z.number().int().min(0).max(100000000), strikeMinor: z.number().int().min(0).max(100000000), withholdingBps: z.number().int().min(0).max(10000), vesting: z.array(z.object({ key: identifier, date, units: z.number().int().min(1).max(10000000) })).max(150).refine(uniqueRows), notes }),
   z.object({ kind: z.literal("payments"), accountId: identifier, days: horizon, bufferMinor: money, essentialsMinor: money, useExpectedPay: z.boolean(), rules: z.array(rule).max(150), goal: z.enum(["deadline", "fees", "interest", "smallest"]), tasks }),
   z.object({ kind: z.literal("scenario"), accountId: z.string().max(180), days: horizon, includeExpectedIncome: z.boolean(), changes: z.array(z.object({ key: identifier, label, date, amountMinor: signedMoney, kind: z.enum(["income", "expense", "goal", "debt"]), replacesId: identifier.optional(), interestChangeMinor: signedMoney.optional(), goalId: identifier.optional() })).max(100).refine((items) => {
     const targets = items.flatMap((item) => item.replacesId ? [item.replacesId] : []);
@@ -79,6 +103,55 @@ export function mountPlanningWorkspaces(app: Hono, db: Database, actor: (context
     c.header("Cache-Control", "no-store");
     return c.json({ asOf: start, days, startingMinor: account ? displayBalance(account, loaded.balanceTransactions, start) : loaded.budget.cashPoolMinor,
       events, accounts: accounts.map(({ id, name }) => ({ id, name })), unverified, goals, currency: loaded.member.currency, spaceId: loaded.spaceId });
+  });
+
+  app.get(`${base}/recurring`, async (c) => {
+    const { me, hid, today } = await context(c);
+    const loaded = await loadSpace(db, me, hid, c.req.query("spaceId"));
+    const charges = loaded.input.transactions.filter((txn) => !txn.deleted && txn.bankStatus === "posted" && txn.type === "expense" && !txn.counterAccountId && txn.currency === loaded.member.currency && loaded.visibleAccountIds.has(txn.accountId) && txn.date >= addDays(today, -1500));
+    const existing = loaded.input.schedules ?? [];
+    const dismissals = await db.query<{ merchant_key: string }>("SELECT merchant_key FROM recurring_suggestion_dismissals WHERE user_id=$1 AND space_id=$2", [me.id, loaded.spaceId]);
+    const dismissed = new Set(dismissals.map((item) => item.merchant_key));
+    const suggestions = findRecurringCharges(charges, today).filter((suggestion) => !existing.some((schedule) => !schedule.archived && schedule.direction === "outflow" && (!schedule.accountId || schedule.accountId === suggestion.accountId) && [schedule.name, schedule.payee ?? ""].some((name) => merchantKey(name) === merchantKey(suggestion.payee))));
+    c.header("Cache-Control", "no-store");
+    return c.json({ spaceId: loaded.spaceId, suggestions: suggestions.slice(0, 100).map((item) => ({ ...item, dismissed: dismissed.has(item.key) })) });
+  });
+
+  app.post(`${base}/recurring`, bodyLimit({ maxSize: 4000 }), async (c) => {
+    const { me, hid } = await context(c);
+    const loaded = await loadSpace(db, me, hid, c.req.query("spaceId"));
+    const { key, dismissed } = z.object({ key: z.string().min(1).max(400), dismissed: z.boolean() }).parse(await c.req.json());
+    if (dismissed) {
+      await db.tx(async () => {
+        await lockHousehold(db, hid);
+        await requireMember(db, me.id, hid);
+        const [count] = await db.query<{ count: number }>("SELECT COUNT(*) AS count FROM recurring_suggestion_dismissals WHERE user_id=$1 AND space_id=$2", [me.id, loaded.spaceId]);
+        if (Number(count.count) >= 2000) throw new ApiError(400, "Restore a dismissed suggestion before dismissing another.");
+        await db.query("INSERT INTO recurring_suggestion_dismissals(user_id,space_id,merchant_key) VALUES($1,$2,$3) ON CONFLICT DO NOTHING", [me.id, loaded.spaceId, key]);
+      });
+    } else await db.query("DELETE FROM recurring_suggestion_dismissals WHERE user_id=$1 AND space_id=$2 AND merchant_key=$3", [me.id, loaded.spaceId, key]);
+    return c.json({ ok: true });
+  });
+
+  app.get(`${base}/returns`, async (c) => {
+    const { me, hid, today } = await context(c);
+    const loaded = await loadSpace(db, me, hid, c.req.query("spaceId"));
+    const rows = await db.query<Row>("SELECT * FROM planning_workspaces WHERE household_id=$1 AND space_id=$2 AND owner_user_id=$3 AND kind='return'", [hid, loaded.spaceId, me.id]);
+    const visible = loaded.input.transactions.filter((txn) => !txn.deleted && txn.date <= today && txn.bankStatus === "posted" && loaded.visibleAccountIds.has(txn.accountId) && txn.currency === loaded.member.currency);
+    const purchases = visible.filter((txn) => txn.type === "expense" && txn.amountMinor < 0 && !txn.counterAccountId);
+    const saved = rows.flatMap((row): unknown[] => {
+      const record = view(row, me.id);
+      if (record.payload.kind !== "return") return [];
+      const value = record.payload;
+      const purchase = purchases.find((item) => item.id === value.purchaseId);
+      if (!purchase) return [{ id: record.id, unavailable: true }];
+      const refunds = visible.filter((txn) => txn.type === "refund" && txn.amountMinor > 0 && txn.date >= purchase.date && (txn.refundOfId === purchase.id || (!txn.refundOfId && value.refundIds.includes(txn.id))));
+      const postedMinor = refunds.reduce((total, txn) => total + txn.amountMinor, 0);
+      return [{ id: record.id, unavailable: false, postedMinor, ...refundProgress(value.expectedMinor, postedMinor, value.dueDate, today, value.cancelled), refunds: refunds.map(({id, payee, date, amountMinor}) => ({id, payee, date, amountMinor})) }];
+    });
+    const recent = (rows: typeof visible) => rows.sort((a, b) => b.date.localeCompare(a.date)).slice(0, 150).map(({id, payee, date, amountMinor}) => ({id, payee, date, amountMinor}));
+    c.header("Cache-Control", "no-store");
+    return c.json({ today, saved, purchases: recent(purchases), refunds: recent(visible.filter((txn) => txn.type === "refund" && txn.amountMinor > 0 && !txn.refundOfId)) });
   });
 
   app.get(`${base}/verification`, async (c) => {
@@ -160,6 +233,37 @@ export function mountPlanningWorkspaces(app: Hono, db: Database, actor: (context
       await lockHousehold(db, hid);
       const loaded = await loadSpace(db, me, hid, c.req.query("spaceId"));
       const value = body.payload;
+      if (value.kind === "spending-report") {
+        const invalid = spendingRangeError(value.filters.from, value.filters.to);
+        if (invalid) throw new ApiError(400, invalid);
+        if (value.filters.accountId && !loaded.visibleAccountIds.has(value.filters.accountId)) throw new ApiError(404, "Account unavailable.");
+        if (value.filters.bucketId && value.filters.bucketId !== "uncategorized" && !loaded.input.buckets.some((item) => item.id === value.filters.bucketId)) throw new ApiError(404, "Category unavailable.");
+      }
+      if (value.kind === "return") {
+        const visible = loaded.input.transactions.filter((txn) => !txn.deleted && txn.date <= today && txn.bankStatus === "posted" && loaded.visibleAccountIds.has(txn.accountId) && txn.currency === loaded.member.currency);
+        const purchase = visible.find((txn) => txn.id === value.purchaseId && txn.type === "expense" && txn.amountMinor < 0 && !txn.counterAccountId);
+        if (!purchase || value.expectedMinor > -purchase.amountMinor || value.dueDate < purchase.date) throw new ApiError(400, "Choose an available purchase, a return amount within the purchase total, and a due date on or after the purchase.");
+        const earlier = await db.query<Row>("SELECT * FROM planning_workspaces WHERE household_id=$1 AND space_id=$2 AND owner_user_id=$3 AND kind='return' AND id<>$4", [hid, loaded.spaceId, me.id, body.id ?? ""]);
+        const otherReturns = earlier.map((row) => view(row, me.id).payload).filter((item) => item.kind === "return");
+        if (otherReturns.some((item) => item.purchaseId === purchase.id)) throw new ApiError(409, "This purchase already has a return record. Open that record to update it.");
+        if (value.refundIds.some((refundId) => otherReturns.some((item) => item.refundIds.includes(refundId)) || !visible.some((txn) => txn.id === refundId && txn.type === "refund" && txn.amountMinor > 0 && txn.date >= purchase.date && (!txn.refundOfId || txn.refundOfId === purchase.id)))) throw new ApiError(400, "Choose available posted refunds that have not been linked to a different purchase or return.");
+      }
+      if (value.kind === "grant" && (value.vesting.reduce((sum, row) => sum + row.units, 0) > value.grantedUnits || value.vesting.some((row) => row.date < value.grantDate || (!!value.expiration && row.date > value.expiration)) || (value.expiration && value.expiration < value.grantDate))) throw new ApiError(400, "Vesting must stay within the grant dates and granted units.");
+      if (value.kind === "mileage" && value.trips.some((trip) => !trip.date.startsWith(`${value.year}-`))) throw new ApiError(400, "Every trip must be in the selected year.");
+      if (value.kind === "group-expenses") {
+        try { groupBalances(value); }
+        catch (error) { throw new ApiError(400, error instanceof Error ? error.message : "Review the group expenses and settlements."); }
+      }
+      if (value.kind === "invoice") {
+        const totals = invoiceTotals(value, today);
+        if (value.dueDate < value.issueDate || (value.state === "issued" && (value.issueDate > today || totals.totalMinor <= 0))) throw new ApiError(400, "Use a due date on or after the issue date and include a positive invoice total before issuing.");
+        if ((value.state === "draft" && value.payments.length) || value.payments.some((payment) => payment.date < value.issueDate || payment.date > today) || totals.paidMinor > totals.totalMinor) throw new ApiError(400, "Recorded payments must be dated between issue and today and fit within the invoice total.");
+        const rows = await db.query<Row>("SELECT * FROM planning_workspaces WHERE household_id=$1 AND space_id=$2 AND owner_user_id=$3 AND kind='invoice' AND id<>$4", [hid, loaded.spaceId, me.id, body.id ?? ""]);
+        if (rows.some((row) => {
+          const earlier = view(row, me.id).payload;
+          return earlier.kind === "invoice" && earlier.number.toUpperCase() === value.number.toUpperCase();
+        })) throw new ApiError(409, "This invoice number is already in use in this workspace.");
+      }
       let recipient: string | null = null, expires: string | null = null;
       if (value.kind === "handoff" && value.recipientId) {
         const verified = await db.query(`SELECT u.id FROM memberships m JOIN users u ON u.id=m.user_id AND u.email_verified_at IS NOT NULL AND u.deleted_at IS NULL

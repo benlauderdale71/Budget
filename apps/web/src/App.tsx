@@ -34,6 +34,12 @@ const HouseholdScenarioPlanner = lazy(() => import("./pages/HouseholdPlanning.js
 const DataVerification = lazy(() => import("./pages/DataVerification.js").then((module) => ({ default: module.DataVerification })));
 const InsuranceWorkspace = lazy(() => import("./pages/InsuranceWorkspace.js").then((module) => ({ default: module.InsuranceWorkspace })));
 const FinancialHandoff = lazy(() => import("./pages/FinancialHandoff.js").then((module) => ({ default: module.FinancialHandoff })));
+const ExpectedRefunds = lazy(() => import("./pages/FinanceTrackers.js").then((module) => ({ default: module.ExpectedRefunds })));
+const MileageTracker = lazy(() => import("./pages/FinanceTrackers.js").then((module) => ({ default: module.MileageTracker })));
+const PrivateInvestmentCommitments = lazy(() => import("./pages/InvestmentPlanning.js").then((module) => ({ default: module.PrivateInvestmentCommitments })));
+const EmployeeEquity = lazy(() => import("./pages/InvestmentPlanning.js").then((module) => ({ default: module.EmployeeEquity })));
+const GroupExpenses = lazy(() => import("./pages/GroupExpenses.js").then((module) => ({ default: module.GroupExpenses })));
+const Invoices = lazy(() => import("./pages/Invoices.js").then((module) => ({ default: module.Invoices })));
 
 interface InstallPrompt extends Event {
   prompt: () => Promise<void>;
@@ -182,6 +188,12 @@ export function App() {
         <Route path="/data-verification" element={<Suspense fallback={<Loading />}><DataVerification /></Suspense>} />
         <Route path="/insurance" element={<Suspense fallback={<Loading />}><InsuranceWorkspace /></Suspense>} />
         <Route path="/financial-handoff" element={<Suspense fallback={<Loading />}><FinancialHandoff /></Suspense>} />
+        <Route path="/expected-refunds" element={<Suspense fallback={<Loading />}><ExpectedRefunds /></Suspense>} />
+        <Route path="/mileage" element={<Suspense fallback={<Loading />}><MileageTracker /></Suspense>} />
+        <Route path="/private-commitments" element={<Suspense fallback={<Loading />}><PrivateInvestmentCommitments /></Suspense>} />
+        <Route path="/employee-equity" element={<Suspense fallback={<Loading />}><EmployeeEquity /></Suspense>} />
+        <Route path="/group-expenses" element={<Suspense fallback={<Loading />}><GroupExpenses /></Suspense>} />
+        <Route path="/invoices" element={<Suspense fallback={<Loading />}><Invoices /></Suspense>} />
         <Route path="/receipts" element={<Receipts />} />
         <Route path="/paychecks" element={<Paychecks />} />
         <Route path="/calendar" element={<CalendarPage />} />
