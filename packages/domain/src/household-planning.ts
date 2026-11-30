@@ -4,6 +4,7 @@ import type { CommitmentRecord, GrantRecord, GroupExpenseRecord, InvoiceRecord, 
 import type { SpendingFilters, SpendingLayout } from "./spending-report.js";
 import type { CommerceRecord, FundReview, RentalRecord, TaxRecord, WalletBook } from "./operations.js";
 import type { LongPlan } from "./lifetime-plan.js";
+import type { InvestmentPerformance } from "./performance.js";
 
 export type PlanningGoal = "deadline" | "fees" | "interest" | "smallest";
 export type PlanningEvent = ForecastEvent & { accountId?: string; bucketId?: string | null };
@@ -77,7 +78,7 @@ export function paymentPlan(snapshot: PlanningSnapshot, options: {
 
 export type PlanningTask = { key: string; label: string; date: string; owner: string; done: boolean; amountMinor?: number };
 export type WorkspacePayload =
-  | RefundRecord | MileageRecord | CommitmentRecord | GrantRecord | GroupExpenseRecord | InvoiceRecord | TaxRecord | RentalRecord | CommerceRecord | LongPlan | WalletBook | FundReview
+  | RefundRecord | MileageRecord | CommitmentRecord | GrantRecord | GroupExpenseRecord | InvoiceRecord | TaxRecord | RentalRecord | CommerceRecord | LongPlan | WalletBook | FundReview | InvestmentPerformance
   | { kind: "spending-report"; period: "fixed" | "month" | "last-month" | "90-days" | "year" | "last-year"; filters: SpendingFilters; layout?: SpendingLayout }
   | { kind: "payments"; accountId: string; days: number; bufferMinor: number; essentialsMinor: number; useExpectedPay: boolean; rules: Array<PaymentRule & { id: string }>; goal: PlanningGoal; tasks: PlanningTask[] }
   | { kind: "scenario"; accountId: string; days: number; includeExpectedIncome: boolean; changes: ScenarioChange[]; tasks: PlanningTask[] }

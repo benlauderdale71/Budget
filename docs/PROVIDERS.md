@@ -38,6 +38,8 @@ Personal Venmo users can download an [account statement CSV](https://help.venmo.
 
 ## Prices, lots and retirement
 
+**Provider needed for automatic historical benchmarks.** Configure the server-only `ALPHA_VANTAGE_API_KEY` with a plan and usage rights that cover monthly adjusted data. Investment Performance can then retrieve adjusted USD observations for SPY, VTI, or BND. It compares these ETF proxies with valuations on the same dates. Without an eligible provider, users can import a benchmark series in their portfolio currency. See the [Alpha Vantage API documentation](https://www.alphavantage.co/documentation/).
+
 Set server-only `FINNHUB_API_KEY`. Investments can preview a USD stock/ETF quote and explicitly confirm its source/date. Confirmation changes investment valuation and potentially net worth; it does not post transactions or change cash/Ready to Assign. Stale/expired previews fail. Requests are rate limited across server processes. Delayed/stale dates stay visible. This is an on-request price client, not streaming or a brokerage connection.
 
 Web and Android can add lots to existing holdings, correct basis, preview/confirm a FIFO sale and read realized-gain history. Creation uses an operation id; edits/sales require the current lot revision. Sales reduce holding shares and basis, retaining allocations. **They do not post cash proceeds:** record the matching deposit once separately. Android connected investment controls support USD; use the web for another currency. Wash-sale adjustments, specific-lot election, tax filing, historical benchmark feeds and licensed fund look-through are still absent.

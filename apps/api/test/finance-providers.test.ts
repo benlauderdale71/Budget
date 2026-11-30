@@ -1,6 +1,19 @@
 import { expect, it, vi } from "vitest";
 import { fetchCurrencyPoints } from "../src/currency-reports.js";
 import { publicWallet, readWalletBalance } from "../src/wallet-balances.js";
+import { loadMonthlyBenchmark } from "../src/benchmark-provider.js";
+
+it("reads monthly adjusted closes rather than raw closes and rejects an unexpected symbol", async () => {
+  const data = { "Meta Data": { "2. Symbol": "VTI" }, "Monthly Adjusted Time Series": {
+    "2026-02-27": { "4. close": "99", "5. adjusted close": "101.25" },
+    "2026-01-30": { "4. close": "100", "5. adjusted close": "98.50" },
+  } };
+  const request = vi.fn<typeof fetch>(async () => new Response(JSON.stringify(data)));
+  expect(await loadMonthlyBenchmark("VTI", "fixture", request)).toEqual([{ date: "2026-01-30", level: 98.5 }, { date: "2026-02-27", level: 101.25 }]);
+  const url = new URL(String(request.mock.calls[0][0]));
+  expect(url.searchParams.get("function")).toBe("TIME_SERIES_MONTHLY_ADJUSTED");
+  await expect(loadMonthlyBenchmark("SPY", "fixture", request)).rejects.toMatchObject({ status: 502 });
+});
 
 it("requests only the selected currency range and rejects unrelated rate rows", async () => {
   const mock = vi.fn<typeof fetch>(async () => new Response(JSON.stringify([

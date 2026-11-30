@@ -18,7 +18,8 @@
     "./operations": "./src/operations.ts",
     "./lifetime-plan": "./src/lifetime-plan.ts",
     "./currency-report": "./src/currency-report.ts",
-    "./amazon-matching": "./src/amazon-matching.ts"
+    "./amazon-matching": "./src/amazon-matching.ts",
+    "./performance": "./src/performance.ts"
   },
   "scripts": {
     "test": "vitest run",

@@ -48,6 +48,7 @@ const CurrencyReport = lazy(() => import("./pages/CurrencyReport.js").then((modu
 const BrokerageImport = lazy(() => import("./pages/BrokerageImport.js").then((module) => ({ default: module.BrokerageImport })));
 const WalletBalances = lazy(() => import("./pages/WalletBalances.js").then((module) => ({ default: module.WalletBalances })));
 const FundReview = lazy(() => import("./pages/FundReview.js").then((module) => ({ default: module.FundReview })));
+const InvestmentPerformance = lazy(() => import("./pages/InvestmentPerformance.js").then((module) => ({ default: module.InvestmentPerformance })));
 
 interface InstallPrompt extends Event {
   prompt: () => Promise<void>;
@@ -210,6 +211,7 @@ export function App() {
         <Route path="/brokerage-import" element={<Suspense fallback={<Loading />}><BrokerageImport /></Suspense>} />
         <Route path="/wallet-balances" element={<Suspense fallback={<Loading />}><WalletBalances /></Suspense>} />
         <Route path="/portfolio-review" element={<Suspense fallback={<Loading />}><FundReview /></Suspense>} />
+        <Route path="/investment-performance" element={<Suspense fallback={<Loading />}><InvestmentPerformance /></Suspense>} />
         <Route path="/receipts" element={<Receipts />} />
         <Route path="/paychecks" element={<Paychecks />} />
         <Route path="/calendar" element={<CalendarPage />} />

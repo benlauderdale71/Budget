@@ -37,6 +37,22 @@ async function fixture() {
   return { app, request, call, owner, helper, other, root, base, hid, today, spaceId, evidence };
 }
 
+it("saves a private investment comparison and rejects duplicated dates and a foreign benchmark currency", async () => {
+  const f = await fixture();
+  const values = [
+    { date: addDays(f.today, -30), valueMinor: 100000, externalFlowMinor: 0 },
+    { date: f.today, valueMinor: 115000, externalFlowMinor: 10000 },
+  ];
+  const benchmark = { name: "Fixture", source: "manual", points: values.map(({ date }, index) => ({ date, level: 100 + index })) };
+  const payload = { kind: "performance", currency: "USD", values, benchmark };
+  const created = await f.call(f.base, f.owner.token, { title: "Comparison", payload });
+  expect(created.status).toBe(200);
+  expect((await f.call(f.base, f.owner.token)).data.records[0].payload).toEqual(payload);
+  expect((await f.call(f.base, f.helper.token)).data.records).toEqual([]);
+  expect((await f.call(f.base, f.owner.token, { title: "Repeated date", payload: { ...payload, values: [values[0], values[0]] } })).status).toBe(400);
+  expect((await f.call(f.base, f.owner.token, { title: "Currency conflict", payload: { ...payload, currency: "EUR", benchmark: { ...benchmark, source: "alpha-vantage" } } })).status).toBe(400);
+});
+
 it("keeps a recorded mileage trip private and rejects a trip filed in the wrong year", async () => {
   const f = await fixture();
   const year = Number(f.today.slice(0, 4));

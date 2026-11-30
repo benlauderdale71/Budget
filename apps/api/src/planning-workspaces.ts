@@ -14,6 +14,8 @@ import { commerceCandidates, commerceReference, isPublicWalletAddress, maskPayme
 import { longPlanError } from "@budgetcents/domain/lifetime-plan";
 import { publicWallet, readWalletBalance } from "./wallet-balances.js";
 import { amazonChargeSuggestions, amazonGroupError } from "@budgetcents/domain/amazon-matching";
+import { performanceError } from "@budgetcents/domain/performance";
+import { benchmarkSymbol, loadMonthlyBenchmark, type BenchmarkSymbol } from "./benchmark-provider.js";
 
 const identifier = z.string().min(1).max(180);
 const label = z.string().trim().min(1).max(150);
@@ -41,6 +43,11 @@ const commerceRow = z.object({ key: identifier, reference: label, orderId: label
 const nonemptyIds = ids.refine((values) => values.length > 0, "Select at least one item.");
 const commerceGroup = z.object({ key: identifier, rowKeys: nonemptyIds, transactionIds: nonemptyIds });
 const payload = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("performance"), currency: z.string().regex(/^[A-Z]{3}$/),
+    values: z.array(z.object({ date, valueMinor: money, externalFlowMinor: signedMoney })).max(360),
+    benchmark: z.object({ name: small, source: z.enum(["manual", "alpha-vantage"]),
+      points: z.array(z.object({ date, level: z.number().min(1e-12).max(1e12) })).max(600) }),
+  }),
   z.object({ kind: z.literal("fund-review"), assessments: z.array(z.object({
     key: identifier, holdingId: identifier, expenseBps: bps.nullable(), stressBps: returnBps.nullable(), source: small,
   })).max(200).refine(uniqueRows) }),
@@ -119,6 +126,7 @@ function view(row: Row, userId: string): WorkspaceRecord {
 
 export function mountPlanningWorkspaces(app: Hono, db: Database, actor: (context: Context) => Promise<Actor>, limit: (key: string, max: number) => void) {
   const base = "/api/households/:hid/planning-workspaces";
+  const benchmarkCache = new Map<BenchmarkSymbol, { until: number; points: ReturnType<typeof loadMonthlyBenchmark> }>();
   app.use(base, bodyLimit({ maxSize: 160_000 }));
   app.use(`${base}/documents`, bodyLimit({ maxSize: 8_200_000 }));
   async function context(c: Context) {
@@ -126,6 +134,22 @@ export function mountPlanningWorkspaces(app: Hono, db: Database, actor: (context
     const member = await requireMember(db, me.id, hid);
     return { me, hid, today: localDate(member.timeZone) };
   }
+  app.get(`${base}/benchmark-data`, async (c) => {
+    const { me, today } = await context(c);
+    c.header("Cache-Control", "no-store");
+    const apiKey = process.env.ALPHA_VANTAGE_API_KEY;
+    if (!c.req.query("symbol")) return c.json({ configured: !!apiKey });
+    const symbol = benchmarkSymbol.parse(c.req.query("symbol"));
+    if (!apiKey) throw new ApiError(503, "Provider needed. Configure Alpha Vantage or import a benchmark CSV.");
+    limit(`benchmark-data:${me.id}`, 6);
+    let item = benchmarkCache.get(symbol);
+    if (!item || item.until <= Date.now()) {
+      const points = loadMonthlyBenchmark(symbol, apiKey).catch((error) => { benchmarkCache.delete(symbol); throw error; });
+      item = { points, until: Date.now() + 60 * 60 * 1000 };
+      benchmarkCache.set(symbol, item);
+    }
+    return c.json({ configured: true, name: symbol, points: (await item.points).filter((point) => point.date <= today) });
+  });
   async function readRow(hid: string, userId: string, today: string, recordId: string) {
     const [row] = await db.query<Row>(`SELECT w.* FROM planning_workspaces w WHERE w.household_id=$1 AND w.id=$2 AND (
       w.owner_user_id=$3 OR (w.kind='handoff' AND w.recipient_user_id=$3 AND w.expires_on>=$4
@@ -539,6 +563,12 @@ export function mountPlanningWorkspaces(app: Hono, db: Database, actor: (context
       await lockHousehold(db, hid);
       const loaded = await loadSpace(db, me, hid, c.req.query("spaceId"));
       const value = body.payload;
+      if (value.kind === "performance") {
+        const invalid = performanceError(value);
+        if (invalid) throw new ApiError(400, invalid);
+        if (value.values.some((point) => point.date > today) || value.benchmark.points.some((point) => point.date > today)) throw new ApiError(400, "Use observed values dated today or earlier.");
+        if (value.benchmark.source === "alpha-vantage" && value.currency !== "USD") throw new ApiError(400, "Use a benchmark series in the portfolio reporting currency.");
+      }
       if (value.kind === "fund-review") {
         const ids = value.assessments.map((row) => row.holdingId);
         if (new Set(ids).size !== ids.length) throw new ApiError(400, "Use each holding once within a review.");

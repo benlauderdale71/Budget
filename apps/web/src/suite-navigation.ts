@@ -6,6 +6,7 @@ export const suiteGroups = [
   ]},
   {name:"Assets & markets", tools:[
     ["/portfolio-review","Portfolio fees & risk","Estimate fees, symbol concentration and the impact of price shocks"],
+    ["/investment-performance","Investment performance","Compare returns after cash flows with an adjusted benchmark"],
     ["/wallet-balances","Crypto wallet balances","Check native Bitcoin and Solana balances from public addresses"],
     ["/brokerage-import","Import brokerage positions","Preview statement holdings, share quantities and optional single lots"],
     ["/rentals","Rental operations","Manage leases, rent, deposits and property maintenance"],
