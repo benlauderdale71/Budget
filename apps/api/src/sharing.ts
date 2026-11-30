@@ -324,6 +324,7 @@ export async function removeMember(db: Database, me: Actor, householdId: string,
       if (owners.length < 2) throw new ApiError(409, "Transfer ownership before removing the only owner.");
     }
     await db.query(`DELETE FROM memberships WHERE household_id = $1 AND user_id = $2`, [member.householdId, userId]);
+    await revokePlanningHandoffs(db, member.householdId, userId);
     await releaseReviewer(db, member.householdId, userId, me.id);
     await audit(db, member.householdId, me.id, "membership.remove", "Removed a member's access. Shared records were kept.", "membership", userId);
     return { ok: true, note: "Their access has ended. Shared records and history stay. Their other households and personal account stay." };
@@ -341,10 +342,17 @@ export async function leaveHousehold(db: Database, me: Actor, householdId: strin
       if (!owners.length) throw new ApiError(409, "Transfer ownership before leaving. You are the only owner.");
     }
     await db.query(`DELETE FROM memberships WHERE household_id = $1 AND user_id = $2`, [member.householdId, me.id]);
+    await revokePlanningHandoffs(db, member.householdId, me.id);
     await releaseReviewer(db, member.householdId, me.id, me.id);
     await audit(db, member.householdId, me.id, "membership.leave", "A member left. Shared records were kept.", "membership", me.id);
     return { ok: true, note: "You left this household. Shared records stay. Your other households and personal account stay." };
   });
+}
+
+async function revokePlanningHandoffs(db: Database, householdId: string, userId: string) {
+  await db.query(`UPDATE planning_workspaces SET recipient_user_id=NULL, expires_on=NULL, version=version+1, updated_at=$3,
+    payload_json=(payload_json::jsonb || '{"recipientId":"","expires":""}'::jsonb)::text
+    WHERE household_id=$1 AND kind='handoff' AND recipient_user_id IS NOT NULL AND (owner_user_id=$2 OR recipient_user_id=$2)`, [householdId, userId, nowIso()]);
 }
 
 export async function transferOwnership(db: Database, me: Actor, householdId: string, userId: string) {

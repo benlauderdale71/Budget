@@ -12,7 +12,8 @@
     "./bill-import": "./src/bill-import.ts",
     "./importers": "./src/importers.ts",
     "./dates": "./src/dates.ts",
-    "./asset-identity": "./src/asset-identity.ts"
+    "./asset-identity": "./src/asset-identity.ts",
+    "./household-planning": "./src/household-planning.ts"
   },
   "scripts": {
     "test": "vitest run",
