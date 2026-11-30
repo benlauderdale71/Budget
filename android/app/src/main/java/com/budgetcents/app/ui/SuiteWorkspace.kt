@@ -1,9 +1,11 @@
 package com.budgetcents.app.ui
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.net.Uri
@@ -35,6 +37,10 @@ import java.net.URL
 private fun Uri.sameOrigin(origin: Uri) = scheme == origin.scheme && host.equals(origin.host, true) && effectivePort() == origin.effectivePort()
 private fun Uri.effectivePort() = if (port >= 0) port else if (scheme == "https") 443 else 80
 private fun Uri.isMarket() = path == "/stocks-crypto" || path.orEmpty().startsWith("/stocks-crypto/")
+private fun WebView.isMileagePage(origin: Uri): Boolean {
+    val page = url?.let(Uri::parse) ?: return false
+    return page.scheme == "https" && page.sameOrigin(origin) && page.path == "/mileage"
+}
 private fun external(activity: Activity, uri: Uri) {
     if (uri.scheme !in setOf("https", "http", "mailto", "tel")) return
     runCatching { activity.startActivity(Intent(Intent.ACTION_VIEW, uri)) }.onFailure {
@@ -132,6 +138,19 @@ internal fun SuiteWorkspace(
         hostPort[0]?.postMessage(WebMessage(currentAppearance.toString()))
     }
     fun message(text:String) = Toast.makeText(activity,text,Toast.LENGTH_LONG).show()
+    val locationPrompt = remember { arrayOfNulls<Pair<String, GeolocationPermissions.Callback>>(1) }
+    val locationPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { grants ->
+        val pending = locationPrompt[0]
+        locationPrompt[0] = null
+        pending?.let { (source, callback) ->
+            callback.invoke(source,
+                grants[Manifest.permission.ACCESS_FINE_LOCATION] == true && suite[0]?.isMileagePage(origin) == true && store.userId == owner, false)
+        }
+    }
+    fun cancelLocationPrompt() {
+        locationPrompt[0]?.let { (source, callback) -> callback.invoke(source, false, false) }
+        locationPrompt[0] = null
+    }
     val pick=rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         val files = if (result.resultCode == Activity.RESULT_OK) {
             result.data?.clipData?.let { clip -> Array(clip.itemCount) { clip.getItemAt(it).uri } }
@@ -161,6 +180,20 @@ internal fun SuiteWorkspace(
             mixedContentMode=WebSettings.MIXED_CONTENT_NEVER_ALLOW;setSupportMultipleWindows(false);javaScriptCanOpenWindowsAutomatically=false }
         CookieManager.getInstance().setAcceptThirdPartyCookies(view,false)
         view.webChromeClient=object:WebChromeClient() {
+            override fun onGeolocationPermissionsShowPrompt(source: String, callback: GeolocationPermissions.Callback) {
+                if (!Uri.parse(source).sameOrigin(origin) || !view.isMileagePage(origin) || store.userId != owner || locationPrompt[0] != null) {
+                    callback.invoke(source, false, false)
+                    return
+                }
+                if (activity.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED) {
+                    callback.invoke(source, true, false)
+                    return
+                }
+                locationPrompt[0] = source to callback
+                runCatching { locationPermission.launch(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)) }
+                    .onFailure { cancelLocationPrompt() }
+            }
+            override fun onGeolocationPermissionsHidePrompt() { cancelLocationPrompt() }
             override fun onShowFileChooser(v:WebView, callback:ValueCallback<Array<Uri>>, params:FileChooserParams):Boolean {
                 pendingFile[0]?.onReceiveValue(null);pendingFile[0]=callback
                 return try {pick.launch(params.createIntent());true} catch(_:Exception){pendingFile[0]=null;callback.onReceiveValue(null);true}
@@ -186,7 +219,7 @@ internal fun SuiteWorkspace(
     }
     receiptPdf?.let { path -> ReceiptPdf(path, store, owner) { receiptPdf = null } }
     val content=remember(origin) { PackagedSuite(activity,origin) }
-    DisposableEffect(Unit) { onDispose { pendingFile[0]?.onReceiveValue(null);pendingFile[0]=null;hostPort[0]?.close() } }
+    DisposableEffect(Unit) { onDispose { cancelLocationPrompt();pendingFile[0]?.onReceiveValue(null);pendingFile[0]=null;hostPort[0]?.close() } }
     BackHandler(enabled=market!=null || canBack) {
         if(market!=null) { if(marketBack)charts[0]?.goBack() else market=null }
         else suite[0]?.goBack()
@@ -208,7 +241,7 @@ internal fun SuiteWorkspace(
                             if(r.url.isMarket()){market=r.url.toString();return true}
                             return r.url.path.orEmpty().startsWith("/api/")
                         }
-                        override fun onPageStarted(v:WebView,url:String,icon:Bitmap?) {hostPort[0]?.close();hostPort[0]=null}
+                        override fun onPageStarted(v:WebView,url:String,icon:Bitmap?) {cancelLocationPrompt();hostPort[0]?.close();hostPort[0]=null}
                         override fun doUpdateVisitedHistory(v:WebView,url:String,reload:Boolean){canBack=v.canGoBack();val u=Uri.parse(url);if(u.sameOrigin(origin))savedPath=u.encodedPath.orEmpty()+(u.encodedQuery?.let{"?$it"}?:"")+(u.encodedFragment?.let{"#$it"}?:"")}
                         override fun onPageFinished(v:WebView,url:String) {
                             val u=Uri.parse(url)

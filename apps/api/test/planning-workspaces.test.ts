@@ -37,6 +37,20 @@ async function fixture() {
   return { app, request, call, owner, helper, other, root, base, hid, today, spaceId, evidence };
 }
 
+it("keeps a recorded mileage trip private and rejects a trip filed in the wrong year", async () => {
+  const f = await fixture();
+  const year = Number(f.today.slice(0, 4));
+  const trip = { key: "recorded", date: f.today, origin: "Office", destination: "Client site", purpose: "Site visit",
+    distanceHundredths: 1480, business: true, parkingMinor: 400, tollsMinor: 0 };
+  const payload = { kind: "mileage", year, unit: "mi", rateMinor: 72.5, trips: [trip] };
+  const created = await f.call(f.base, f.owner.token, { title: "Business miles", payload });
+  expect(created.status).toBe(200);
+  const reloaded = await f.call(f.base, f.owner.token);
+  expect(reloaded.data.records.find((record: { id: string }) => record.id === created.data.id)?.payload).toEqual(payload);
+  expect((await f.call(f.base, f.helper.token)).data.records).toEqual([]);
+  expect((await f.call(f.base, f.owner.token, { title: "Wrong year", payload: { ...payload, year: year - 1 } })).status).toBe(400);
+});
+
 it("refreshes an opted-in bank in the background, respects its interval and discards a refresh after it is disabled", async () => {
   const f = await fixture();
   vi.stubEnv("BUDGETCENTS_PROVIDER_KEY", "ab".repeat(32));

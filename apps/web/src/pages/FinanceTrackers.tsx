@@ -8,6 +8,7 @@ import { scoped, useSession } from "../session.js";
 import { ErrorNote, Field, Money, Notice, Page, useLoad } from "../ui.js";
 import { AmountField } from "./PlanningWorkspace.js";
 import { WorkspaceLibrary } from "./PlanningWorkspace.js";
+import { MileageCapture } from "./MileageCapture.js";
 
 type Transaction = { id: string; payee: string; date: string; amountMinor: number };
 type ReturnData = { today: string; purchases: Transaction[]; refunds: Transaction[]; saved: Array<{ id: string; unavailable: boolean; refunds?: Transaction[] }> };
@@ -80,12 +81,17 @@ function MileageForm({ value, change }: { value: MileageRecord; change: (next: M
     const lines = [["Date", "From", "To", "Purpose", "Distance", "Unit", "Business", "Parking", "Tolls", "Currency"], ...value.trips.map((trip) => [trip.date, trip.origin, trip.destination, trip.purpose, trip.distanceHundredths / 100, value.unit, trip.business ? "Yes" : "No", Number(minorToInput(trip.parkingMinor, s.currency)), Number(minorToInput(trip.tollsMinor, s.currency)), s.currency])];
     saveTextFile(lines.map((line) => line.map(csvCell).join(",")).join("\r\n"), `mileage-${value.year}.csv`, "text/csv");
   }
+  const today = todayISO();
+  const hasRoom = value.trips.length < 365;
   return <section className="card"><h2>Mileage log</h2>
     <div className="workspace-grid">
       <Field label="Year"><input type="number" min={1900} max={2200} value={value.year} disabled={!!value.trips.length} onChange={(event) => { const year = Number(event.target.value); change({ ...value, year }); }} /></Field>
       <Field label="Distance unit"><select value={value.unit} disabled={!!value.trips.length} onChange={(event) => change({ ...value, unit: event.target.value as MileageRecord["unit"] })}><option value="mi">Miles</option><option value="km">Kilometers</option></select></Field>
       {!s.user?.privacyMode && <Field label={`Rate per ${value.unit === "mi" ? "mile" : "kilometer"} (${s.currency})`}><input type="number" min={0} step={1 / (10 * currencyFactor)} value={value.rateMinor / currencyFactor} onChange={(event) => change({ ...value, rateMinor: Math.round(Number(event.target.value) * currencyFactor * 10) / 10 })} /></Field>}
     </div>
+    <MileageCapture unit={value.unit} year={value.year} available={hasRoom} add={(date, distanceHundredths) => {
+      change({ ...value, trips: [...value.trips, { key: crypto.randomUUID(), date, origin: "", destination: "", purpose: "", distanceHundredths, business: false, parkingMinor: 0, tollsMinor: 0 }] });
+    }} />
     <p>Business distance {(totals.businessHundredths / 100).toFixed(2)} {value.unit} · Personal distance {(totals.personalHundredths / 100).toFixed(2)} {value.unit} · Total at entered rate including business parking and tolls <Money minor={totals.estimateMinor} />.</p>
     {value.trips.map((trip, index) => <fieldset key={trip.key}><legend>Trip {index + 1}{trip.origin ? ` · ${trip.origin} to ${trip.destination}` : ""}</legend>
       <div className="workspace-grid"><Field label="Date"><input required type="date" min={`${value.year}-01-01`} max={`${value.year}-12-31`} value={trip.date} onChange={(event) => edit(trip.key, { date: event.target.value })} /></Field>
@@ -96,7 +102,7 @@ function MileageForm({ value, change }: { value: MileageRecord; change: (next: M
       <AmountField label="Parking" value={trip.parkingMinor} onValue={(minor) => edit(trip.key, { parkingMinor: minor ?? 0 })} /><AmountField label="Tolls" value={trip.tollsMinor} onValue={(minor) => edit(trip.key, { tollsMinor: minor ?? 0 })} /></div>
       <label><input type="checkbox" checked={trip.business} onChange={(event) => edit(trip.key, { business: event.target.checked })} /> Business trip</label> <button type="button" className="btn-quiet" onClick={() => change({ ...value, trips: value.trips.filter((item) => item.key !== trip.key) })}>Remove trip</button>
     </fieldset>)}
-    <div className="row"><button className="btn-secondary" type="button" disabled={value.trips.length >= 365 || value.year < 1900 || value.year > 2200} onClick={() => change({ ...value, trips: [...value.trips, { key: crypto.randomUUID(), date: todayISO().startsWith(`${value.year}-`) ? todayISO() : `${value.year}-01-01`, origin: "", destination: "", purpose: "", distanceHundredths: 0, business: true, parkingMinor: 0, tollsMinor: 0 }] })}>Add trip</button><button className="btn-secondary" type="button" disabled={!value.trips.length || !!s.user?.privacyMode} onClick={exportFile}>Export trip CSV</button></div>
+    <div className="row"><button className="btn-secondary" type="button" disabled={!hasRoom || value.year < 1900 || value.year > 2200} onClick={() => change({ ...value, trips: [...value.trips, { key: crypto.randomUUID(), date: today.startsWith(`${value.year}-`) ? today : `${value.year}-01-01`, origin: "", destination: "", purpose: "", distanceHundredths: 0, business: true, parkingMinor: 0, tollsMinor: 0 }] })}>Add trip</button><button className="btn-secondary" type="button" disabled={!value.trips.length || !!s.user?.privacyMode} onClick={exportFile}>Export trip CSV</button></div>
     <p className="muted">The estimate uses your entered rate. Check the rules and eligible trips for the reporting period.</p>
   </section>;
 }
