@@ -12,6 +12,7 @@ import { flushAccountMail, mailConfigured } from "./providers/mail.js";
 import { fcmConfigured } from "./providers/fcm.js";
 import { runRemoteAlerts } from "./alerts.js";
 import { mountMarketPulse } from "./market-session.js";
+import { pollBankHistory } from "./providers/bank-sync.js";
 
 const db = await openDatabase();
 if (process.env.SEED_DEMO !== "false") await ensureDemo(db);
@@ -59,6 +60,18 @@ serve({ fetch: app.fetch, port, hostname: process.env.HOST }, () => {
   console.log(`Budget HQ PRO API listening on http://127.0.0.1:${port}`);
   console.log(`Serving the web build from ${webRoot}`);
   if (demoLoginAllowed()) console.log("Sample household login is enabled for this environment.");
+  if (/^[0-9a-f]{64}$/i.test(process.env.BUDGETCENTS_PROVIDER_KEY ?? "")) {
+    let bankPollRunning = false;
+    const pollBanks = async () => {
+      if (bankPollRunning) return;
+      bankPollRunning = true;
+      try { await pollBankHistory(db); }
+      catch { console.error("The background bank sync poll could not finish."); }
+      finally { bankPollRunning = false; }
+    };
+    void pollBanks();
+    setInterval(pollBanks, 60_000).unref();
+  }
   if (mailConfigured()) {
     const pollMail = () => flushAccountMail(db).catch(() => console.error("Account email queue could not be processed. Check mail configuration."));
     void pollMail();

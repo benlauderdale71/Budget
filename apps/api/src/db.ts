@@ -29,6 +29,8 @@ function normalize(row: Record<string, unknown>): Record<string, unknown> {
 
 export async function migrate(db: Database): Promise<void> {
   await db.exec(schemaSql);
+  await db.exec("ALTER TABLE bank_links ADD COLUMN IF NOT EXISTS cache_fetched_at text");
+  await db.exec("UPDATE bank_links SET cache_fetched_at=last_fetch_at WHERE cache_fetched_at IS NULL AND cache_json IS NOT NULL");
   await db.exec(`ALTER TABLE households ADD COLUMN IF NOT EXISTS member_limit integer`);
   await db.exec(`ALTER TABLE households ADD COLUMN IF NOT EXISTS plan_revision integer NOT NULL DEFAULT 0`);
   await db.exec(`ALTER TABLE lots ALTER COLUMN cost_basis_minor DROP NOT NULL`);

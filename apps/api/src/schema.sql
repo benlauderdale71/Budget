@@ -278,8 +278,17 @@ CREATE TABLE IF NOT EXISTS bank_links (
   created_at text NOT NULL,
   last_fetch_at text,
   revoked_at text,
-  cache_json text
+  cache_json text,
+  cache_fetched_at text
 );
+CREATE TABLE IF NOT EXISTS bank_background_sync (
+  link_id text PRIMARY KEY REFERENCES bank_links(id) ON DELETE CASCADE,
+  enabled_at text NOT NULL,
+  next_attempt_at text NOT NULL,
+  last_attempt_at text,
+  last_error text
+);
+CREATE INDEX IF NOT EXISTS bank_background_sync_due ON bank_background_sync(next_attempt_at, link_id);
 CREATE TABLE IF NOT EXISTS bank_previews (
   id text PRIMARY KEY,
   link_id text NOT NULL REFERENCES bank_links(id) ON DELETE CASCADE,

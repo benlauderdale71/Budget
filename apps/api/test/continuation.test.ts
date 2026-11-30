@@ -138,6 +138,9 @@ describe("live plan revisions and later features", () => {
       body: JSON.stringify({ holdingId: holding.body.id, quantityMicro: 1_000_000, proceedsMinor: 3000, expectedRevision: 2, opId: "sale-test", soldOn: "2026-11-12" }),
     }));
     expect(sold.body.gainMinor).toBe(1000);
+    const gains = await api.request(`/api/households/${owner.hid}/lots/gains?year=2026`, { headers: auth(owner.token) });
+    expect(gains.status).toBe(200);
+    expect(await gains.text()).toContain("2020-01-01,2026-11-12,fifo,long-term,1000000,USD,3000,2000,1000");
     const modeled = await json(await api.request(`/api/households/${owner.hid}/retirement/monthly`, {
       method: "POST", headers: auth(owner.token),
       body: JSON.stringify({ portfolioMinor: 2650000, traditionalMinor: 2650000, annualReturnBps: 0, annualSpendingMinor: 0, annualContributionMinor: 0, taxBps: 0, age: 73, months: 1 }),

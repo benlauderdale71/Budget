@@ -1,0 +1,155 @@
+import { addMonths, daysBetween, isIsoDate } from "./dates.js";
+import { minorFactor, multiplyDecimalByMinor } from "./money.js";
+import { spendingContributions } from "./reports.js";
+import type { EngineInput } from "./types.js";
+
+export type TaxRecord = {
+  kind: "tax-mapping";
+  year: number;
+  accountId: string;
+  mappings: Array<{ key: string; source: "category" | "code" | "income"; sourceId: string; form: string; line: string; label: string }>;
+};
+
+export function taxWorksheet(input: EngineInput, value: TaxRecord, visible: ReadonlySet<string>) {
+  const rules = new Map(value.mappings.map((row) => [`${row.source}:${row.sourceId}`, row]));
+  const buckets = new Map(input.buckets.map((row) => [row.id, row.name]));
+  const accounts = new Map(input.accounts.map((row) => [row.id, row.name]));
+  const lines = input.transactions.flatMap((txn) => {
+    if (txn.deleted || txn.excludeFromReports || txn.bankStatus !== "posted" || txn.date > input.asOf || !txn.date.startsWith(`${value.year}-`) || !visible.has(txn.accountId) || (value.accountId && value.accountId !== txn.accountId) || txn.currency !== input.currency) return [];
+    const income = txn.type === "income";
+    const splits = income ? (txn.splits.length ? txn.splits.flatMap((row, index) => row.role === "income" ? [{ index, bucketId: row.bucketId, amountMinor: Math.abs(row.amountMinor) }] : []) : [{ index: 0, bucketId: null, amountMinor: Math.abs(txn.amountMinor) }]) : spendingContributions(txn);
+    return splits.map((part) => {
+      const code = txn.splits[part.index]?.taxCode || txn.taxCode || "";
+      const mapping = (code ? rules.get(`code:${code}`) : undefined) ?? (part.bucketId ? rules.get(`category:${part.bucketId}`) : undefined) ?? (income ? rules.get("income:") : undefined);
+      return { id: txn.id, split: part.index + 1, date: txn.date, payee: txn.payee, account: accounts.get(txn.accountId) ?? "", category: buckets.get(part.bucketId ?? "") ?? "", code,
+        kind: income ? "income" as const : "expense" as const, amountMinor: part.amountMinor, form: mapping?.form ?? "", line: mapping?.line ?? "", label: mapping?.label ?? "" };
+    });
+  }).sort((a, b) => a.date.localeCompare(b.date) || a.id.localeCompare(b.id) || a.split - b.split);
+  const groups = new Map<string, { form: string; line: string; label: string; kind: "income" | "expense"; amountMinor: number; count: number }>();
+  let unmapped = 0;
+  for (const row of lines) {
+    if (!row.form) { unmapped++; continue; }
+    const id = JSON.stringify([row.form, row.line, row.label, row.kind]);
+    const group = groups.get(id) ?? { form: row.form, line: row.line, label: row.label, kind: row.kind, amountMinor: 0, count: 0 };
+    group.amountMinor += row.amountMinor;
+    group.count++;
+    groups.set(id, group);
+  }
+  return { year: value.year, currency: input.currency, unmapped, lines, groups: [...groups.values()] };
+}
+
+export type RentalRecord = {
+  kind: "rental";
+  location: string;
+  currency: string;
+  leases: Array<{ key: string; unit: string; tenant: string; firstDue: string; ends: string; rentMinor: number }>;
+  entries: Array<{ key: string; lease: string; date: string; rentDue: string; kind: "rent" | "expense" | "deposit" | "deposit-return"; amountMinor: number; description: string }>;
+  jobs: Array<{ key: string; title: string; due: string; status: "open" | "scheduled" | "closed" }>;
+};
+
+export function rentalStatement(value: RentalRecord, year: number, today: string) {
+  const start = `${year}-01-01`;
+  const end = `${year}-12-31`;
+  const posted = value.entries.filter((row) => row.date <= today);
+  const period = posted.filter((row) => row.date >= start && row.date <= end);
+  const allocated = new Map<string, number>();
+  for (const entry of posted) {
+    if (entry.kind !== "rent") continue;
+    const key = `${entry.lease}:${entry.rentDue}`;
+    allocated.set(key, (allocated.get(key) ?? 0) + entry.amountMinor);
+  }
+  const rentRoll = value.leases.flatMap((lease) => {
+    if (!isIsoDate(lease.firstDue) || !isIsoDate(lease.ends) || lease.ends < start || lease.firstDue > end) return [];
+    const firstYear = Number(lease.firstDue.slice(0, 4));
+    const offset = Math.max(0, (year - firstYear) * 12 + 1 - Number(lease.firstDue.slice(5, 7)));
+    const scheduled = [];
+    for (let i = offset; i < offset + 12; i++) {
+      const date = addMonths(lease.firstDue, i);
+      if (date > end || date > lease.ends) break;
+      const paidMinor = allocated.get(`${lease.key}:${date}`) ?? 0;
+      scheduled.push({ lease: lease.key, unit: lease.unit, tenant: lease.tenant, date, scheduledMinor: lease.rentMinor, paidMinor, unpaidMinor: Math.max(0, lease.rentMinor - paidMinor) });
+    }
+    return scheduled;
+  });
+  const sum = (kind: RentalRecord["entries"][number]["kind"], rows = period) => rows.reduce((total, row) => total + (row.kind === kind ? row.amountMinor : 0), 0);
+  const through = posted.filter((row) => row.date <= end);
+  const rentReceivedMinor = sum("rent");
+  const expenseMinor = sum("expense");
+  return {
+    rentRoll, period, rentReceivedMinor, expenseMinor, operatingCashMinor: rentReceivedMinor - expenseMinor,
+    overdueMinor: rentRoll.reduce((sum, row) => sum + (row.date < today ? row.unpaidMinor : 0), 0),
+    depositsHeldMinor: sum("deposit", through) - sum("deposit-return", through),
+  };
+}
+
+export function rentalRecordError(value: RentalRecord, today: string) {
+  const leases = new Map(value.leases.map((lease) => [lease.key, lease]));
+  if (value.leases.some((lease) => lease.ends < lease.firstDue)) return "Choose a lease end on or after the first rent date.";
+  const deposits = new Map<string, number>();
+  for (const entry of [...value.entries].sort((a, b) => a.date.localeCompare(b.date) || Number(a.kind === "deposit-return") - Number(b.kind === "deposit-return"))) {
+    if (entry.date > today) return "Record cash activity only after it occurs.";
+    if (entry.kind === "expense") continue;
+    const lease = leases.get(entry.lease);
+    if (!lease) return "Choose an existing lease for every rent and deposit entry.";
+    if (entry.kind === "rent") {
+      if (entry.rentDue < lease.firstDue || entry.rentDue > lease.ends) return "Assign rent to an installment within its lease.";
+      const offset = (Number(entry.rentDue.slice(0, 4)) - Number(lease.firstDue.slice(0, 4))) * 12 + Number(entry.rentDue.slice(5, 7)) - Number(lease.firstDue.slice(5, 7));
+      if (addMonths(lease.firstDue, offset) !== entry.rentDue) return "Assign rent to the scheduled monthly due date.";
+    } else {
+      const balance = (deposits.get(entry.lease) ?? 0) + (entry.kind === "deposit" ? entry.amountMinor : -entry.amountMinor);
+      if (balance < 0) return "A deposit return cannot exceed the amount held for that lease.";
+      deposits.set(entry.lease, balance);
+    }
+  }
+  return null;
+}
+
+export type CommerceRecord = {
+  kind: "commerce";
+  provider: "amazon" | "venmo";
+  rows: Array<{ key: string; reference: string; date: string; currency: string; amountMinor: number; description: string; transactionId: string }>;
+};
+
+export type MatchableTransaction = { id: string; date: string; currency: string; amountMinor: number; payee: string };
+
+export function commerceCsvRows(rows: string[][], columns: { reference: number; date: number; amount: number; currency: number; description: number; status: number }, provider: CommerceRecord["provider"], currency: string) {
+  const output: CommerceRecord["rows"] = [];
+  const references = new Set<string>();
+  const errors: Array<{ row: number; message: string }> = [];
+  let ignored = 0;
+  let duplicate = 0;
+  for (const [index, row] of rows.entries()) {
+    const reference = row[columns.reference]?.trim();
+    if (!reference) { ignored++; continue; }
+    try {
+      const status = row[columns.status]?.trim().toLowerCase();
+      if (status && !["complete", "completed", "posted", "shipped", "delivered", "settled"].includes(status)) { ignored++; continue; }
+      const dayText = row[columns.date]?.trim() ?? "";
+      const iso = dayText.match(/^\d{4}-\d{2}-\d{2}(?=$|[T ])/);
+      const us = dayText.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})(?=$| )/);
+      const date = iso?.[0] ?? (us ? `${us[3]}-${us[1].padStart(2, "0")}-${us[2].padStart(2, "0")}` : "");
+      if (!isIsoDate(date)) throw new Error("Use an ISO or U.S. date.");
+      const unit = (row[columns.currency]?.trim() || currency).toUpperCase();
+      if (!/^[A-Z]{3}$/.test(unit)) throw new Error("Use a three-letter currency.");
+      const number = (row[columns.amount] ?? "").trim().replace(/[\s,$£€]/g, "").replace(/^\((.+)\)$/, "-$1").replace(/^\+/, "");
+      if (!/^-?\d+(\.\d+)?$/.test(number)) throw new Error("Use a decimal amount.");
+      const parsed = multiplyDecimalByMinor(number, minorFactor(unit));
+      if (!Number.isSafeInteger(parsed) || Math.abs(parsed) > 1e13 || parsed === 0) throw new Error("Enter a nonzero amount in range.");
+      const amountMinor = provider === "amazon" ? -parsed : parsed;
+      if (reference.length > 150) throw new Error("Shorten the source reference.");
+      if (references.has(reference)) { duplicate++; continue; }
+      references.add(reference);
+      output.push({ key: `row-${index + 1}`, reference, date, currency: unit, amountMinor, description: (row[columns.description] ?? "").trim().slice(0, 500), transactionId: "" });
+    } catch (error) { errors.push({ row: index + 1, message: error instanceof Error ? error.message : "Invalid row." }); }
+  }
+  return { output, errors, ignored, duplicate };
+}
+
+export function commerceCandidates(row: CommerceRecord["rows"][number], provider: CommerceRecord["provider"], ledger: MatchableTransaction[]) {
+  const merchant = provider === "amazon" ? /amazon|amzn/i : /venmo/i;
+  return ledger.flatMap((txn) => {
+    if (txn.amountMinor !== row.amountMinor || txn.currency !== row.currency) return [];
+    const distance = Math.abs(daysBetween(row.date, txn.date));
+    return distance <= 10 ? [{ ...txn, distance, merchantMatch: merchant.test(txn.payee) }] : [];
+  }).sort((a, b) => Number(b.merchantMatch) - Number(a.merchantMatch) || a.distance - b.distance || a.id.localeCompare(b.id)).slice(0, 10);
+}

@@ -1,7 +1,7 @@
 import type { Context, Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { z } from "zod";
-import { addDays, displayBalance, isIsoDate, isOnBudgetCash, localDate, spendingRangeError, type WorkspacePayload, type WorkspaceRecord } from "@budgetcents/domain";
+import { addDays, displayBalance, isIsoDate, isOnBudgetCash, localDate, spendingRangeError, toCsv, type WorkspacePayload, type WorkspaceRecord } from "@budgetcents/domain";
 import { id, nowIso, sha256 } from "./crypto.js";
 import type { Database } from "./db.js";
 import { ApiError, audit, guidanceFor, loadSpace, lockHousehold, requireMember, type Actor } from "./finance.js";
@@ -9,6 +9,7 @@ import { coverageFor } from "./household-tools.js";
 import { expectedIncomeEvents } from "./income.js";
 import { evidenceZip } from "./evidence-zip.js";
 import { findRecurringCharges, groupBalances, invoiceTotals, merchantKey, refundProgress } from "@budgetcents/domain/finance-expansion";
+import { commerceCandidates, rentalRecordError, taxWorksheet } from "@budgetcents/domain/operations";
 
 const identifier = z.string().min(1).max(180);
 const label = z.string().trim().min(1).max(150);
@@ -24,7 +25,20 @@ const tasks = z.array(task).max(100).refine((values) => new Set(values.map((item
 const horizon = z.number().int().min(7).max(180);
 const rule = z.object({ id: identifier, defer: z.boolean(), feeMinor: money, annualRate: z.number().min(0).max(1000) });
 const uniqueRows = <T extends { key: string }>(values: T[]) => new Set(values.map((item) => item.key)).size === values.length;
+const commerceRow = z.object({ key: identifier, reference: label, date, currency: z.string().regex(/^[A-Z]{3}$/),
+  amountMinor: signedMoney.refine((value) => value !== 0, "Enter a nonzero amount."), description: small, transactionId: small });
 const payload = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("commerce"), provider: z.enum(["amazon", "venmo"]), rows: z.array(commerceRow).max(100).refine(uniqueRows) }),
+  z.object({
+    kind: z.literal("tax-mapping"), year: z.number().int().min(1900).max(2200), accountId: small,
+    mappings: z.array(z.object({ key: identifier, source: z.enum(["category", "code", "income"]), sourceId: small, form: label, line: label, label: small })).max(150).refine(uniqueRows),
+  }),
+  z.object({
+    kind: z.literal("rental"), location: small, currency: z.string().regex(/^[A-Z]{3}$/),
+    leases: z.array(z.object({ key: identifier, unit: label, tenant: label, firstDue: date, ends: date, rentMinor: money.positive() })).max(40).refine(uniqueRows),
+    entries: z.array(z.object({ key: identifier, lease: small, date, rentDue: optionalDate, kind: z.enum(["rent", "expense", "deposit", "deposit-return"]), amountMinor: money.positive(), description: small })).max(300).refine(uniqueRows),
+    jobs: z.array(z.object({ key: identifier, title: label, due: optionalDate, status: z.enum(["open", "scheduled", "closed"]) })).max(75).refine(uniqueRows),
+  }),
   z.object({ kind: z.literal("return"), purchaseId: identifier, expectedMinor: money.positive(), dueDate: date, reference: small, refundIds: ids, cancelled: z.boolean(), notes }),
   z.object({
     kind: z.literal("spending-report"), period: z.enum(["fixed", "month", "last-month", "90-days", "year", "last-year"]),
@@ -159,7 +173,7 @@ export function mountPlanningWorkspaces(app: Hono, db: Database, actor: (context
     const loaded = await loadSpace(db, me, hid, c.req.query("spaceId"));
     const year = z.coerce.number().int().min(1900).max(2200).parse(c.req.query("year") ?? loaded.input.asOf.slice(0, 4));
     const coverage = await coverageFor(db, loaded, year);
-    const links = await db.query<{ label: string; last_fetch_at: string | null }>("SELECT label,last_fetch_at FROM bank_links WHERE household_id=$1 AND user_id=$2 AND revoked_at IS NULL", [hid, me.id]);
+    const links = await db.query<{ label: string; cache_fetched_at: string | null }>("SELECT label,cache_fetched_at FROM bank_links WHERE household_id=$1 AND user_id=$2 AND revoked_at IS NULL", [hid, me.id]);
     const accounts = coverage.accounts.map((account) => {
       const transactions = loaded.balanceTransactions.filter((txn) => !txn.deleted && txn.accountId === account.accountId && txn.date.startsWith(`${year}-`));
       const candidates = new Map<string, typeof transactions>();
@@ -175,7 +189,47 @@ export function mountPlanningWorkspaces(app: Hono, db: Database, actor: (context
         sources: { file: transactions.filter((txn) => !!txn.importBatchId).length, linked: transactions.filter((txn) => !txn.importBatchId && !!txn.providerTransactionId).length, manual: transactions.filter((txn) => !txn.importBatchId && !txn.providerTransactionId && txn.type !== "opening").length }, overlap };
     });
     c.header("Cache-Control", "no-store");
-    return c.json({ ...coverage, accounts, asOf: loaded.input.asOf, links: links.map((link) => ({ name: link.label, lastFetch: link.last_fetch_at, stale: !link.last_fetch_at || link.last_fetch_at.slice(0, 10) < addDays(loaded.input.asOf, -3) })) });
+    return c.json({ ...coverage, accounts, asOf: loaded.input.asOf, links: links.map((link) => ({ name: link.label, lastFetch: link.cache_fetched_at, stale: !link.cache_fetched_at || link.cache_fetched_at.slice(0, 10) < addDays(loaded.input.asOf, -3) })) });
+  });
+
+  app.get(`${base}/tax-options`, async (c) => {
+    const { me, hid } = await context(c);
+    const loaded = await loadSpace(db, me, hid, c.req.query("spaceId"));
+    const accounts = loaded.input.accounts.filter((account) => loaded.visibleAccountIds.has(account.id) && account.currency === loaded.member.currency);
+    c.header("Cache-Control", "no-store");
+    return c.json({ accounts: accounts.map(({ id, name }) => ({ id, name })), categories: loaded.input.buckets.map(({ id, name, group }) => ({ id, name, group })) });
+  });
+
+  app.post(`${base}/commerce-matches`, bodyLimit({ maxSize: 160_000 }), async (c) => {
+    const { me, hid } = await context(c);
+    const loaded = await loadSpace(db, me, hid, c.req.query("spaceId"));
+    const body = z.object({ provider: z.enum(["amazon", "venmo"]), rows: z.array(commerceRow).max(100).refine(uniqueRows) }).parse(await c.req.json());
+    const amounts = new Set(body.rows.map((row) => `${row.currency}:${row.amountMinor}`));
+    const ledger = loaded.input.transactions.filter((txn) => !txn.deleted && txn.date <= loaded.input.asOf && txn.bankStatus === "posted" && loaded.visibleAccountIds.has(txn.accountId) && !["opening", "reconciliation"].includes(txn.type) && amounts.has(`${txn.currency}:${txn.amountMinor}`));
+    c.header("Cache-Control", "no-store");
+    return c.json({ results: body.rows.map((row) => ({ key: row.key, candidates: commerceCandidates(row, body.provider, ledger) })) });
+  });
+
+  app.get(`${base}/:id/tax-export`, async (c) => {
+    const { me, hid, today } = await context(c);
+    const loaded = await loadSpace(db, me, hid, c.req.query("spaceId"));
+    const row = await readRow(hid, me.id, today, c.req.param("id"));
+    const record = view(row, me.id);
+    const value = record.payload;
+    if (!record.owned || row.space_id !== loaded.spaceId || value.kind !== "tax-mapping") throw new ApiError(404, "Tax worksheet unavailable.");
+    if (value.accountId && !loaded.visibleAccountIds.has(value.accountId)) throw new ApiError(404, "The selected account is unavailable.");
+    const result = taxWorksheet(loaded.input, value, loaded.visibleAccountIds);
+    c.header("Cache-Control", "no-store");
+    if (c.req.query("format") === "csv") {
+      const csv = toCsv(result.lines.map((line) => ({
+        Date: line.date, Transaction: line.id, Split: line.split, Payee: line.payee, Account: line.account, Category: line.category,
+        "Existing tax code": line.code, Type: line.kind, Currency: result.currency, "Amount in minor units": line.amountMinor,
+        Form: line.form, Line: line.line, Label: line.label, Mapped: line.form ? "Yes" : "No",
+      })));
+      return c.body(csv, 200, { "Content-Type": "text/csv; charset=utf-8", "Content-Disposition": `attachment; filename="tax-worksheet-${value.year}.csv"` });
+    }
+    const { lines, ...summary } = result;
+    return c.json({ ...summary, rowCount: lines.length, unmappedPreview: lines.filter((line) => !line.form).slice(0, 25) });
   });
 
   app.get(base, async (c) => {
@@ -233,6 +287,39 @@ export function mountPlanningWorkspaces(app: Hono, db: Database, actor: (context
       await lockHousehold(db, hid);
       const loaded = await loadSpace(db, me, hid, c.req.query("spaceId"));
       const value = body.payload;
+      if (value.kind === "commerce") {
+        const links = value.rows.filter((row) => row.transactionId);
+        const references = new Set(value.rows.map((row) => row.reference));
+        const transactionIds = new Set(links.map((row) => row.transactionId));
+        if (references.size !== value.rows.length || transactionIds.size !== links.length) throw new ApiError(400, "Use each source reference and ledger transaction only once within an import.");
+        const ledger = new Map(loaded.input.transactions.filter((txn) => !txn.deleted && txn.date <= loaded.input.asOf && txn.bankStatus === "posted" && loaded.visibleAccountIds.has(txn.accountId) && !["opening", "reconciliation"].includes(txn.type)).map((txn) => [txn.id, txn]));
+        if (links.some((row) => {
+          const txn = ledger.get(row.transactionId);
+          return !txn || !commerceCandidates(row, value.provider, [txn]).length;
+        })) throw new ApiError(400, "Check that each match is a visible posted transaction with the same currency and amount within ten days.");
+        const prior = await db.query<Row>("SELECT * FROM planning_workspaces WHERE household_id=$1 AND space_id=$2 AND owner_user_id=$3 AND kind='commerce' AND id<>$4", [hid, loaded.spaceId, me.id, body.id ?? ""]);
+        if (prior.some((record) => {
+          const saved = view(record, me.id).payload;
+          return saved.kind === "commerce" && saved.provider === value.provider && saved.rows.some((row) => references.has(row.reference) || (row.transactionId && transactionIds.has(row.transactionId)));
+        })) throw new ApiError(409, "A source reference or matched ledger entry from this provider already belongs to another saved import.");
+      }
+      if (value.kind === "tax-mapping") {
+        if (value.accountId && !loaded.visibleAccountIds.has(value.accountId)) throw new ApiError(404, "Account unavailable.");
+        const keys = value.mappings.map(({ source, sourceId }) => `${source}:${sourceId}`);
+        if (new Set(keys).size !== keys.length || value.mappings.some(({ source, sourceId }) => source === "income" ? !!sourceId : !sourceId || (source === "category" && !loaded.input.buckets.some((bucket) => bucket.id === sourceId)))) throw new ApiError(400, "Use each available category, tax code, or income fallback once.");
+      }
+      if (value.kind === "rental") {
+        const invalid = rentalRecordError(value, today);
+        if (invalid) throw new ApiError(400, invalid);
+        if (!body.id && value.currency !== loaded.member.currency) throw new ApiError(400, "Choose the household currency for a new rental.");
+        if (body.id) {
+          const [prior] = await db.query<Row>("SELECT * FROM planning_workspaces WHERE id=$1 AND household_id=$2 AND space_id=$3 AND owner_user_id=$4 AND kind='rental'", [body.id, hid, loaded.spaceId, me.id]);
+          if (prior) {
+            const saved = view(prior, me.id).payload;
+            if (saved.kind === "rental" && saved.currency !== value.currency) throw new ApiError(400, "Keep the original currency for this rental.");
+          }
+        }
+      }
       if (value.kind === "spending-report") {
         const invalid = spendingRangeError(value.filters.from, value.filters.to);
         if (invalid) throw new ApiError(400, invalid);

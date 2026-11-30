@@ -14,7 +14,8 @@
     "./dates": "./src/dates.ts",
     "./asset-identity": "./src/asset-identity.ts",
     "./household-planning": "./src/household-planning.ts",
-    "./finance-expansion": "./src/finance-expansion.ts"
+    "./finance-expansion": "./src/finance-expansion.ts",
+    "./operations": "./src/operations.ts"
   },
   "scripts": {
     "test": "vitest run",

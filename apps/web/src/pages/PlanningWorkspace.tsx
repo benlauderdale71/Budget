@@ -8,17 +8,18 @@ import { ErrorNote, Field, Loading, Notice, useLoad } from "../ui.js";
 export type SavedWorkspace = WorkspaceRecord & { documents?: Array<{ id: string; filename: string }> };
 export type WorkspaceList = { records: SavedWorkspace[]; recipients: Array<{ id: string; name: string }> };
 
-export function AmountField({ label, value, onValue, signed = false }: { label: string; value: number | null; onValue: (value: number | null) => void; signed?: boolean }) {
-  const { currency, user } = useSession();
+export function AmountField({ label, value, onValue, signed = false, currency }: { label: string; value: number | null; onValue: (value: number | null) => void; signed?: boolean; currency?: string }) {
+  const session = useSession();
+  const unit = currency ?? session.currency;
   const [draft, setDraft] = useState<string | null>(null);
   const [error, setError] = useState("");
-  if (user?.privacyMode) return <Field label={label}><input value="Hidden" readOnly disabled /></Field>;
-  return <Field label={label}><input inputMode="decimal" value={draft ?? (value == null ? "" : minorToInput(value, currency))} aria-invalid={!!error} onChange={(event) => {
+  if (session.user?.privacyMode) return <Field label={label}><input value="Hidden" readOnly disabled /></Field>;
+  return <Field label={label}><input inputMode="decimal" value={draft ?? (value == null ? "" : minorToInput(value, unit))} aria-invalid={!!error} onChange={(event) => {
     const input = event.target.value;
     setDraft(input); setError("");
     if (!input.trim()) { onValue(null); return; }
     try {
-      const amount = parseAmount(input, currency);
+      const amount = parseAmount(input, unit);
       if ((!signed && amount < 0) || Math.abs(amount) > 1e13) throw new Error("outside range");
       onValue(amount);
     } catch { setError("Enter a valid amount."); }

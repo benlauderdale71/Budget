@@ -1,6 +1,7 @@
 import type { Context, Hono } from "hono";
 import { z } from "zod";
-import { realizeFifo, type TaxLot } from "@budgetcents/domain";
+import { toCsv, type TaxLot } from "@budgetcents/domain";
+import { lotHoldingPeriod, realizeLots, type LotMethod, type LotSale } from "@budgetcents/domain/lots";
 import type { Database } from "./db.js";
 import { num, str } from "./db.js";
 import { id, nowIso, sha256 } from "./crypto.js";
@@ -29,6 +30,23 @@ export function mountInvestmentLots(app: Hono, db: Database, actor: (c: Context)
   }
   async function write(userId: string, hid: string) { await lockHousehold(db, hid); assertWrite(await requireMember(db, userId, hid)); }
   async function increment(holdingId: string) { await db.query(`UPDATE holdings SET lot_revision = lot_revision + 1 WHERE id = $1`, [holdingId]); }
+  app.get("/api/households/:hid/lots/gains", async (c) => {
+    const me = await actor(c); const hid = c.req.param("hid");
+    const year = z.coerce.number().int().min(1900).max(2200).parse(c.req.query("year"));
+    const ids = new Map((await visible(me.id, hid)).map((h) => [String(h.id), h]));
+    const saved = await db.query(`SELECT * FROM lot_sales WHERE household_id=$1 AND sold_on BETWEEN $2 AND $3 ORDER BY sold_on,id`, [hid, `${year}-01-01`, `${year}-12-31`]);
+    const rows = saved.flatMap((row) => {
+      const h = ids.get(String(row.holding_id));
+      if (!h) return [];
+      const result = JSON.parse(String(row.result_json)) as { currency?: string; method?: LotMethod; sales?: Array<LotSale & { acquired?: string }> };
+      return (result.sales ?? []).map((item) => ({
+        Symbol: String(h.symbol), "Sale ID": String(row.id), "Lot ID": item.lotId, Acquired: item.acquired ?? "", Sold: String(row.sold_on),
+        Method: result.method ?? "fifo", "Holding period": lotHoldingPeriod(item.acquired ?? "", String(row.sold_on)), "Quantity in millionths": item.quantityMicro,
+        Currency: result.currency ?? String(h.currency), "Proceeds in minor units": item.proceedsMinor, "Basis in minor units": item.basisMinor, "Gain in minor units": item.gainMinor,
+      }));
+    });
+    return c.body(toCsv(rows), 200, { "Cache-Control": "no-store", "Content-Type": "text/csv; charset=utf-8", "Content-Disposition": `attachment; filename="realized-gains-${year}.csv"` });
+  });
   app.get("/api/households/:hid/lots", async (c) => {
     const me = await actor(c); const hid = c.req.param("hid");
     return c.json(await db.tx(async () => {
@@ -78,7 +96,9 @@ export function mountInvestmentLots(app: Hono, db: Database, actor: (c: Context)
   });
   for (const operation of ["preview", "sell"] as const) app.post(`/api/households/:hid/lots/${operation}`, async (c) => {
     const me = await actor(c); const hid = c.req.param("hid");
-    const body = z.object({ holdingId: z.string(), quantityMicro: integer.positive(), proceedsMinor: integer, soldOn: date, expectedRevision: integer, opId: z.string().min(1).max(100) }).parse(await c.req.json());
+    const body = z.object({ holdingId: z.string(), quantityMicro: integer.positive(), proceedsMinor: integer, soldOn: date, expectedRevision: integer, opId: z.string().min(1).max(100),
+      method: z.enum(["fifo", "lifo", "highest-basis", "specific"]).optional(), lotIds: z.array(z.string().min(1).max(180)).max(100).optional(),
+    }).parse(await c.req.json());
     return c.json(await db.tx(async () => {
       await write(me.id, hid); const h = await holding(me.id, hid, body.holdingId);
       const hash = sha256(JSON.stringify(body));
@@ -89,13 +109,19 @@ export function mountInvestmentLots(app: Hono, db: Database, actor: (c: Context)
       }
       if (Number(h.lot_revision) !== body.expectedRevision) throw new ApiError(409, "The lots changed. Reload and review this sale again.");
       const rows = await db.query(`SELECT * FROM lots WHERE holding_id = $1 ORDER BY acquired, id`, [h.id]);
-      if (rows.some((r) => r.cost_basis_minor == null)) throw new ApiError(400, "Add the missing cost basis before recording this sale. Missing basis is not zero.");
-      const lots: TaxLot[] = rows.map((r) => ({ id: String(r.id), quantityMicro: Number(r.quantity), costBasisMinor: num(r.cost_basis_minor), acquired: String(r.acquired) }));
       if (body.quantityMicro > shares(String(h.quantity))) throw new ApiError(409, "The sale exceeds the holding's shares.");
-      const result = realizeFifo(lots, body.quantityMicro, body.proceedsMinor);
-      if (result.sales.some((s) => lots.find((l) => l.id === s.lotId)!.acquired > body.soldOn)) throw new ApiError(400, "A sale cannot precede acquisition of its lots.");
+      const method = body.method ?? "fifo";
+      const eligible = rows.filter((row) => String(row.acquired) <= body.soldOn && (method !== "specific" || body.lotIds?.includes(String(row.id))));
+      if (method === "specific" && (!body.lotIds?.length || eligible.length !== body.lotIds.length)) throw new ApiError(400, "Choose distinct lots acquired on or before the sale date.");
+      if (eligible.some((r) => r.cost_basis_minor == null)) throw new ApiError(400, "Add the missing cost basis before recording this sale. Missing basis is not zero.");
+      const lots: TaxLot[] = eligible.map((r) => ({ id: String(r.id), quantityMicro: Number(r.quantity), costBasisMinor: num(r.cost_basis_minor), acquired: String(r.acquired) }));
+      const result = realizeLots(lots, body.quantityMicro, body.proceedsMinor, method, body.lotIds);
+      const sales = result.sales.map((line) => {
+        const acquired = lots.find((lot) => lot.id === line.lotId)!.acquired;
+        return { ...line, acquired, holdingPeriod: lotHoldingPeriod(acquired, body.soldOn) };
+      });
       const basis = result.sales.reduce((n, s) => n + s.basisMinor, 0);
-      if (operation === "preview") return { gainMinor: result.gainMinor, basisMinor: basis, currency: String(h.currency), sales: result.sales, note: "Preview only. No holding, lot, or cash transaction was changed." };
+      if (operation === "preview") return { gainMinor: result.gainMinor, basisMinor: basis, currency: String(h.currency), sales, method, note: "Preview only. No holding, lot, or cash transaction was changed." };
       const remaining = new Map(result.remaining.map((l) => [l.id, l]));
       for (const lot of lots) {
         const rest = remaining.get(lot.id);
@@ -105,7 +131,7 @@ export function mountInvestmentLots(app: Hono, db: Database, actor: (c: Context)
       const holdingBasis = h.cost_basis_minor == null || num(h.cost_basis_minor) < basis ? null : num(h.cost_basis_minor) - basis;
       await db.query(`UPDATE holdings SET quantity = $1, cost_basis_minor = $2, lot_revision = lot_revision + 1 WHERE id = $3`, [quantity(shares(String(h.quantity)) - body.quantityMicro), holdingBasis, h.id]);
       const saleId = id();
-      const saved = { id: saleId, currency: String(h.currency), gainMinor: result.gainMinor, proceedsMinor: body.proceedsMinor, basisMinor: basis, quantityMicro: body.quantityMicro, sales: result.sales.map((s) => ({ ...s, acquired: lots.find((l) => l.id === s.lotId)!.acquired })), revision: Number(h.lot_revision) + 1, note: "Sale history saved and holding reduced. Record the matching proceeds once in the cash ledger separately. This is not a tax return." };
+      const saved = { id: saleId, currency: String(h.currency), gainMinor: result.gainMinor, proceedsMinor: body.proceedsMinor, basisMinor: basis, quantityMicro: body.quantityMicro, sales, method, revision: Number(h.lot_revision) + 1, note: "Sale history saved and holding reduced. Record the matching proceeds once in the cash ledger separately. This is not a tax return." };
       await db.query(`INSERT INTO lot_sales (id, household_id, holding_id, user_id, op_id, request_hash, sold_on, result_json, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`, [saleId, hid, h.id, me.id, body.opId, hash, body.soldOn, JSON.stringify(saved), nowIso()]);
       await audit(db, hid, me.id, "lot.sell", "Recorded a lot sale. No cash transaction was created.", "account", String(h.account_id));
       return { ...saved, duplicate: false };

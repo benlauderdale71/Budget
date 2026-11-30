@@ -4,18 +4,40 @@ import { scoped, useAccess, useSession } from "../session.js";
 import { Field, Money, Notice, useFormError, useLoad } from "../ui.js";
 
 type BankRow = { externalId: string; date: string; amountMinor: number; payee: string; status: "new" | "imported" | "changed" };
-type BankAccount = { externalAccountId: string; name: string; currency: string; referenceBalance: string; rows: BankRow[] };
-type BankPreview = { previewId: string; accounts: BankAccount[]; warnings: string[]; note: string };
+type BankAccount = { externalAccountId: string; name: string; currency: string; referenceBalance: string; balanceDate: number; rows: BankRow[] };
+type BankPreview = { previewId: string; accounts: BankAccount[]; warnings: string[]; note: string; fetchedAt?: string };
+type BankLink = { id: string; label: string; auto_enabled_at: string | null; cache_fetched_at: string | null; next_attempt_at: string | null; last_error: string | null };
+const localTime = (timestamp: string) => new Date(timestamp).toLocaleString();
 
 export function BankConnection() {
   const session = useSession();
   const access = useAccess();
   const [tick, setTick] = useState(0);
-  const state = useLoad(() => api<{ configured: boolean; links: { id: string; label: string }[] }>(scoped(session.householdId, "/providers/simplefin")), [session.householdId, tick]);
+  const state = useLoad(() => api<{ configured: boolean; links: BankLink[] }>(scoped(session.householdId, "/providers/simplefin"), { cache: "no-store" }), [session.householdId, tick, session.incomingRevision]);
   const [preview, setPreview] = useState<(BankPreview & { linkId: string }) | null>(null);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState("");
   const form = useFormError();
+
+  async function openPreview(linkId: string, saved: boolean) {
+    setBusy(true); form.setError("");
+    try {
+      const data = await api<BankPreview>(scoped(session.householdId, `/providers/simplefin/${linkId}/preview${saved ? "?saved=1" : ""}`), { method: "POST" }, { queue: false });
+      setPreview({ ...data, linkId });
+      setTick((value) => value + 1);
+    } catch (error) { form.setError(error instanceof Error ? error.message : "Bank preview failed."); }
+    finally { setBusy(false); }
+  }
+
+  async function setBackground(link: BankLink, enabled: boolean) {
+    setBusy(true); form.setError("");
+    try {
+      await api(scoped(session.householdId, `/providers/simplefin/${link.id}/background`), { method: "POST", body: JSON.stringify({ enabled }) }, { queue: false });
+      setTick((value) => value + 1);
+      setNotice(enabled ? "Background refresh enabled. Review downloaded transactions before adding them to your ledger." : "Background refresh turned off.");
+    } catch (error) { form.setError(error instanceof Error ? error.message : "Could not update background refresh."); }
+    finally { setBusy(false); }
+  }
   return <article className="card" style={{ marginBottom: 16 }}>
     <h2>SimpleFIN bank connection</h2>
     <p>Connect through <a href="https://bridge.simplefin.org/simplefin/create" target="_blank" rel="noreferrer">SimpleFIN Bridge</a>, then paste its setup token. Enter your bank login only on the provider’s connection screen.</p>
@@ -38,22 +60,26 @@ export function BankConnection() {
     </form>}
     {state.data?.links.map((link) => <div key={link.id} className="card">
       <strong>{link.label}</strong>
-      <button className="btn-secondary" disabled={busy || session.offline} onClick={async () => {
-        setBusy(true); form.setError("");
-        try { const data = await api<BankPreview>(scoped(session.householdId, `/providers/simplefin/${link.id}/preview`), { method: "POST" }); setPreview({ ...data, linkId: link.id }); }
-        catch (e) { form.setError(e instanceof Error ? e.message : "Bank preview failed."); }
-        finally { setBusy(false); }
-      }}>Preview posted history</button>
+      <p>{link.cache_fetched_at ? `Last successful refresh ${localTime(link.cache_fetched_at)}` : "No completed refresh yet."}
+        {link.auto_enabled_at && link.next_attempt_at && <><br />Next scheduled check {localTime(link.next_attempt_at)}</>}
+      </p>
+      {link.last_error && <Notice kind="bad">{link.last_error}</Notice>}
+      <div className="row">
+      <button className="btn-secondary" disabled={busy || session.offline} onClick={() => void openPreview(link.id, false)}>Preview posted history</button>
+      {link.cache_fetched_at && <button className="btn-secondary" disabled={busy || session.offline} onClick={() => void openPreview(link.id, true)}>Review saved refresh</button>}
+      {(link.auto_enabled_at || (access.canWrite && state.data?.configured)) && <button className="btn-secondary" disabled={busy || session.offline} onClick={() => void setBackground(link, !link.auto_enabled_at)}>{link.auto_enabled_at ? "Turn off background refresh" : "Enable background refresh"}</button>}
       <button className="btn-quiet" disabled={busy} onClick={async () => {
         if (!window.confirm("Disconnect this feed? Imported transactions will stay in your ledger.")) return;
         try { const result = await api<{ note: string }>(scoped(session.householdId, `/providers/simplefin/${link.id}/revoke`), { method: "POST" }); setNotice(result.note); setPreview(null); setTick((v) => v + 1); }
         catch (e) { form.setError(e instanceof Error ? e.message : "Could not disconnect."); }
       }}>Disconnect</button>
+      </div>
     </div>)}
     {notice && <Notice>{notice}</Notice>}
     {form.error && <Notice kind="bad">{form.error}</Notice>}
     {preview && <div>
       <p>{preview.note}</p>
+      {preview.fetchedAt && <p>Bank history received {localTime(preview.fetchedAt)}</p>}
       <p>Preview expires after 15 minutes. Refreshes are cached for one hour. Your ledger opening balance must exclude the history you import.</p>
       {preview.warnings.map((warning, i) => <Notice key={i} kind="bad">{warning}</Notice>)}
       {preview.accounts.map((account) => <ImportBankAccount key={`${preview.previewId}:${account.externalAccountId}`} preview={preview} account={account} onDone={setNotice} />)}
@@ -84,6 +110,7 @@ function ImportBankAccount({ preview, account, onDone }: { preview: BankPreview 
     } finally { setBusy(false); }
   })}>
     <h3>{account.name} · {account.currency}</h3>
+    {!session.user?.privacyMode && <p>Bank-reported balance {account.referenceBalance} {account.currency}{account.balanceDate > 0 && account.balanceDate < 8.64e12 ? ` as of ${localTime(new Date(account.balanceDate * 1000).toISOString())}` : ""}</p>}
     {accounts.error && <Notice kind="bad">{accounts.error}</Notice>}
     <Field label="Import into ledger account"><select name="accountId" required disabled={busy || confirmed}><option value="">Choose an account</option>{accounts.data?.accounts.filter((a) => a.currency === account.currency).map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}</select></Field>
     <p>Select only history that is not already in your register. For a transfer, import one side and choose the counter-account.</p>

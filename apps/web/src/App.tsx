@@ -40,6 +40,9 @@ const PrivateInvestmentCommitments = lazy(() => import("./pages/InvestmentPlanni
 const EmployeeEquity = lazy(() => import("./pages/InvestmentPlanning.js").then((module) => ({ default: module.EmployeeEquity })));
 const GroupExpenses = lazy(() => import("./pages/GroupExpenses.js").then((module) => ({ default: module.GroupExpenses })));
 const Invoices = lazy(() => import("./pages/Invoices.js").then((module) => ({ default: module.Invoices })));
+const Rentals = lazy(() => import("./pages/Rentals.js").then((module) => ({ default: module.Rentals })));
+const TaxWorksheet = lazy(() => import("./pages/TaxWorksheet.js").then((module) => ({ default: module.TaxWorksheet })));
+const StatementMatching = lazy(() => import("./pages/StatementMatching.js").then((module) => ({ default: module.StatementMatching })));
 
 interface InstallPrompt extends Event {
   prompt: () => Promise<void>;
@@ -194,6 +197,9 @@ export function App() {
         <Route path="/employee-equity" element={<Suspense fallback={<Loading />}><EmployeeEquity /></Suspense>} />
         <Route path="/group-expenses" element={<Suspense fallback={<Loading />}><GroupExpenses /></Suspense>} />
         <Route path="/invoices" element={<Suspense fallback={<Loading />}><Invoices /></Suspense>} />
+        <Route path="/rentals" element={<Suspense fallback={<Loading />}><Rentals /></Suspense>} />
+        <Route path="/tax-worksheet" element={<Suspense fallback={<Loading />}><TaxWorksheet /></Suspense>} />
+        <Route path="/statement-matching" element={<Suspense fallback={<Loading />}><StatementMatching /></Suspense>} />
         <Route path="/receipts" element={<Receipts />} />
         <Route path="/paychecks" element={<Paychecks />} />
         <Route path="/calendar" element={<CalendarPage />} />

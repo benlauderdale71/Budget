@@ -5,6 +5,7 @@ export const suiteGroups = [
     ["/","Home","Household dashboard and recent changes"],["/activity","Activity","Transactions, splits, matching and reconciliation"],["/plan","Budget plan","Categories, envelopes and assignments"],["/accounts","Accounts","Balances, transfers and account access"],["/receipts","Receipts","Scan and review receipts"],["/spending","Spending report","Categories, merchants and purchases"],
   ]},
   {name:"Assets & markets", tools:[
+    ["/rentals","Rental operations","Manage leases, rent, deposits and property maintenance"],
     ["/private-commitments","Investment commitments","Schedule capital calls and track remaining commitments"],
     ["/employee-equity","Employee equity","Track grants, vesting dates and option exercise costs"],
     ["/insurance","Insurance inventory & claims","Policies, riders, evidence packets and recovery expenses"],
@@ -16,6 +17,8 @@ export const suiteGroups = [
     ["/paychecks","Paychecks","Expected income and pay periods"],["/calendar","Calendar","Paychecks, bills and due dates"],["/bills","Bills","Recurring bills and subscriptions"],["/bills/import","Import bills","Preview and import bill records"],["/goals","Goals","Savings targets and envelopes"],["/debts","Debts","Loan, payment and refinance plans"],["/forecast","Forecast","Cash and paycheck projections"],["/catch-up","Paycheck catch-up","Overdue bills and installments"],["/alerts","Alerts","Upcoming bills and balance alerts"],
   ]},
   {name:"Reports & data", tools:[
+    ["/statement-matching","Amazon & Venmo matching","Link statements and their descriptions to posted activity"],
+    ["/tax-worksheet","Tax worksheet","Map ledger splits to tax labels and export reviewed records"],
     ["/mileage","Business mileage","Record trips and export annual mileage"],
     ["/invoices","Invoices & receivables","Prepare invoices and track payments received"],
     ["/data-verification","Financial data verification","Trace reports to statements, find stale bank feeds and review overlapping imports"],

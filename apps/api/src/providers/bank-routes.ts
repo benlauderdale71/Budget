@@ -3,8 +3,9 @@ import { z } from "zod";
 import type { Database } from "../db.js";
 import { id, nowIso, sha256 } from "../crypto.js";
 import { ApiError, type Actor, assertWrite, audit, canSeeAccount, lockHousehold, requireMember } from "../finance.js";
-import { claimSimplefin, fetchSimplefin, simplefinTransactions, type SimplefinAccount } from "./simplefin.js";
-import { openProviderSecret, providerKey, sealProviderSecret } from "./secrets.js";
+import { claimSimplefin, simplefinTransactions, type SimplefinAccount } from "./simplefin.js";
+import { providerKey, sealProviderSecret } from "./secrets.js";
+import { refreshBankHistory } from "./bank-sync.js";
 
 type Importer = (actor: Actor, householdId: string, body: Record<string, unknown>) => Promise<{ id?: string }>;
 type SourceRow = ReturnType<typeof simplefinTransactions>[number];
@@ -43,8 +44,29 @@ export function mountBankRoutes(app: Hono, db: Database, actor: (c: Context) => 
   app.get("/api/households/:hid/providers/simplefin", async (c) => {
     const me = await actor(c); const hid = c.req.param("hid");
     await requireMember(db, me.id, hid);
-    const links = await db.query(`SELECT id, label, created_at, last_fetch_at FROM bank_links WHERE household_id = $1 AND user_id = $2 AND revoked_at IS NULL ORDER BY created_at`, [hid, me.id]);
+    const links = await db.query(`SELECT b.id,b.label,b.created_at,b.last_fetch_at,b.cache_fetched_at,
+      s.enabled_at AS auto_enabled_at,s.next_attempt_at,s.last_attempt_at,s.last_error
+      FROM bank_links b LEFT JOIN bank_background_sync s ON s.link_id=b.id
+      WHERE b.household_id=$1 AND b.user_id=$2 AND b.revoked_at IS NULL ORDER BY b.created_at`, [hid, me.id]);
+    c.header("Cache-Control", "no-store");
     return c.json({ configured: /^[0-9a-f]{64}$/i.test(process.env.BUDGETCENTS_PROVIDER_KEY ?? ""), links, note });
+  });
+  app.post("/api/households/:hid/providers/simplefin/:id/background", async (c) => {
+    const me = await actor(c); const hid = c.req.param("hid"); const linkId = c.req.param("id");
+    const { enabled } = z.object({ enabled: z.boolean() }).parse(await c.req.json());
+    await db.tx(async () => {
+      await lockHousehold(db, hid);
+      if (enabled) {
+        assertWrite(await requireMember(db, me.id, hid));
+        providerKey();
+      }
+      await link(me.id, hid, linkId);
+      if (enabled) {
+        const next = nowIso();
+        await db.query("INSERT INTO bank_background_sync(link_id,enabled_at,next_attempt_at) VALUES($1,$2,$2) ON CONFLICT(link_id) DO NOTHING", [linkId, next]);
+      } else await db.query("DELETE FROM bank_background_sync WHERE link_id=$1", [linkId]);
+    });
+    return c.json({ enabled });
   });
   app.post("/api/households/:hid/providers/simplefin/connect", async (c) => {
     const me = await actor(c); const hid = c.req.param("hid");
@@ -64,24 +86,15 @@ export function mountBankRoutes(app: Hono, db: Database, actor: (c: Context) => 
   app.post("/api/households/:hid/providers/simplefin/:id/preview", async (c) => {
     const me = await actor(c); const hid = c.req.param("hid");
     const current = await link(me.id, hid, c.req.param("id"));
-    const end = Math.floor(Date.now() / 1000);
-    const from = end - 90 * 86400;
-    // Reserve the fetch slot under a lock so simultaneous devices cannot consume the provider quota.
-    const cached = await db.tx(async () => {
-      await lockHousehold(db, hid);
-      const fresh = await link(me.id, hid, String(current.id));
-      if (fresh.last_fetch_at && Date.now() - Date.parse(String(fresh.last_fetch_at)) < 3600000) {
-        if (fresh.cache_json) return JSON.parse(String(fresh.cache_json));
-        throw new ApiError(429, "Bank refresh is in progress or failed recently. Try again after one hour.");
-      }
-      await db.query(`UPDATE bank_links SET last_fetch_at = $1 WHERE id = $2`, [nowIso(), current.id]);
-      return null;
-    });
-    const data = cached ?? await fetchSimplefin(openProviderSecret(String(current.secret), `${hid}:${me.id}:${current.id}`), from, end);
+    const refresh = c.req.query("saved") === "1"
+      ? current.cache_json && current.cache_fetched_at ? { data: JSON.parse(String(current.cache_json)) as { accounts: SimplefinAccount[]; warnings: string[] }, fetchedAt: String(current.cache_fetched_at), cached: true } : null
+      : await refreshBankHistory(db, hid, me.id, String(current.id));
+    if (!refresh?.data) throw new ApiError(409, "No completed bank refresh is available yet.");
+    const { data, fetchedAt, cached } = refresh;
+    c.header("Cache-Control", "no-store");
     return c.json(await db.tx(async () => {
       await lockHousehold(db, hid);
       await link(me.id, hid, String(current.id));
-      if (!cached) await db.query(`UPDATE bank_links SET cache_json = $1 WHERE id = $2`, [JSON.stringify(data), current.id]);
       const previewId = id();
       await db.query(`INSERT INTO bank_previews (id, link_id, user_id, payload, created_at) VALUES ($1,$2,$3,$4,$5)`, [previewId, current.id, me.id, JSON.stringify(data), nowIso()]);
       const accounts = [];
@@ -91,7 +104,7 @@ export function mountBankRoutes(app: Hono, db: Database, actor: (c: Context) => 
         rows.sort((a, b) => b.date.localeCompare(a.date) || a.externalId.localeCompare(b.externalId));
         accounts.push({ externalAccountId: account.id, name: account.name, currency: account.currency, referenceBalance: account.balance, balanceDate: account["balance-date"], rows });
       }
-      return { previewId, accounts, warnings: data.warnings, cached: !!cached, note, expiresInMinutes: 15 };
+      return { previewId, accounts, warnings: data.warnings, cached, fetchedAt, note, expiresInMinutes: 15 };
     }));
   });
   app.post("/api/households/:hid/providers/simplefin/:id/import", async (c) => {
@@ -135,7 +148,8 @@ export function mountBankRoutes(app: Hono, db: Database, actor: (c: Context) => 
     await db.tx(async () => {
       await lockHousehold(db, hid);
       const current = await link(me.id, hid, c.req.param("id"));
-      await db.query(`UPDATE bank_links SET revoked_at = $1, secret = '', cache_json = NULL WHERE id = $2`, [nowIso(), current.id]);
+      await db.query(`UPDATE bank_links SET revoked_at = $1, secret = '', cache_json = NULL, cache_fetched_at = NULL WHERE id = $2`, [nowIso(), current.id]);
+      await db.query("DELETE FROM bank_background_sync WHERE link_id=$1", [current.id]);
       await db.query(`DELETE FROM bank_previews WHERE link_id = $1`, [current.id]);
     });
     return c.json({ note: "Local bank access was removed. Revoke the token in SimpleFIN too. Imported transactions remain in your ledger." });

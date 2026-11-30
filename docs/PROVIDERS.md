@@ -22,7 +22,9 @@ Check AmFirst in SimpleFIN's selector before subscribing. Obtain a one-time setu
 
 Preview posted history, map its account to a ledger account of the same currency, review types and explicitly confirm the selected rows. Web imports a batch; Android imports one selected USD row at a time. Previews expire after 15 minutes; fetched responses are cached for one hour. The feed requests up to 90 days of posted history. Pending rows are excluded. Bank balances never replace the ledger opening balance. Set an opening balance that excludes the history being imported. Select a counter-account for a transfer and the original purchase for a refund. Import only one transfer side.
 
-Repeated provider account/id imports are skipped, including after reconnect by the same person in the same household. Changed imported records are refused for review. Changed provider ids, manual duplicates and another external transfer side still require human review. Missing provider history never deletes the ledger. There is no unattended sync, bill discovery or automatic reconciliation. Disconnect clears local credentials and cache; also revoke the token with SimpleFIN. Imported transactions remain.
+Repeated provider account/id imports are skipped, including after reconnect by the same person in the same household. Changed imported records are refused for review. Changed provider ids, manual duplicates and another external transfer side still require human review. Missing provider history never deletes the ledger.
+
+Enable background refresh on a connection to download posted history and reference balances on the server, approximately every six hours after a successful check. Connections show the time of the last successful refresh and offer its results for review. Failed attempts retry after the hourly provider window. Each import still requires approval. Disconnect clears local credentials, the background schedule, and the cache. Also revoke the token with SimpleFIN. Imported transactions remain.
 
 The public SimpleFIN demo transport returned three accounts and 112 posted rows during this pass. It did not connect AmFirst or import personal data.
 

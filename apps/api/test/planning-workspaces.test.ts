@@ -1,10 +1,12 @@
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import { addDays } from "@budgetcents/domain";
 import { createApp } from "../src/http.js";
 import { openMemoryDatabase, type Database } from "../src/db.js";
+import { pollBankHistory } from "../src/providers/bank-sync.js";
+import { sealProviderSecret } from "../src/providers/secrets.js";
 
 let db: Database;
-afterEach(async () => { await db?.close(); });
+afterEach(async () => { vi.unstubAllEnvs(); await db?.close(); });
 
 async function fixture() {
   db = await openMemoryDatabase();
@@ -34,6 +36,76 @@ async function fixture() {
   await db.query("INSERT INTO physical_asset_documents(id,household_id,owner_user_id,filename,data_base64,fingerprint,size_bytes,created_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8)", ["proof", hid, owner.id, "receipt.txt", evidence.toString("base64"), "fixture", evidence.length, new Date().toISOString()]);
   return { app, request, call, owner, helper, other, root, base, hid, today, spaceId, evidence };
 }
+
+it("refreshes an opted-in bank in the background, respects its interval and discards a refresh after it is disabled", async () => {
+  const f = await fixture();
+  vi.stubEnv("BUDGETCENTS_PROVIDER_KEY", "ab".repeat(32));
+  const link = "test-refresh";
+  const base = `${f.root}/providers/simplefin/${link}`;
+  const secret = sealProviderSecret("https://fixture:password@bridge.simplefin.org/simplefin", `${f.hid}:${f.owner.id}:${link}`);
+  await db.query("INSERT INTO bank_links(id,household_id,user_id,label,secret,created_at) VALUES($1,$2,$3,$4,$5,$6)", [link, f.hid, f.owner.id, "Fixture feed", secret, f.today]);
+  const mock = vi.fn<typeof fetch>(async () => new Response(JSON.stringify({ accounts: [{ id: "feed-checking", name: "Protected account", currency: "USD", balance: "27.99", "balance-date": 1795000000 }] })));
+  const now = new Date(Date.now() + 1000);
+  expect(await pollBankHistory(db, { now, request: mock })).toEqual({ updated: 0, failures: 0 });
+  expect((await f.call(`${base}/background`, f.helper.token, { enabled: true })).status).toBeGreaterThanOrEqual(400);
+  expect((await f.call(`${base}/background`, f.owner.token, { enabled: true })).status).toBe(200);
+  const concurrent = await Promise.all([pollBankHistory(db, { now, request: mock }), pollBankHistory(db, { now, request: mock })]);
+  expect(concurrent.reduce((sum, row) => sum + row.updated, 0)).toBe(1);
+  expect(mock).toHaveBeenCalledOnce();
+  const saved = await f.call(`${base}/preview?saved=1`, f.owner.token, {});
+  expect(saved.data.accounts).toEqual([expect.objectContaining({ referenceBalance: "27.99", name: "Protected account" })]);
+  expect((await f.call(`${base}/preview?saved=1`, f.helper.token, {})).status).toBe(404);
+  expect(await pollBankHistory(db, { now, request: mock })).toEqual({ updated: 0, failures: 0 });
+  const later = new Date(now.getTime() + 6 * 3600000);
+  const disabledWhileFetching = vi.fn<typeof fetch>(async () => {
+    expect((await f.call(`${base}/background`, f.owner.token, { enabled: false })).status).toBe(200);
+    return new Response(JSON.stringify({ accounts: [{ id: "feed-checking", name: "New data", currency: "USD", balance: "29.99", "balance-date": 1795000000 }] }));
+  });
+  expect(await pollBankHistory(db, { now: later, request: disabledWhileFetching })).toEqual({ updated: 0, failures: 0 });
+  expect(disabledWhileFetching).toHaveBeenCalledOnce();
+  expect((await f.call(`${base}/preview?saved=1`, f.owner.token, {})).data.accounts[0].referenceBalance).toBe("27.99");
+});
+
+it("exports an owner-only tax worksheet and preserves draft rental ownership", async () => {
+  const f = await fixture();
+  const account = await f.call(`${f.root}/accounts`, f.owner.token, { name: "Private tax account", kind: "checking", visibility: "private", spaceId: f.spaceId, openingBalanceMinor: 10000, openingDate: addDays(f.today, -100) });
+  expect(account.status).toBe(201);
+  const payee = "=2+2";
+  const posted = await f.call(`${f.root}/transactions`, f.owner.token, { spaceId: f.spaceId, accountId: account.data.id, date: f.today, payee, amountMinor: 2500, type: "income", bankStatus: "posted", splits: [] });
+  expect(posted.status).toBe(201);
+  const tax = { kind: "tax-mapping", accountId: account.data.id, year: Number(f.today.slice(0, 4)), mappings: [{ key: "x", source: "income", sourceId: "", form: "My form", line: "one", label: "Receipts" }] };
+  const saved = await f.call(f.base, f.owner.token, { title: "Private worksheet", payload: tax });
+  expect(saved.status).toBe(200);
+  const url = `${f.base}/${saved.data.id}/tax-export`;
+  const result = await f.call(url, f.owner.token);
+  expect(result.data).toMatchObject({ rowCount: 1, unmapped: 0, groups: [{ amountMinor: 2500 }] });
+  expect((await f.call(url, f.helper.token)).status).toBe(404);
+  const csv = await f.request(`${url}?format=csv`, f.owner.token);
+  expect(csv.headers.get("cache-control")).toBe("no-store");
+  expect(await csv.text()).toContain("'=2+2");
+  const rental = await f.call(f.base, f.owner.token, { title: "Rental", payload: {
+    kind: "rental", location: "Fixture property", currency: "USD", jobs: [],
+    leases: [{ key: "a", unit: "A", tenant: "tenant", firstDue: f.today, ends: addDays(f.today, 30), rentMinor: 100000 }], entries: [],
+  } });
+  expect(rental.status).toBe(200);
+  expect((await f.call(f.base, f.helper.token)).data.records).toEqual([]);
+});
+
+it("requires a visible matching transaction and prevents repeated statement associations", async () => {
+  const f = await fixture();
+  const account = await f.call(`${f.root}/accounts`, f.owner.token, { name: "Private Amazon charges", visibility: "private", kind: "checking", spaceId: f.spaceId, openingBalanceMinor: 10000, openingDate: f.today });
+  expect(account.status).toBe(201);
+  const txn = await f.call(`${f.root}/transactions`, f.owner.token, { spaceId: f.spaceId, accountId: account.data.id, date: f.today, payee: "AMZN", amountMinor: -2500, type: "expense", bankStatus: "posted", splits: [] });
+  expect(txn.status).toBe(201);
+  const row = { key: "1", reference: "order-reference", date: f.today, currency: "USD", amountMinor: -2500, description: "Private order", transactionId: "" };
+  const body = { provider: "amazon", rows: [row] };
+  const preview = `${f.base}/commerce-matches`;
+  expect((await f.call(preview, f.owner.token, body)).data.results).toEqual([{ key: "1", candidates: [expect.objectContaining({ id: txn.data.id })] }]);
+  expect((await f.call(preview, f.helper.token, body)).data.results).toEqual([{ key: "1", candidates: [] }]);
+  const payload = { ...body, kind: "commerce", rows: [{ ...row, transactionId: txn.data.id }] };
+  expect((await f.call(f.base, f.owner.token, { title: "Order", payload })).status).toBe(200);
+  expect((await f.call(f.base, f.owner.token, { title: "Repeated", payload })).status).toBe(409);
+});
 
 it("keeps recurring detections and expected refunds scoped to visible posted transactions", async () => {
   const f = await fixture();
