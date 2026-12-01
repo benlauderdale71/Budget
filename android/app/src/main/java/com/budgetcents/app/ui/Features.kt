@@ -201,6 +201,7 @@ fun FeatureScreen(
         "household" -> SharingScreen(api, store, hid, dash?.optJSONObject("household")?.optString("role") ?: "", onError, onStatus, onChanged, onSignedOut)
         "connections" -> RemoteScreen("connections", { api.request("GET", "/api/providers") }) { data ->
             SimplefinScreen(api, hid, privacy, onChanged)
+            PlaidScreen(api, hid, privacy, dash?.optJSONObject("household")?.optString("role").orEmpty())
             Text("Each service shows whether its client is configured. A stored request is not a completed cancellation, score, or transfer.")
             Button(onClick = {
                 scope.launch {

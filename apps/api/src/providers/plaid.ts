@@ -28,11 +28,11 @@ const sessions = z.object({ link_sessions: z.array(z.object({
 const amount = z.number().finite().min(-1e11).max(1e11);
 const liability = z.object({ account_id: z.string(), last_statement_balance: amount.nullish(), last_statement_issue_date: date.nullish(),
   minimum_payment_amount: amount.nullish(), next_monthly_payment: amount.nullish(), next_payment_due_date: date.nullish() });
-const brokeragePosition = z.object({ account_id: z.string(), security_id: z.string(), quantity: amount, cost_basis: amount.nullish(),
-  institution_value: amount, institution_price_as_of: date.nullish(), iso_currency_code: currency.nullish() });
+const brokeragePosition = z.object({ account_id: z.string(), security_id: z.string(), quantity: amount.nullish(), cost_basis: amount.nullish(),
+  institution_value: amount.nullish(), institution_price: amount.nullish(), institution_price_as_of: date.nullish(), iso_currency_code: currency.nullish() });
 const security = z.object({ security_id: z.string(), ticker_symbol: z.string().max(30).nullish(), name: z.string().max(200).nullish(), type: z.string().max(60).nullish(), is_cash_equivalent: z.boolean().nullish() });
 const trade = z.object({ account_id: z.string(), investment_transaction_id: z.string(), security_id: z.string().nullish(), date,
-  type: z.string().max(60), subtype: z.string().max(60), amount, quantity: amount, fees: amount.nullish(),
+  type: z.string().max(60).nullish(), subtype: z.string().max(60).nullish(), amount: amount.nullish(), quantity: amount.nullish(), fees: amount.nullish(),
   cancel_transaction_id: z.string().nullish(), iso_currency_code: currency.nullish() });
 
 function config() {
@@ -161,21 +161,31 @@ export function mountPlaidRoutes(app: Hono, db: Database, actor: (c: Context) =>
         z.object({ accounts: z.array(account), securities: z.array(security), holdings: z.array(brokeragePosition) }), request);
       const activity = await requestPlaid(row.env, "/investments/transactions/get", { ...access(row), start_date: start, end_date: end, options: { count: 100, offset: body.offset } },
         z.object({ accounts: z.array(account), securities: z.array(security), investment_transactions: z.array(trade).max(100), total_investment_transactions: z.number().int().nonnegative() }), request);
-      const lookup = new Map([...(holdings?.securities ?? []), ...activity.securities].map((row) => [row.security_id, row]));
+      const holdingSecurities = new Map(holdings?.securities.map((security) => [security.security_id, security]));
+      const activitySecurities = new Map(activity.securities.map((security) => [security.security_id, security]));
       const positions = (holdings?.holdings ?? []).map((entry) => {
-        const security = lookup.get(entry.security_id);
+        const security = holdingSecurities.get(entry.security_id);
         return { accountId: entry.account_id, symbol: security?.ticker_symbol ?? null, name: security?.name ?? "Security",
-          assetClass: security?.type ?? "unclassified", cashEquivalent: security?.is_cash_equivalent ?? false, quantity: entry.quantity,
+          assetClass: security?.type ?? "unclassified", cashEquivalent: security?.is_cash_equivalent ?? false, quantity: entry.quantity ?? null,
           basisMinor: entry.iso_currency_code && entry.cost_basis != null ? units(entry.cost_basis, entry.iso_currency_code) : null,
-          valueMinor: entry.iso_currency_code ? units(entry.institution_value, entry.iso_currency_code) : null,
+          priceMinor: entry.iso_currency_code && entry.institution_price != null ? units(entry.institution_price, entry.iso_currency_code) : null,
+          valueMinor: entry.iso_currency_code && entry.institution_value != null ? units(entry.institution_value, entry.iso_currency_code) : null,
           pricedOn: entry.institution_price_as_of ?? null, currency: entry.iso_currency_code ?? null };
       });
+      const cancelled = new Set(activity.investment_transactions.flatMap((entry) => entry.cancel_transaction_id ?? []));
       const trades = activity.investment_transactions.map((entry) => {
         const code = entry.iso_currency_code ?? null;
+        const holdingSecurity = entry.security_id ? holdingSecurities.get(entry.security_id) : undefined;
+        const activitySecurity = entry.security_id ? activitySecurities.get(entry.security_id) : undefined;
+        const kind = entry.type ?? "";
+        const correction = Boolean(entry.cancel_transaction_id) || kind === "cancel" || cancelled.has(entry.investment_transaction_id);
         return { accountId: entry.account_id, id: `plaid:${sha256(`${row.id}:${entry.investment_transaction_id}`)}`,
-          date: entry.date, symbol: entry.security_id ? lookup.get(entry.security_id)?.ticker_symbol ?? null : null,
-          kind: entry.type, subtype: entry.subtype, quantity: entry.quantity, amountMinor: code ? units(entry.amount, code) : null,
-          feeMinor: code && entry.fees != null ? units(entry.fees, code) : null, currency: code, correction: Boolean(entry.cancel_transaction_id) };
+          date: entry.date, symbol: activitySecurity?.ticker_symbol ?? holdingSecurity?.ticker_symbol ?? null,
+          assetClass: activitySecurity?.type ?? holdingSecurity?.type ?? null,
+          cashEquivalent: activitySecurity?.is_cash_equivalent ?? holdingSecurity?.is_cash_equivalent ?? false,
+          kind, subtype: entry.subtype ?? "", quantity: entry.quantity ?? null,
+          amountMinor: code && entry.amount != null ? units(entry.amount, code) : null,
+          feeMinor: code && entry.fees != null ? units(entry.fees, code) : null, currency: code, correction };
       });
       await getConnection(hid, me.id, row.id);
       return c.json({ observedAt, start, end, nextOffset: body.offset + 100 < activity.total_investment_transactions ? body.offset + 100 : null,

@@ -13,9 +13,10 @@ type Debt = { name: string; mask: string | null; currency: string | null; statem
 type History = { start: string; end: string; nextOffset: number | null; accounts: { id: string; name: string; mask: string | null }[];
   transactions: { id: string; accountId: string; date: string; payee: string; amountMinor: number; currency: string }[] };
 type Brokerage = Omit<History, "transactions"> & {
-  positions: { accountId: string; symbol: string | null; name: string; assetClass: string; cashEquivalent: boolean; quantity: number; basisMinor: number | null;
-    valueMinor: number | null; pricedOn: string | null; currency: string | null }[];
-  trades: { accountId: string; id: string; date: string; symbol: string | null; kind: string; subtype: string; quantity: number;
+  positions: { accountId: string; symbol: string | null; name: string; assetClass: string; cashEquivalent: boolean; quantity: number | null; basisMinor: number | null;
+    priceMinor: number | null; valueMinor: number | null; pricedOn: string | null; currency: string | null }[];
+  trades: { accountId: string; id: string; date: string; symbol: string | null; kind: string; subtype: string; quantity: number | null;
+    assetClass: string | null; cashEquivalent: boolean;
     amountMinor: number | null; feeMinor: number | null; currency: string | null; correction: boolean }[];
 };
 type Snapshot = { observedAt: string } & ({ liabilities: Debt[] } | History | Brokerage);
@@ -127,7 +128,7 @@ function PlaidItem({ connection, path, onRemoved }: { connection: Connection; pa
       {history.nextOffset != null && <button type="button" className="btn-quiet" disabled={busy} onClick={() => void refresh(history)}>Next history page</button>}
     </>}
     {brokerage && !hidden && <>
-      <BrokeragePreview brokerage={brokerage} />
+      <BrokeragePreview key={connection.id + ":" + brokerage.observedAt} brokerage={brokerage} />
       {brokerage.nextOffset != null && <button type="button" className="btn-quiet" disabled={busy} onClick={() => void refresh(brokerage)}>Next activity page</button>}
     </>}
   </section>;
@@ -135,12 +136,24 @@ function PlaidItem({ connection, path, onRemoved }: { connection: Connection; pa
 
 function BrokeragePreview({ brokerage }: { brokerage: Brokerage }) {
   const [account, select] = useState("");
+  const [verified, verify] = useState(false);
   const positions = brokerage.positions.filter((row) => row.accountId === account);
-  const tradable = positions.filter((row) => row.symbol && row.currency && !row.cashEquivalent && row.quantity > 0 &&
+  const tradable = positions.filter((row) => row.symbol && row.currency && !row.cashEquivalent && row.assetClass !== "derivative" && row.assetClass !== "option" &&
+    row.quantity != null && row.quantity > 0 &&
     /^\d{1,9}(\.\d{1,6})?$/.test(String(row.quantity)) && (row.basisMinor == null || row.basisMinor >= 0));
   const trades = brokerage.trades.filter((row) => row.accountId === account);
+  const reviewedTrades = trades.flatMap((row) => {
+    if ((row.kind !== "buy" && row.kind !== "sell") || row.subtype !== row.kind || row.correction || row.cashEquivalent ||
+      !row.symbol || !/^[A-Z0-9][A-Z0-9 .:_/^=-]{0,29}$/.test(row.symbol.toUpperCase()) || !row.currency ||
+      !row.assetClass || !["equity", "etf", "mutual fund"].includes(row.assetClass) || row.quantity == null || row.amountMinor == null) return [];
+    const direction = row.kind === "buy" ? 1 : -1;
+    const quantity = row.quantity * direction, net = row.amountMinor * direction;
+    if (quantity <= 0 || net <= 0 || net > 1e13 || !/^\d{1,9}(\.\d{1,6})?$/.test(String(quantity))) return [];
+    return [{ Reference: row.id, Date: row.date, Symbol: row.symbol.toUpperCase(), Side: row.kind, Quantity: quantity,
+      "Net Amount": decimal(net, row.currency), Currency: row.currency }];
+  });
   return <>
-    <Field label="Brokerage account to review"><select value={account} onChange={(event) => select(event.target.value)}><option value="">Choose an account</option>
+    <Field label="Brokerage account to review"><select value={account} onChange={(event) => { select(event.target.value); verify(false); }}><option value="">Choose an account</option>
       {brokerage.accounts.map((item) => <option key={item.id} value={item.id}>{item.name}{item.mask ? ` •••• ${item.mask}` : ""}</option>)}</select></Field>
     {positions.length > 0 && <>
       <p>Provider positions on the first activity page. Export eligible positions to review in Brokerage Imports. Cash-equivalent positions, short positions and unsupported fractional precision stay in this preview.</p>
@@ -148,18 +161,30 @@ function BrokeragePreview({ brokerage }: { brokerage: Brokerage }) {
         {row.symbol ?? row.name} · {row.quantity} units{row.valueMinor != null && row.currency && <> · <Money minor={row.valueMinor} currency={row.currency} /></>}{row.pricedOn ? ` · priced ${row.pricedOn}` : ""}
       </li>)}</ul>
       <button type="button" className="btn-secondary" disabled={!tradable.length} onClick={() => saveTextFile(toCsv(tradable.map((row) => ({
-        Symbol: row.symbol!, Name: row.name, Quantity: row.quantity, "Asset Class": row.assetClass, Currency: row.currency!,
+        Symbol: row.symbol!, Name: row.name, Quantity: row.quantity!, "Asset Class": row.assetClass, Currency: row.currency!,
         "Cost Basis": row.basisMinor == null ? "" : decimal(row.basisMinor, row.currency!),
+        Price: row.priceMinor == null || row.priceMinor < 0 || !row.pricedOn ? "" : decimal(row.priceMinor, row.currency!),
       }))), "plaid-brokerage-positions.csv", "text/csv")}>Download position import CSV</button>
     </>}
     {trades.length > 0 && <>
       <p>Brokerage activity from {brokerage.start} through {brokerage.end}. Verify cash amounts and fees against the broker before preparing a trade import.</p>
-      <ul className="workspace-list">{trades.slice(0, 20).map((row) => <li key={row.id}>{row.date} · {row.symbol ?? "Cash"} · {row.subtype} · {row.quantity} units{row.correction ? " · Correction" : ""}</li>)}</ul>
+      <ul className="workspace-list">{trades.slice(0, 20).map((row) => <li key={row.id}>
+        {row.date} · {row.symbol ?? "Cash"} · {row.subtype || "Activity"}
+        {row.quantity != null ? ` · ${row.quantity} units` : ""}
+        {row.amountMinor != null && row.currency && <> · <Money minor={row.amountMinor} currency={row.currency} /></>}
+        {row.correction ? " · Correction" : ""}
+      </li>)}</ul>
       <button type="button" className="btn-secondary" onClick={() => saveTextFile(toCsv(trades.map((row) => ({
-        Reference: row.id, Date: row.date, Symbol: row.symbol ?? "", Type: row.kind, Subtype: row.subtype, Quantity: row.quantity,
+        Reference: row.id, Date: row.date, Symbol: row.symbol ?? "", Type: row.kind, Subtype: row.subtype, Quantity: row.quantity ?? "",
         "Provider amount": row.amountMinor == null || !row.currency ? "" : decimal(row.amountMinor, row.currency),
         Fees: row.feeMinor == null || !row.currency ? "" : decimal(row.feeMinor, row.currency), Currency: row.currency ?? "", Correction: row.correction ? "Yes" : "",
       }))), "plaid-brokerage-activity.csv", "text/csv")}>Download activity for review</button>
+      {reviewedTrades.length > 0 && new Set(reviewedTrades.map((trade) => trade.Currency)).size === 1 && <>
+        <p>{reviewedTrades.length} supported trades can be saved in the Brokerage Imports format. Compare the quantity and complete cash amount against the broker statement. Check for corrections on other pages and only import activity after any opening positions.</p>
+        <label><input type="checkbox" checked={verified} onChange={(event) => verify(event.target.checked)} /> I verified the trades against the broker statement.</label>
+        <p><button type="button" className="btn-secondary" disabled={!verified} onClick={() =>
+          saveTextFile(toCsv(reviewedTrades), "plaid-brokerage-trades.csv", "text/csv")}>Download verified trade import CSV</button></p>
+      </>}
     </>}
   </>;
 }

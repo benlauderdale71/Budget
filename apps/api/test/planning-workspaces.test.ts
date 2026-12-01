@@ -380,12 +380,17 @@ it("connects a Plaid institution and reads posted transactions and statement fie
     } else if (url.pathname === "/investments/holdings/get") {
       expect(body.access_token).toBe("access-fixture-3");
       result = { accounts, securities: [{ security_id: "position", ticker_symbol: "TEST", name: "Fixture security", type: "equity" }],
-        holdings: [{ account_id: "checking", security_id: "position", quantity: 2.25, cost_basis: 45, institution_value: 50, iso_currency_code: "USD" }] };
+        holdings: [{ account_id: "checking", security_id: "position", quantity: 2.25, cost_basis: 45, institution_value: 50,
+          institution_price: 22, institution_price_as_of: f.today, iso_currency_code: "USD" }] };
     } else if (url.pathname === "/investments/transactions/get") {
       expect(body.access_token).toBe("access-fixture-3");
-      result = { accounts, securities: [{ security_id: "position", ticker_symbol: "TEST" }], total_investment_transactions: 1,
+      result = { accounts, securities: [{ security_id: "position", ticker_symbol: "TEST" }], total_investment_transactions: 3,
         investment_transactions: [{ account_id: "checking", investment_transaction_id: "trade-one", security_id: "position", date: f.today, type: "buy", subtype: "buy",
-          amount: 45, quantity: 2.25, fees: 1, iso_currency_code: "USD" }] };
+          amount: 45, quantity: 2.25, fees: 1, iso_currency_code: "USD" },
+          { account_id: "checking", investment_transaction_id: "trade-two", security_id: "position", date: f.today,
+            type: "sell", subtype: "sell", amount: -10, quantity: -1, iso_currency_code: "USD" },
+          { account_id: "checking", investment_transaction_id: "cancel-two", date: f.today, type: "cancel", subtype: null,
+            cancel_transaction_id: "trade-two", amount: null, quantity: null }] };
     } else if (url.pathname === "/item/remove") {
       expect(body.access_token).toBe("access-fixture-2"); result = { removed: true };
     } else throw new Error("Unexpected Plaid call");
@@ -412,8 +417,12 @@ it("connects a Plaid institution and reads posted transactions and statement fie
   const balance = await f.call(`${path}/${statements}/refresh`, f.owner.token, {});
   expect(balance.data.liabilities).toEqual([expect.objectContaining({ statementMinor: 12550, minimumMinor: 1500, scheduledMinor: null })]);
   const investments = await f.call(`${path}/${brokerage}/refresh`, f.owner.token, {});
-  expect(investments.data.positions).toEqual([expect.objectContaining({ symbol: "TEST", quantity: 2.25, basisMinor: 4500 })]);
-  expect(investments.data.trades).toEqual([expect.objectContaining({ symbol: "TEST", amountMinor: 4500, feeMinor: 100 })]);
+  expect(investments.data.positions).toEqual([expect.objectContaining({ symbol: "TEST", name: "Fixture security", quantity: 2.25, basisMinor: 4500, priceMinor: 2200 })]);
+  expect(investments.data.trades).toEqual([
+    expect.objectContaining({ symbol: "TEST", assetClass: "equity", amountMinor: 4500, feeMinor: 100, correction: false }),
+    expect.objectContaining({ kind: "sell", amountMinor: -1000, quantity: -1, correction: true }),
+    expect.objectContaining({ kind: "cancel", amountMinor: null, quantity: null, correction: true }),
+  ]);
   const secrets = await db.query("SELECT secret FROM plaid_connections");
   expect(JSON.stringify(secrets)).not.toContain("access-fixture");
   expect((await f.call(`${path}/${statements}`, f.owner.token, undefined, "DELETE")).status).toBe(200);
