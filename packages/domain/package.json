@@ -19,7 +19,8 @@
     "./lifetime-plan": "./src/lifetime-plan.ts",
     "./currency-report": "./src/currency-report.ts",
     "./amazon-matching": "./src/amazon-matching.ts",
-    "./performance": "./src/performance.ts"
+    "./performance": "./src/performance.ts",
+    "./service-savings": "./src/service-savings.ts"
   },
   "scripts": {
     "test": "vitest run",

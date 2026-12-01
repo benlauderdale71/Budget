@@ -10,11 +10,14 @@ import { coverageFor } from "./household-tools.js";
 import { expectedIncomeEvents } from "./income.js";
 import { evidenceZip } from "./evidence-zip.js";
 import { findRecurringCharges, groupBalances, invoiceTotals, merchantKey, refundProgress } from "@budgetcents/domain/finance-expansion";
-import { commerceCandidates, commerceReference, isPublicWalletAddress, maskPaymentReference, rentalRecordError, taxWorksheet } from "@budgetcents/domain/operations";
+import { commerceCandidates, commerceReference, isWalletAsset, maskPaymentReference, rentalRecordError, taxWorksheet, walletAssetKey } from "@budgetcents/domain/operations";
 import { longPlanError } from "@budgetcents/domain/lifetime-plan";
 import { emergencyGrant, mountEmergencyHandoffs } from "./emergency-handoffs.js";
 import { mountInvoiceService, saveInvoiceDepositLinks } from "./invoice-service.js";
 import { mountFinancialConnector } from "./financial-connector.js";
+import { mountPortfolioCapture } from "./portfolio-capture.js";
+import { fetchFundProfile } from "./providers/fund-profile.js";
+import { serviceContactUrl } from "@budgetcents/domain/service-savings";
 import { publicWallet, readWalletBalance } from "./wallet-balances.js";
 import { amazonChargeSuggestions, amazonGroupError } from "@budgetcents/domain/amazon-matching";
 import { performanceError } from "@budgetcents/domain/performance";
@@ -53,9 +56,13 @@ const payload = z.discriminatedUnion("kind", [
   }),
   z.object({ kind: z.literal("fund-review"), assessments: z.array(z.object({
     key: identifier, holdingId: identifier, expenseBps: bps.nullable(), stressBps: returnBps.nullable(), source: small,
+    constituents: z.array(z.object({ symbol: z.string().regex(/^[A-Z][A-Z0-9.\-]{0,19}$/), weightBps: bps.positive() })).max(200)
+      .refine((rows) => new Set(rows.map((row) => row.symbol)).size === rows.length && rows.reduce((sum, row) => sum + row.weightBps, 0) <= 10000,
+        "Enter distinct constituents with combined weights no greater than 100%.").optional(),
+    profileObservedAt: z.iso.datetime().optional(),
   })).max(200).refine(uniqueRows) }),
   z.object({ kind: z.literal("wallet-book"), wallets: z.array(z.object({
-    key: identifier, label, chain: z.enum(["bitcoin", "solana"]), address: z.string().trim().min(26).max(90),
+    key: identifier, label, chain: z.enum(["bitcoin", "solana", "ethereum"]), address: z.string().trim().min(26).max(90), tokenAddress: z.string().trim().min(26).max(90).optional(),
   })).max(25).refine(uniqueRows) }),
   z.object({
     kind: z.literal("long-plan"), currency: z.string().regex(/^[A-Z]{3}$/), startYear: year, years: z.number().int().min(1).max(80), retirementYear: year,
@@ -70,6 +77,8 @@ const payload = z.discriminatedUnion("kind", [
     historicalMix: z.object({ series: z.literal("tsp-cpi-u-2025"), first: year, last: year,
       weights: z.object({ g: bps, f: bps, c: bps, s: bps, i: bps }), rebalance: z.enum(["annual", "drift"]),
     }).optional(),
+    federalFiling: z.enum(["single", "joint", "separate", "head"]).optional(),
+    rothBudget: z.object({ first: year, last: year, extraTaxMinor: money }).optional(),
   }),
   z.object({ kind: z.literal("commerce"), provider: z.enum(["amazon", "venmo"]), rows: z.array(commerceRow).max(100).refine(uniqueRows),
     groups: z.array(commerceGroup).max(100).refine(uniqueRows).optional() }),
@@ -100,7 +109,9 @@ const payload = z.discriminatedUnion("kind", [
     kind: z.literal("invoice"), currency: z.string().regex(/^[A-Z]{3}$/).optional(), number: label, issuer: label, customer: label, issueDate: date, dueDate: date,
     state: z.enum(["draft", "issued", "void"]), taxBps: z.number().int().min(0).max(10000), notes,
     items: z.array(z.object({ key: identifier, description: label, quantity: z.number().int().min(1).max(10000), unitMinor: z.number().int().min(0).max(100000000) })).max(50).refine(uniqueRows),
-    payments: z.array(z.object({ key: identifier, date, amountMinor: money.positive(), reference: small, transactionId: identifier.optional() })).max(100).refine(uniqueRows),
+    payments: z.array(z.object({ key: identifier, date, amountMinor: money.positive(), reference: small, transactionId: identifier.optional(),
+      processorReceipt: z.object({ processor: z.enum(["stripe", "paypal"]), id: z.string().trim().regex(/^[A-Za-z0-9_-]{4,150}$/) }).optional(),
+    })).max(100).refine(uniqueRows),
   }),
   z.object({ kind: z.literal("mileage"), year: z.number().int().min(1900).max(2200), unit: z.enum(["mi", "km"]), rateMinor: z.number().min(0).max(100000), trips: z.array(z.object({ key: identifier, date, origin: label, destination: label, purpose: small, distanceHundredths: z.number().int().min(1).max(10000000), business: z.boolean(), parkingMinor: money, tollsMinor: money })).max(365).refine(uniqueRows), }),
   z.object({ kind: z.literal("commitment"), committedMinor: money, events: z.array(z.object({ key: identifier, date, label, type: z.enum(["call", "distribution"]), amountMinor: money.positive(), settled: z.boolean() })).max(150).refine(uniqueRows), notes }),
@@ -113,6 +124,39 @@ const payload = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("policy"), insurer: label, policyReference: small, contact: small, renews: optionalDate, deductibleMinor: money, limitMinor: money, basis: z.enum(["replacement", "actual-cash-value", "unknown"]), riders: notes, notes }),
   z.object({ kind: z.literal("claim"), policyId: z.string().max(180), incidentDate: date, reference: small, status: z.enum(["preparing", "submitted", "settled"]), items: z.array(z.object({ assetId: identifier, name: label, serial: small, condition: small, quantity: z.number().int().min(1).max(1e6), resaleMinor: money.nullable(), replacementMinor: money.nullable(), valuationDate: optionalDate, documentIds: ids })).max(90).refine((items) => new Set(items.map((item) => item.assetId)).size === items.length, "Select an asset only once."), expenseIds: ids, reimbursementIds: ids, notes }),
   z.object({ kind: z.literal("handoff"), recipientId: z.string().max(180), expires: optionalDate, tasks, contacts: notes, instructions: notes, documentIds: ids }),
+  z.object({ kind: z.literal("advisor-case"), recipientId: z.string().max(180), expires: optionalDate, agenda: notes,
+    meeting: z.iso.datetime().or(z.literal("")), metrics: z.array(z.object({ key: identifier, label, amountMinor: signedMoney, currency: z.string().regex(/^[A-Z]{3}$/) })).max(20).refine(uniqueRows),
+    messages: z.array(z.object({ id: identifier, by: z.enum(["owner", "advisor"]), sentAt: z.iso.datetime(), text: z.string().min(1).max(2000) })).max(100),
+  }),
+  z.object({
+    kind: z.literal("service-savings"), intent: z.enum(["cancel", "negotiate", "switch"]), provider: label,
+    currency: z.string().regex(/^[A-Z]{3}$/), currentMonthlyMinor: money, horizonMonths: z.number().int().min(1).max(60),
+    supportLink: z.string().max(1500).refine(serviceContactUrl), supportEmail: z.string().email().max(250).or(z.literal("")),
+    offers: z.array(z.object({ key: identifier, provider: label, link: z.string().max(1500).refine(serviceContactUrl),
+      monthlyMinor: money, introductoryMinor: money, introductoryMonths: z.number().int().min(0).max(60),
+      upfrontMinor: money, exitMinor: money, expires: optionalDate })).max(20).refine(uniqueRows),
+    selectedOffer: small, activity: z.array(z.object({ key: identifier, date, status: z.enum(["requested", "followed-up", "confirmed", "declined"]),
+      evidence: z.string().trim().min(1).max(500) })).max(50).refine(uniqueRows),
+    effectiveDate: optionalDate, confirmedMonthlyMinor: money.nullable(),
+  }).superRefine((value, ctx) => {
+    const last = value.activity.at(-1);
+    if (value.activity.length && value.activity[0].status !== "requested") ctx.addIssue({ code: "custom", message: "Record the initial request first." });
+    if (value.activity.some((item, index) => index > 0 && (item.date < value.activity[index - 1].date ||
+      item.status === "requested" || ["confirmed", "declined"].includes(value.activity[index - 1].status)))) {
+      ctx.addIssue({ code: "custom", message: "Use chronological updates and stop after the provider's final response." });
+    }
+    const selected = value.offers.find((offer) => offer.key === value.selectedOffer);
+    if (value.selectedOffer && !selected) ctx.addIssue({ code: "custom", message: "Choose an offer saved in this case." });
+    if (last?.status === "confirmed") {
+      if (!value.effectiveDate || value.effectiveDate < last.date || value.confirmedMonthlyMinor == null ||
+        (value.intent === "cancel" && value.confirmedMonthlyMinor !== 0) ||
+        (value.intent === "switch" && (!selected || (selected.expires && selected.expires < value.activity[0].date)))) {
+        ctx.addIssue({ code: "custom", message: "Record the confirmed effective date and price, and choose an eligible offer when switching." });
+      }
+    } else if (value.effectiveDate || value.confirmedMonthlyMinor != null) {
+      ctx.addIssue({ code: "custom", message: "Record the provider confirmation before saving an effective date or confirmed price." });
+    }
+  }),
 ]);
 type Row = { id: string; household_id: string; space_id: string; owner_user_id: string; recipient_user_id: string | null; expires_on: string | null; kind: WorkspacePayload["kind"]; title: string; payload_json: string; version: number; updated_at: string };
 type Evidence = { id: string; filename: string; data_base64: string };
@@ -135,6 +179,7 @@ export function mountPlanningWorkspaces(app: Hono, db: Database, actor: (context
   mountEmergencyHandoffs(app, db, actor);
   mountInvoiceService(app, db, actor);
   mountFinancialConnector(app, db, actor, limit);
+  mountPortfolioCapture(app, db, actor);
   const benchmarkCache = new Map<BenchmarkSymbol, { until: number; points: ReturnType<typeof loadMonthlyBenchmark> }>();
   app.use(base, bodyLimit({ maxSize: 160_000 }));
   app.use(`${base}/documents`, bodyLimit({ maxSize: 8_200_000 }));
@@ -159,9 +204,32 @@ export function mountPlanningWorkspaces(app: Hono, db: Database, actor: (context
     }
     return c.json({ configured: true, name: symbol, points: (await item.points).filter((point) => point.date <= today) });
   });
+  const profileCache = new Map<string, { until: number; data: ReturnType<typeof fetchFundProfile> }>();
+  app.get(`${base}/fund-profile`, async (c) => {
+    const { me, hid } = await context(c);
+    const key = process.env.ALPHA_VANTAGE_API_KEY;
+    c.header("Cache-Control", "no-store");
+    if (!c.req.query("holdingId")) return c.json({ configured: !!key });
+    if (!key) throw new ApiError(503, "Provider needed. Configure Alpha Vantage or import holdings from a fund document.");
+    const holdingId = identifier.parse(c.req.query("holdingId"));
+    const loaded = await loadSpace(db, me, hid, c.req.query("spaceId"));
+    const [holding] = await db.query<{ symbol: string }>("SELECT symbol FROM holdings WHERE id=$1 AND household_id=$2 AND account_id=ANY($3::text[])",
+      [holdingId, hid, [...loaded.visibleAccountIds]]);
+    if (!holding) throw new ApiError(404, "Holding unavailable.");
+    limit(`fund-profile:${me.id}`, 6);
+    const symbol = holding.symbol.toUpperCase();
+    let item = profileCache.get(symbol);
+    if (!item || item.until <= Date.now()) {
+      if (profileCache.size >= 100) profileCache.delete(profileCache.keys().next().value!);
+      const data = fetchFundProfile(symbol, key).catch((error) => { profileCache.delete(symbol); throw error; });
+      item = { until: Date.now() + 3600000, data };
+      profileCache.set(symbol, item);
+    }
+    return c.json({ configured: true, ...await item.data });
+  });
   async function readRow(hid: string, userId: string, today: string, recordId: string) {
     const [row] = await db.query<Row>(`SELECT w.* FROM planning_workspaces w LEFT JOIN emergency_handoffs e ON e.record_id=w.id WHERE w.household_id=$1 AND w.id=$2 AND (
-      w.owner_user_id=$3 OR (w.kind='handoff' AND w.recipient_user_id=$3 AND w.expires_on>=$4
+      w.owner_user_id=$3 OR (w.kind IN ('handoff','advisor-case') AND w.recipient_user_id=$3 AND w.expires_on>=$4
         AND EXISTS (SELECT 1 FROM memberships m WHERE m.household_id=w.household_id AND m.user_id=w.owner_user_id)
         AND EXISTS (SELECT 1 FROM users u WHERE u.id=$3 AND u.email_verified_at IS NOT NULL AND u.deleted_at IS NULL))
         OR (w.kind='handoff' AND ${emergencyGrant("$3", "$5")}))`, [hid, recordId, userId, today, nowIso()]);
@@ -483,7 +551,7 @@ export function mountPlanningWorkspaces(app: Hono, db: Database, actor: (context
       CASE WHEN ${release} THEN e.expires_at END AS emergency_expires_at FROM planning_workspaces w
       LEFT JOIN emergency_handoffs e ON e.record_id=w.id
       LEFT JOIN (${groupGrants}) AS g ON g.id=w.id WHERE w.household_id=$1 AND (
-      (w.owner_user_id=$2 AND w.space_id=$3) OR (w.kind='handoff' AND w.recipient_user_id=$2 AND w.expires_on>=$4
+      (w.owner_user_id=$2 AND w.space_id=$3) OR (w.kind IN ('handoff','advisor-case') AND w.recipient_user_id=$2 AND w.expires_on>=$4
       AND EXISTS (SELECT 1 FROM memberships m WHERE m.household_id=w.household_id AND m.user_id=w.owner_user_id)
       AND EXISTS (SELECT 1 FROM users u WHERE u.id=$2 AND u.email_verified_at IS NOT NULL AND u.deleted_at IS NULL))
       OR (w.kind='handoff' AND ${release})
@@ -499,6 +567,25 @@ export function mountPlanningWorkspaces(app: Hono, db: Database, actor: (context
       return { ...record, documents };
     }));
     return c.json({ records, recipients });
+  });
+
+  app.post(`${base}/:recordId/advisor-message`, bodyLimit({ maxSize: 6000 }), async (c) => {
+    const { me, hid, today } = await context(c);
+    const { text } = z.object({ text: z.string().trim().min(1).max(2000) }).parse(await c.req.json());
+    const recordId = c.req.param("recordId");
+    c.header("Cache-Control", "no-store");
+    return c.json(await db.tx(async () => {
+      await lockHousehold(db, hid);
+      const row = await readRow(hid, me.id, today, recordId);
+      const record = view(row, me.id);
+      const value = record.payload;
+      if (value.kind !== "advisor-case") throw new ApiError(404, "Advisor workspace unavailable.");
+      if (value.messages.length >= 100) throw new ApiError(409, "Start a new advisor workspace to continue this discussion.");
+      const entry = { id: id(), by: record.owned ? "owner" : "advisor", sentAt: nowIso(), text };
+      await db.query("UPDATE planning_workspaces SET payload_json=$1,version=version+1,updated_at=$2 WHERE id=$3",
+        [JSON.stringify({ ...value, messages: [...value.messages, entry] }), entry.sentAt, row.id]);
+      return { entry };
+    }), 201);
   });
 
   const groupShare = `${base}/:id/group-access`;
@@ -577,6 +664,7 @@ export function mountPlanningWorkspaces(app: Hono, db: Database, actor: (context
       await lockHousehold(db, hid);
       const loaded = await loadSpace(db, me, hid, c.req.query("spaceId"));
       const value = body.payload;
+      if (value.kind === "service-savings" && value.activity.some((entry) => entry.date > today)) throw new ApiError(400, "Record provider communications on or before today.");
       if (value.kind === "performance") {
         const invalid = performanceError(value);
         if (invalid) throw new ApiError(400, invalid);
@@ -589,8 +677,8 @@ export function mountPlanningWorkspaces(app: Hono, db: Database, actor: (context
         const visible = await db.query<{ id: string }>("SELECT id FROM holdings WHERE household_id=$1 AND id=ANY($2::text[]) AND account_id=ANY($3::text[])", [hid, ids, [...loaded.visibleAccountIds]]);
         if (visible.length !== ids.length) throw new ApiError(404, "One or more reviewed holdings are unavailable.");
       }
-      if (value.kind === "wallet-book" && (value.wallets.some(({ chain, address }) => !isPublicWalletAddress(chain, address))
-        || new Set(value.wallets.map((row) => `${row.chain}:${row.address}`)).size !== value.wallets.length)) throw new ApiError(400, "Use distinct public mainnet addresses for the selected networks.");
+      if (value.kind === "wallet-book" && (value.wallets.some(({ chain, address, tokenAddress }) => !isWalletAsset(chain, address, tokenAddress))
+        || new Set(value.wallets.map((row) => walletAssetKey(row.chain, row.address, row.tokenAddress))).size !== value.wallets.length)) throw new ApiError(400, "Use distinct public mainnet wallet and token combinations.");
       if (value.kind === "long-plan") {
         const invalid = longPlanError(value);
         if (invalid) throw new ApiError(400, invalid);
@@ -671,6 +759,12 @@ export function mountPlanningWorkspaces(app: Hono, db: Database, actor: (context
           [body.id, hid, loaded.spaceId, me.id]) : [];
         const previous = priorInvoice ? view(priorInvoice, me.id).payload : undefined;
         value.currency = (previous?.kind === "invoice" ? previous.currency : undefined) ?? loaded.member.currency;
+        if (previous?.kind === "invoice" && value.payments.some((payment) => {
+          if (!payment.processorReceipt) return false;
+          const prior = previous.payments.find((row) => row.processorReceipt?.processor === payment.processorReceipt?.processor &&
+            row.processorReceipt?.id === payment.processorReceipt?.id);
+          return prior && (prior.key !== payment.key || prior.date !== payment.date || prior.amountMinor !== payment.amountMinor);
+        })) throw new ApiError(409, "Remove the processor receipt before changing the payment it documents.");
         const totals = invoiceTotals(value, today);
         if (value.dueDate < value.issueDate || (value.state === "issued" && (value.issueDate > today || totals.totalMinor <= 0))) throw new ApiError(400, "Use a due date on or after the issue date and include a positive invoice total before issuing.");
         if ((value.state === "draft" && value.payments.length) || value.payments.some((payment) => payment.date < value.issueDate || payment.date > today) || totals.paidMinor > totals.totalMinor) throw new ApiError(400, "Recorded payments must be dated between issue and today and fit within the invoice total.");
@@ -681,7 +775,19 @@ export function mountPlanningWorkspaces(app: Hono, db: Database, actor: (context
         })) throw new ApiError(409, "This invoice number is already in use in this workspace.");
       }
       let recipient: string | null = null, expires: string | null = null;
-      if (value.kind === "handoff" && value.recipientId) {
+      if (value.kind === "advisor-case") {
+        const [existing] = body.id ? await db.query<Row>("SELECT * FROM planning_workspaces WHERE id=$1 AND household_id=$2 AND space_id=$3 AND owner_user_id=$4 AND kind='advisor-case'",
+          [body.id, hid, loaded.spaceId, me.id]) : [];
+        const previous = existing ? view(existing, me.id).payload : undefined;
+        if (previous?.kind === "advisor-case" && previous.recipientId && value.recipientId && previous.recipientId !== value.recipientId) {
+          throw new ApiError(409, "Create a separate workspace for a different advisor.");
+        }
+        if (previous?.kind === "advisor-case" && !previous.recipientId && value.recipientId && previous.messages.length) {
+          throw new ApiError(409, "Create a new workspace before sharing a private discussion.");
+        }
+        value.messages = previous?.kind === "advisor-case" ? previous.messages : [];
+      }
+      if ((value.kind === "handoff" || value.kind === "advisor-case") && value.recipientId) {
         const verified = await db.query(`SELECT u.id FROM memberships m JOIN users u ON u.id=m.user_id AND u.email_verified_at IS NOT NULL AND u.deleted_at IS NULL
           WHERE m.household_id=$1 AND m.user_id=$2 AND u.id<>$3`, [hid, value.recipientId, me.id]);
         if (!verified.length || !value.expires || value.expires < today || value.expires > addDays(today, 90)) throw new ApiError(400, "Choose an active, verified household member and an expiration within 90 days.");
@@ -714,7 +820,7 @@ export function mountPlanningWorkspaces(app: Hono, db: Database, actor: (context
           WHERE id=$6 AND household_id=$7 AND space_id=$8 AND owner_user_id=$9 AND version=$10 AND kind=$11 RETURNING *`,
         [body.title, JSON.stringify(value), recipient, expires, nowIso(), body.id, hid, loaded.spaceId, me.id, body.version ?? -1, value.kind]);
         if (!updated) throw new ApiError(409, "This record changed or is unavailable. Reload the workspace before saving.");
-        if (value.kind === "invoice") await saveInvoiceDepositLinks(db, loaded, updated.id, value);
+        if (value.kind === "invoice") await saveInvoiceDepositLinks(db, loaded, hid, updated.id, value);
         if (value.kind === "handoff") await audit(db, hid, me.id, "handoff.update", "Updated household handoff access", "planning_workspace", updated.id, { visibility: "private", ownerUserId: me.id });
         return view(updated, me.id);
       }
@@ -722,7 +828,7 @@ export function mountPlanningWorkspaces(app: Hono, db: Database, actor: (context
       if (Number(count.total) >= 100) throw new ApiError(400, "Remove an old record before saving more than 100 planning records.");
       const [created] = await db.query<Row>(`INSERT INTO planning_workspaces(id,household_id,space_id,owner_user_id,recipient_user_id,expires_on,kind,title,payload_json,updated_at)
         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING *`, [id(), hid, loaded.spaceId, me.id, recipient, expires, value.kind, body.title, JSON.stringify(value), nowIso()]);
-      if (value.kind === "invoice") await saveInvoiceDepositLinks(db, loaded, created.id, value);
+      if (value.kind === "invoice") await saveInvoiceDepositLinks(db, loaded, hid, created.id, value);
       if (value.kind === "handoff") await audit(db, hid, me.id, "handoff.create", "Saved household handoff", "planning_workspace", created.id, { visibility: "private", ownerUserId: me.id });
       return view(created, me.id);
     }));

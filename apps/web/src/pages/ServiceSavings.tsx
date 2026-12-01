@@ -1,0 +1,105 @@
+import { useState } from "react";
+import { serviceContactUrl, serviceOfferCost, type ServiceOffer, type ServiceSavings } from "@budgetcents/domain/service-savings";
+import { todayISO } from "../format.js";
+import { useSession } from "../session.js";
+import { Field, Money } from "../ui.js";
+import { AmountField, WorkspaceLibrary } from "./PlanningWorkspace.js";
+
+const intents = { cancel: "Cancel a subscription", negotiate: "Request a lower rate", switch: "Compare providers and switch" } as const;
+const stages = { requested: "Requested", "followed-up": "Followed up", confirmed: "Provider confirmed", declined: "Provider declined" } as const;
+
+export function ServiceSavingsCases() {
+  const [open, setOpen] = useState(false);
+  const session = useSession();
+  const empty: ServiceSavings = { kind: "service-savings", intent: "cancel", provider: "", currency: session.currency, currentMonthlyMinor: 0,
+    horizonMonths: 12, supportLink: "", supportEmail: "", offers: [], selectedOffer: "", activity: [], effectiveDate: "", confirmedMonthlyMinor: null };
+  return <details className="card" onToggle={(event) => setOpen(event.currentTarget.open)}>
+    <summary>Cancel, negotiate or switch a service</summary>
+    {open && <WorkspaceLibrary kind="service-savings" empty={empty} createTitle="Provider request" render={({ value, change }) =>
+      <ServiceCase value={value} change={change} />} />}
+  </details>;
+}
+
+function ServiceCase({ value, change }: { value: ServiceSavings; change: (next: ServiceSavings) => void }) {
+  const today = todayISO();
+  const session = useSession();
+  const last = value.activity.at(-1);
+  const confirmed = last?.status === "confirmed";
+  const finished = confirmed || last?.status === "declined";
+  const amount = { currency: value.currency };
+  const base = value.currentMonthlyMinor * value.horizonMonths;
+  const ranked = [...value.offers].sort((a, b) => serviceOfferCost(a, value.horizonMonths) - serviceOfferCost(b, value.horizonMonths));
+  const changeOffer = (key: string, patch: Partial<ServiceOffer>) => change({ ...value, offers: value.offers.map((offer) => offer.key === key ? { ...offer, ...patch } : offer) });
+  const message = value.intent === "cancel" ? `Please cancel my ${value.provider} subscription and confirm the effective date and any final charge in writing.`
+    : value.intent === "negotiate" ? `Please review my ${value.provider} rate. Send any available lower rate, promotional expiry, fees, or contract changes in writing before applying a change.`
+      : `Please confirm availability, full pricing after any promotion, setup and cancellation fees, and activation for the service I am considering.`;
+  const mail = value.supportEmail && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value.supportEmail)
+    ? `mailto:${encodeURIComponent(value.supportEmail)}?subject=${encodeURIComponent(intents[value.intent])}&body=${encodeURIComponent(message)}` : "";
+  return <>
+    <section className="card">
+      <div className="workspace-grid">
+        <Field label="What do you want to do?"><select value={value.intent} disabled={Boolean(last)} onChange={(event) => change({ ...value, intent: event.target.value as ServiceSavings["intent"] })}>
+          {Object.entries(intents).map(([code, label]) => <option key={code} value={code}>{label}</option>)}</select></Field>
+        <Field label="Current provider"><input maxLength={150} value={value.provider} onChange={(event) => change({ ...value, provider: event.target.value })} /></Field>
+        <AmountField label="Current monthly cost" {...amount} value={value.currentMonthlyMinor} onValue={(minor) => change({ ...value, currentMonthlyMinor: minor ?? 0 })} />
+        <Field label="Official provider support URL"><input type="url" maxLength={1500} value={value.supportLink} onChange={(event) => change({ ...value, supportLink: event.target.value })} /></Field>
+        <Field label="Provider support email"><input type="email" maxLength={250} value={value.supportEmail} onChange={(event) => change({ ...value, supportEmail: event.target.value })} /></Field>
+      </div>
+      {value.provider && <><p>{message}</p><div className="row">
+        {value.supportLink && serviceContactUrl(value.supportLink) && <a className="btn-secondary" href={value.supportLink} target="_blank" rel="noreferrer">Open provider support</a>}
+        {mail && <a className="btn-secondary" href={mail}>Open email draft</a>}
+      </div></>}
+    </section>
+    {value.intent !== "cancel" && <section className="card"><h2>Compare service offers</h2>
+      <Field label="Months to compare"><input type="number" min="1" max="60" value={value.horizonMonths} onChange={(event) => change({ ...value, horizonMonths: Math.min(60, Math.max(1, Number(event.target.value))) })} /></Field>
+      <p>Current cost over this period <Money minor={base} {...amount} />.</p>
+      {value.offers.map((offer, i) => <fieldset key={offer.key}><legend>Offer {i + 1}</legend>
+        <div className="workspace-grid">
+          <Field label="Provider or plan"><input maxLength={150} value={offer.provider} onChange={(event) => changeOffer(offer.key, { provider: event.target.value })} /></Field>
+          <AmountField label="Introductory monthly cost" {...amount} value={offer.introductoryMinor} onValue={(minor) => changeOffer(offer.key, { introductoryMinor: minor ?? 0 })} />
+          <Field label="Introductory months"><input type="number" min="0" max="60" value={offer.introductoryMonths} onChange={(event) => changeOffer(offer.key, { introductoryMonths: Number(event.target.value) })} /></Field>
+          <AmountField label="Regular monthly cost" {...amount} value={offer.monthlyMinor} onValue={(minor) => changeOffer(offer.key, { monthlyMinor: minor ?? 0 })} />
+          <AmountField label="Activation and upfront fees" {...amount} value={offer.upfrontMinor} onValue={(minor) => changeOffer(offer.key, { upfrontMinor: minor ?? 0 })} />
+          <AmountField label="Current provider exit cost" {...amount} value={offer.exitMinor} onValue={(minor) => changeOffer(offer.key, { exitMinor: minor ?? 0 })} />
+          <Field label="Offer expiration"><input type="date" value={offer.expires} onChange={(event) => changeOffer(offer.key, { expires: event.target.value })} /></Field>
+          <Field label="Offer URL"><input type="url" maxLength={1500} value={offer.link} onChange={(event) => changeOffer(offer.key, { link: event.target.value })} /></Field>
+        </div>
+        <button type="button" className="btn-quiet" disabled={finished} onClick={() => change({ ...value, offers: value.offers.filter((candidate) => candidate.key !== offer.key), selectedOffer: value.selectedOffer === offer.key ? "" : value.selectedOffer })}>Remove offer</button>
+      </fieldset>)}
+      <button type="button" className="btn-secondary" disabled={value.offers.length >= 20 || finished} onClick={() => change({ ...value, offers: [...value.offers, {
+        key: crypto.randomUUID(), provider: "", link: "", monthlyMinor: 0, introductoryMinor: 0, introductoryMonths: 0, upfrontMinor: 0, exitMinor: 0, expires: "",
+      }] })}>Add offer</button>
+      {ranked.length > 0 && <ul className="workspace-list">{ranked.map((offer) => {
+        const cost = serviceOfferCost(offer, value.horizonMonths);
+        const expired = offer.expires && offer.expires < today;
+        return <li key={offer.key}>
+          <label><input type="radio" name="selected-plan" disabled={Boolean(expired) || finished} checked={value.selectedOffer === offer.key} onChange={() => change({ ...value, selectedOffer: offer.key })} /> {offer.provider || "Unnamed offer"}</label>
+          <span>Cost <Money minor={cost} {...amount} /> · Difference from current cost <Money minor={cost - base} {...amount} />{expired ? " · Expired" : ""}</span>
+          {offer.link && serviceContactUrl(offer.link) && <a href={offer.link} target="_blank" rel="noreferrer">Open offer with provider</a>}
+        </li>;
+      })}</ul>}
+    </section>}
+    <section className="card"><h2>Request and provider response</h2>
+      <p>Record the contact date and a confirmation number or brief note. Once the provider confirms a change, review the existing bill schedule against its effective date and price.</p>
+      <ol className="workspace-list">{value.activity.map((entry, i) => <li key={entry.key}>
+        <Field label="Contact date"><input type="date" max={today} value={entry.date} onChange={(event) => change({ ...value, activity: value.activity.map((row) => row.key === entry.key ? { ...row, date: event.target.value } : row) })} /></Field>
+        <Field label="Response"><select value={entry.status} onChange={(event) => {
+          const status = event.target.value as typeof entry.status;
+          change({ ...value, activity: value.activity.map((row) => row.key === entry.key ? { ...row, status } : row),
+            effectiveDate: status === "confirmed" ? value.effectiveDate || entry.date : "", confirmedMonthlyMinor: status === "confirmed" && value.intent === "cancel" ? 0 : null });
+        }}>{(i ? ["followed-up", "confirmed", "declined"] as const : ["requested"] as const).map((code) => <option key={code} value={code}>{stages[code]}</option>)}</select></Field>
+        <Field label="Confirmation or notes"><input value={session.user?.privacyMode ? "" : entry.evidence} disabled={!!session.user?.privacyMode} maxLength={500} onChange={(event) =>
+          change({ ...value, activity: value.activity.map((row) => row.key === entry.key ? { ...row, evidence: event.target.value } : row) })} /></Field>
+        {entry === last && <button type="button" className="btn-quiet" onClick={() => change({ ...value, activity: value.activity.slice(0, -1), effectiveDate: "", confirmedMonthlyMinor: null })}>Remove last update</button>}
+      </li>)}</ol>
+      <button type="button" className="btn-secondary" disabled={finished || value.activity.length >= 50} onClick={() => change({ ...value, activity: [...value.activity,
+        { key: crypto.randomUUID(), date: today, status: last ? "followed-up" : "requested", evidence: "" }],
+      })}>{last ? "Add provider update" : "Record request"}</button>
+      {confirmed && <div className="workspace-grid">
+        <Field label="Confirmed effective date"><input type="date" min={last.date} value={value.effectiveDate} onChange={(event) => change({ ...value, effectiveDate: event.target.value })} /></Field>
+        {value.intent !== "cancel" && <AmountField label="Confirmed new monthly cost" {...amount} value={value.confirmedMonthlyMinor} onValue={(minor) => change({ ...value, confirmedMonthlyMinor: minor })} />}
+        {value.confirmedMonthlyMinor != null && <p>Confirmed monthly change <Money minor={value.confirmedMonthlyMinor - value.currentMonthlyMinor} {...amount} />.</p>}
+      </div>}
+    </section>
+  </>;
+}

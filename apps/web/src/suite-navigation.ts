@@ -32,6 +32,7 @@ export const suiteGroups = [
   ]},
   {name:"Household & settings", tools:[
     ["/financial-handoff","Financial handoff","Prepare a secure bill and document handoff for a trusted household member"],
+    ["/advisor-workspace","Advisor workspace","Share chosen planning details and discuss next steps with a verified household member"],
     ["/household","Sharing","Household members, roles and spaces"],["/cases","Requests","Track outstanding requests"],["/credit","Credit","Track credit scores"],["/checklists","Checklists","Tax and estate tasks"],["/learn","Learn","Budgeting lessons"],["/help","Help","Find guidance for Budget HQ Pro"],["/setup","Setup","Household setup and onboarding"],["/settings","Settings","Security, appearance, backups and exports"],
   ]},
 ] as const;

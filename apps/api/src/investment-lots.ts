@@ -32,20 +32,32 @@ export function mountInvestmentLots(app: Hono, db: Database, actor: (c: Context)
   }
   async function write(userId: string, hid: string) { await lockHousehold(db, hid); assertWrite(await requireMember(db, userId, hid)); }
   async function increment(holdingId: string) { await db.query(`UPDATE holdings SET lot_revision = lot_revision + 1 WHERE id = $1`, [holdingId]); }
+  type TaxAdjustment = { sale_id: string; lot_id: string; revision: number; disallowed_minor: number; reference: string };
+  async function adjustments(saleIds: string[]) {
+    return db.query<TaxAdjustment>(`SELECT DISTINCT ON (sale_id,lot_id) sale_id,lot_id,revision,disallowed_minor,reference FROM lot_tax_adjustments
+      WHERE sale_id=ANY($1::text[]) ORDER BY sale_id,lot_id,revision DESC`, [saleIds]);
+  }
   app.get("/api/households/:hid/lots/gains", async (c) => {
     const me = await actor(c); const hid = c.req.param("hid");
     const year = z.coerce.number().int().min(1900).max(2200).parse(c.req.query("year"));
     const ids = new Map((await visible(me.id, hid)).map((h) => [String(h.id), h]));
     const saved = await db.query(`SELECT * FROM lot_sales WHERE household_id=$1 AND sold_on BETWEEN $2 AND $3 ORDER BY sold_on,id`, [hid, `${year}-01-01`, `${year}-12-31`]);
+    const tax = await adjustments(saved.filter((row) => ids.has(String(row.holding_id))).map((row) => String(row.id)));
     const rows = saved.flatMap((row) => {
       const h = ids.get(String(row.holding_id));
       if (!h) return [];
       const result = JSON.parse(String(row.result_json)) as { currency?: string; method?: LotMethod; sales?: Array<LotSale & { acquired?: string }> };
-      return (result.sales ?? []).map((item) => ({
+      return (result.sales ?? []).map((item) => {
+        const adjustment = tax.find((line) => line.sale_id === row.id && line.lot_id === item.lotId);
+        return {
         Symbol: String(h.symbol), "Sale ID": String(row.id), "Lot ID": item.lotId, Acquired: item.acquired ?? "", Sold: String(row.sold_on),
         Method: result.method ?? "fifo", "Holding period": lotHoldingPeriod(item.acquired ?? "", String(row.sold_on)), "Quantity in millionths": item.quantityMicro,
         Currency: result.currency ?? String(h.currency), "Proceeds in minor units": item.proceedsMinor, "Basis in minor units": item.basisMinor, "Gain in minor units": item.gainMinor,
-      }));
+          "Broker-reported disallowed loss in minor units": adjustment?.disallowed_minor ?? "",
+          "Gain after recorded adjustment in minor units": item.gainMinor + (adjustment?.disallowed_minor ?? 0),
+          "Adjustment reference": adjustment?.reference ?? "",
+        };
+      });
     });
     return c.body(toCsv(rows), 200, { "Cache-Control": "no-store", "Content-Type": "text/csv; charset=utf-8", "Content-Disposition": `attachment; filename="realized-gains-${year}.csv"` });
   });
@@ -56,7 +68,31 @@ export function mountInvestmentLots(app: Hono, db: Database, actor: (c: Context)
       const rows = await db.query(`SELECT l.* FROM lots l JOIN holdings h ON h.id = l.holding_id WHERE h.household_id = $1 ORDER BY l.acquired, l.id`, [hid]);
       const lots = rows.filter((l) => ids.has(String(l.holding_id))).map((l) => ({ id: l.id, holdingId: l.holding_id, symbol: ids.get(String(l.holding_id))!.symbol, currency: ids.get(String(l.holding_id))!.currency, quantityMicro: Number(l.quantity), costBasisMinor: l.cost_basis_minor == null ? null : num(l.cost_basis_minor), acquired: l.acquired, revision: Number(ids.get(String(l.holding_id))!.lot_revision) }));
       const saved = await db.query(`SELECT * FROM lot_sales WHERE household_id = $1 ORDER BY sold_on DESC, created_at DESC`, [hid]);
-      return { lots, revisions: Object.fromEntries(holdings.map((h) => [String(h.id), Number(h.lot_revision)])), missingBasis: lots.filter((l) => l.costBasisMinor == null).length, sales: saved.filter((s) => ids.has(String(s.holding_id))).map((s) => ({ id: s.id, holdingId: s.holding_id, symbol: ids.get(String(s.holding_id))!.symbol, soldOn: s.sold_on, ...JSON.parse(String(s.result_json)) })), note: "Lots describe the holding already recorded. Adding a lot does not add shares. A recorded sale reduces the holding and retains its realized-gain history; it does not post the sale proceeds to your cash account." };
+      const visibleSales = saved.filter((sale) => ids.has(String(sale.holding_id)));
+      const taxAdjustments = await adjustments(visibleSales.map((sale) => String(sale.id)));
+      return { lots, revisions: Object.fromEntries(holdings.map((h) => [String(h.id), Number(h.lot_revision)])), missingBasis: lots.filter((l) => l.costBasisMinor == null).length, sales: visibleSales.map((s) => ({ id: s.id, holdingId: s.holding_id, symbol: ids.get(String(s.holding_id))!.symbol, soldOn: s.sold_on, ...JSON.parse(String(s.result_json)) })), taxAdjustments, note: "Lots describe the holding already recorded. Adding a lot does not add shares. A recorded sale reduces the holding and retains its realized-gain history; it does not post the sale proceeds to your cash account." };
+    }));
+  });
+  app.post("/api/households/:hid/lots/sales/:id/tax-adjustment", async (c) => {
+    const me = await actor(c), hid = c.req.param("hid");
+    const saleId = c.req.param("id");
+    const body = z.object({ lotId: z.string().max(180), expectedRevision: integer, disallowedMinor: integer,
+      reference: z.string().trim().min(1).max(240) }).parse(await c.req.json());
+    return c.json(await db.tx(async () => {
+      await write(me.id, hid);
+      const [sale] = await db.query<{ holding_id: string; result_json: string }>("SELECT holding_id,result_json FROM lot_sales WHERE household_id=$1 AND id=$2", [hid, saleId]);
+      if (!sale) throw new ApiError(404, "Sale unavailable.");
+      const h = await holding(me.id, hid, sale.holding_id);
+      const result = JSON.parse(sale.result_json) as { sales?: LotSale[] };
+      const sold = result.sales?.find((row) => row.lotId === body.lotId);
+      if (!sold || sold.gainMinor >= 0 || body.disallowedMinor > -sold.gainMinor) throw new ApiError(400, "Enter a broker-reported disallowed amount up to the loss for this sold lot.");
+      const previous = (await adjustments([saleId])).find((row) => row.lot_id === body.lotId);
+      if ((previous?.revision ?? 0) !== body.expectedRevision) throw new ApiError(409, "The adjustment changed. Reload the sale before changing it.");
+      const revision = body.expectedRevision + 1;
+      await db.query(`INSERT INTO lot_tax_adjustments(sale_id,lot_id,revision,disallowed_minor,reference,actor_id,created_at) VALUES($1,$2,$3,$4,$5,$6,$7)`,
+        [saleId, body.lotId, revision, body.disallowedMinor, body.reference, me.id, nowIso()]);
+      await audit(db, hid, me.id, "lot.tax.adjustment", "Recorded a broker-reported disallowed loss for a sold lot.", "account", String(h.account_id));
+      return { revision };
     }));
   });
   app.post("/api/households/:hid/lots", async (c) => {

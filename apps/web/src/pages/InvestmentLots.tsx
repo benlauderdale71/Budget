@@ -6,14 +6,15 @@ import { scoped, useAccess, useSession } from "../session.js";
 import { Field, Money, Notice, useFormError, useLoad } from "../ui.js";
 
 type Lot = { id: string; holdingId: string; symbol: string; currency: string; quantityMicro: number; costBasisMinor: number | null; acquired: string; revision: number };
-type Sale = { id: string; symbol: string; currency: string; soldOn: string; quantityMicro: number; proceedsMinor: number; basisMinor: number; gainMinor: number };
+type Sale = { id: string; symbol: string; currency: string; soldOn: string; quantityMicro: number; proceedsMinor: number; basisMinor: number; gainMinor: number; sales?: Array<LotSale & { acquired: string }> };
+type Adjustment = { sale_id: string; lot_id: string; revision: number; disallowed_minor: number; reference: string };
 type Payload = { holdingId: string; quantityMicro: number; proceedsMinor: number; expectedRevision: number; soldOn: string; opId: string; method: LotMethod; lotIds?: string[] };
 type Preview = { gainMinor: number; basisMinor: number; currency: string; sales: Array<LotSale & { acquired: string; holdingPeriod: string }> };
 
 export function InvestmentLots() {
   const session = useSession(); const access = useAccess(); const form = useFormError();
   const [tick, setTick] = useState(0);
-  const state = useLoad(() => api<{ lots: Lot[]; revisions: Record<string, number>; sales: Sale[]; note: string }>(scoped(session.householdId, "/lots")), [session.householdId, session.tick, tick]);
+  const state = useLoad(() => api<{ lots: Lot[]; revisions: Record<string, number>; sales: Sale[]; taxAdjustments?: Adjustment[]; note: string }>(scoped(session.householdId, "/lots")), [session.householdId, session.tick, tick]);
   const [preview, setPreview] = useState<(Preview & { body: Payload }) | null>(null);
   const [holdingSelection, setHoldingSelection] = useState("");
   const [method, setMethod] = useState<LotMethod>("fifo");
@@ -84,5 +85,26 @@ export function InvestmentLots() {
       }}>Export gains CSV</button>
     </div>
     {!yearSales.length ? <p>No recorded sales in this year.</p> : <div className="table-scroll"><table><thead><tr><th>Sold</th><th>Holding</th><th>Shares</th><th>Proceeds</th><th>Basis</th><th>Realized gain</th></tr></thead><tbody>{yearSales.map((sale) => <tr key={sale.id}><td>{sale.soldOn}</td><td>{sale.symbol}</td><td>{sale.quantityMicro / 1_000_000}</td><td><Money minor={sale.proceedsMinor} currency={sale.currency} /></td><td><Money minor={sale.basisMinor} currency={sale.currency} /></td><td><Money minor={sale.gainMinor} currency={sale.currency} /></td></tr>)}</tbody></table></div>}
+    <details><summary>Broker-reported wash-sale adjustments</summary>
+      <p>Enter a disallowed loss shown on the broker’s tax statement for a specific sold lot. The gains export includes it. Review replacement-lot basis separately.</p>
+      {yearSales.flatMap((sale) => (sale.sales ?? []).filter((line) => line.gainMinor < 0).map((line) => {
+        const prior = state.data?.taxAdjustments?.find((row) => row.sale_id === sale.id && row.lot_id === line.lotId);
+        return <form key={`${sale.id}:${line.lotId}:${prior?.revision ?? 0}`} onSubmit={(event) => form.run(event, async () => {
+          const fields = new FormData(event.currentTarget);
+          setBusy(true);
+          try {
+            await api(scoped(session.householdId, `/lots/sales/${sale.id}/tax-adjustment`), { method: "POST", body: JSON.stringify({
+              lotId: line.lotId, expectedRevision: prior?.revision ?? 0, disallowedMinor: parseAmount(String(fields.get("amount")), sale.currency), reference: fields.get("reference"),
+            }) }, { queue: false });
+            setTick((value) => value + 1); setNote("Broker adjustment recorded.");
+          } finally { setBusy(false); }
+        })}>
+          <p>{sale.symbol} · Sold {sale.soldOn} · Lot acquired {line.acquired} · Loss <Money minor={line.gainMinor} currency={sale.currency} /></p>
+          <Field label="Disallowed loss amount (zero clears the adjustment)"><input name="amount" inputMode="decimal" defaultValue={minorToInput(prior?.disallowed_minor ?? 0, sale.currency)} required /></Field>
+          <Field label="Broker tax statement reference"><input name="reference" maxLength={240} defaultValue={prior?.reference ?? ""} required /></Field>
+          <button className="btn-secondary" disabled={busy || session.offline || !access.canWrite || !!session.user?.privacyMode}>Save broker adjustment</button>
+        </form>;
+      }))}
+    </details>
   </section>;
 }

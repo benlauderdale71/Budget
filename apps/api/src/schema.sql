@@ -289,6 +289,30 @@ CREATE TABLE IF NOT EXISTS bank_background_sync (
   last_error text
 );
 CREATE INDEX IF NOT EXISTS bank_background_sync_due ON bank_background_sync(next_attempt_at, link_id);
+CREATE TABLE IF NOT EXISTS plaid_link_tickets (
+  id text PRIMARY KEY,
+  household_id text NOT NULL REFERENCES households(id) ON DELETE CASCADE,
+  user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  secret text NOT NULL,
+  product text NOT NULL,
+  env text NOT NULL,
+  expires_at text NOT NULL,
+  claim_id text,
+  connection_id text
+);
+CREATE TABLE IF NOT EXISTS plaid_connections (
+  id text PRIMARY KEY,
+  household_id text NOT NULL REFERENCES households(id) ON DELETE CASCADE,
+  user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  secret text NOT NULL,
+  product text NOT NULL,
+  env text NOT NULL,
+  institution text NOT NULL,
+  item_hash text NOT NULL,
+  created_at text NOT NULL,
+  revoked_at text,
+  UNIQUE(household_id,user_id,item_hash)
+);
 CREATE TABLE IF NOT EXISTS bank_posting_rules (
   id text PRIMARY KEY,
   link_id text NOT NULL REFERENCES bank_background_sync(link_id) ON DELETE CASCADE,
@@ -382,6 +406,16 @@ CREATE TABLE IF NOT EXISTS lot_sales (
   created_at text NOT NULL,
   UNIQUE (household_id, user_id, op_id)
 );
+CREATE TABLE IF NOT EXISTS lot_tax_adjustments (
+  sale_id text NOT NULL REFERENCES lot_sales(id) ON DELETE CASCADE,
+  lot_id text NOT NULL,
+  revision integer NOT NULL,
+  disallowed_minor bigint NOT NULL,
+  reference text NOT NULL,
+  actor_id text REFERENCES users(id) ON DELETE SET NULL,
+  created_at text NOT NULL,
+  PRIMARY KEY(sale_id,lot_id,revision)
+);
 
 CREATE TABLE IF NOT EXISTS quotes (
   id text PRIMARY KEY,
@@ -429,6 +463,26 @@ CREATE TABLE IF NOT EXISTS corporate_actions (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS corporate_actions_active_cash ON corporate_actions(cash_transaction_id)
   WHERE cash_transaction_id IS NOT NULL AND reversed_at IS NULL;
+CREATE TABLE IF NOT EXISTS portfolio_capture_settings (
+  account_id text NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+  user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  include_cash boolean NOT NULL,
+  next_attempt_at text NOT NULL,
+  last_error text,
+  PRIMARY KEY(account_id,user_id)
+);
+CREATE INDEX IF NOT EXISTS portfolio_capture_due ON portfolio_capture_settings(next_attempt_at);
+CREATE TABLE IF NOT EXISTS portfolio_captures (
+  account_id text NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+  user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  date text NOT NULL,
+  observed_at text NOT NULL,
+  currency text NOT NULL,
+  market_minor bigint NOT NULL,
+  cash_minor bigint NOT NULL,
+  include_cash boolean NOT NULL,
+  PRIMARY KEY(account_id,user_id,date,include_cash)
+);
 
 CREATE TABLE IF NOT EXISTS provider_rate_limits (
   provider text PRIMARY KEY,
@@ -492,6 +546,24 @@ CREATE TABLE IF NOT EXISTS physical_assets (
   UNIQUE (household_id, owner_user_id, source_key)
 );
 CREATE INDEX IF NOT EXISTS physical_assets_household ON physical_assets (household_id);
+CREATE TABLE IF NOT EXISTS scheduled_asset_values (
+  asset_id text PRIMARY KEY REFERENCES physical_assets(id) ON DELETE CASCADE,
+  generation text NOT NULL,
+  active boolean NOT NULL,
+  days integer NOT NULL,
+  input_json text NOT NULL,
+  next_attempt_at text NOT NULL,
+  last_attempt_at text,
+  last_error text
+);
+CREATE INDEX IF NOT EXISTS scheduled_asset_due ON scheduled_asset_values(active,next_attempt_at);
+CREATE TABLE IF NOT EXISTS scheduled_asset_observations (
+  id text PRIMARY KEY,
+  asset_id text NOT NULL REFERENCES physical_assets(id) ON DELETE CASCADE,
+  generation text NOT NULL,
+  observed_at text NOT NULL,
+  result_json text NOT NULL
+);
 CREATE TABLE IF NOT EXISTS physical_asset_files (
   asset_id text NOT NULL REFERENCES physical_assets(id) ON DELETE CASCADE,
   document_id text NOT NULL REFERENCES physical_asset_documents(id) ON DELETE CASCADE,
@@ -1249,6 +1321,15 @@ CREATE TABLE IF NOT EXISTS invoice_deliveries (
 CREATE TABLE IF NOT EXISTS invoice_deposits (
   invoice_id text NOT NULL REFERENCES planning_workspaces(id) ON DELETE CASCADE,
   transaction_id text PRIMARY KEY REFERENCES transactions(id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS invoice_processor_receipts (
+  household_id text NOT NULL REFERENCES households(id) ON DELETE CASCADE,
+  processor text NOT NULL,
+  receipt_id text NOT NULL,
+  invoice_id text NOT NULL REFERENCES planning_workspaces(id) ON DELETE CASCADE,
+  payment_key text NOT NULL,
+  PRIMARY KEY(household_id,processor,receipt_id),
+  UNIQUE(invoice_id,payment_key)
 );
 CREATE TABLE IF NOT EXISTS emergency_handoffs (
   record_id text PRIMARY KEY REFERENCES planning_workspaces(id) ON DELETE CASCADE,

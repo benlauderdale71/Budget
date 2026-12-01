@@ -12,6 +12,8 @@ import { flushAccountMail, mailConfigured } from "./providers/mail.js";
 import { fcmConfigured } from "./providers/fcm.js";
 import { runRemoteAlerts } from "./alerts.js";
 import { mountMarketPulse } from "./market-session.js";
+import { captureDuePortfolios } from "./portfolio-capture.js";
+import { revalueDueAssets } from "./scheduled-asset-values.js";
 
 const db = await openDatabase();
 if (process.env.SEED_DEMO !== "false") await ensureDemo(db);
@@ -59,6 +61,26 @@ serve({ fetch: app.fetch, port, hostname: process.env.HOST }, () => {
   console.log(`Budget HQ PRO API listening on http://127.0.0.1:${port}`);
   console.log(`Serving the web build from ${webRoot}`);
   if (demoLoginAllowed()) console.log("Sample household login is enabled for this environment.");
+  let portfolioPollRunning = false;
+  const pollPortfolios = async () => {
+    if (portfolioPollRunning) return;
+    portfolioPollRunning = true;
+    try { await captureDuePortfolios(db); }
+    catch { console.error("The scheduled portfolio capture could not finish."); }
+    finally { portfolioPollRunning = false; }
+  };
+  void pollPortfolios();
+  setInterval(pollPortfolios, 60_000).unref();
+  let assetPollRunning = false;
+  const pollAssetValues = async () => {
+    if (assetPollRunning) return;
+    assetPollRunning = true;
+    try { await revalueDueAssets(db); }
+    catch { console.error("The scheduled asset valuation could not finish."); }
+    finally { assetPollRunning = false; }
+  };
+  void pollAssetValues();
+  setInterval(pollAssetValues, 60_000).unref();
   if (/^[0-9a-f]{64}$/i.test(process.env.BUDGETCENTS_PROVIDER_KEY ?? "")) {
     let bankPollRunning = false;
     const pollBanks = async () => {

@@ -1,9 +1,10 @@
 import { useRef, useState } from "react";
 import { addDays } from "@budgetcents/domain/dates";
 import { invoiceTotals, type InvoiceRecord } from "@budgetcents/domain/finance-expansion";
+import { parseCsv } from "@budgetcents/domain/importers";
 import { api } from "../api.js";
 import { saveTextFile } from "../device-suite.js";
-import { formatMoney, todayISO } from "../format.js";
+import { formatMoney, parseAmount, todayISO } from "../format.js";
 import { scoped, useAccess, useSession } from "../session.js";
 import { ErrorNote, Field, Money, Notice, Page, useFormError, useLoad } from "../ui.js";
 import { AmountField } from "./PlanningWorkspace.js";
@@ -33,7 +34,10 @@ export function Invoices() {
       return <>
         {[...totals].map(([currency, bucket]) => <p key={currency}>Saved invoices outstanding <Money minor={bucket.outstanding} currency={currency} /> · Overdue <Money minor={bucket.overdue} currency={currency} /></p>)}
         <InvoiceForm value={value} change={change} saved={Boolean(record && !dirty)} />
-        {record?.owned && !dirty && value.state === "issued" && <InvoiceReceivables key={record.id} record={record} invoice={value} change={change} />}
+        {record?.owned && !dirty && value.state === "issued" && <>
+          <InvoiceReceivables key={record.id} record={record} invoice={value} change={change} />
+          <InvoiceProcessorReceipts key={`receipt:${record.id}`} invoice={value} change={change} />
+        </>}
       </>;
     }} />
   </Page>;
@@ -76,11 +80,13 @@ function InvoiceForm({ value, change, saved }: { value: InvoiceRecord; change: (
     <h3>Payments received</h3>
     {value.payments.map((payment, index) => <fieldset key={payment.key}><legend>Payment {index + 1}{payment.transactionId ? " · Linked deposit" : ""}</legend>
       <div className="workspace-grid">
-        <Field label="Date received"><input type="date" disabled={Boolean(payment.transactionId)} min={value.issueDate} max={today} value={payment.date} onChange={(event) => editPayment(payment.key, { date: event.target.value })} /></Field>
-        {payment.transactionId ? <p>Amount received <Money minor={payment.amountMinor} currency={currency} /></p>
+        <Field label="Date received"><input type="date" disabled={Boolean(payment.transactionId || payment.processorReceipt)} min={value.issueDate} max={today} value={payment.date} onChange={(event) => editPayment(payment.key, { date: event.target.value })} /></Field>
+        {payment.transactionId || payment.processorReceipt ? <p>Amount received <Money minor={payment.amountMinor} currency={currency} /></p>
           : <AmountField label="Amount received" currency={currency} value={payment.amountMinor} onValue={(minor) => editPayment(payment.key, { amountMinor: minor ?? 0 })} />}
         <Field label="Payment reference"><input value={payment.reference} maxLength={500} onChange={(event) => editPayment(payment.key, { reference: event.target.value })} /></Field>
       </div>
+      {payment.processorReceipt && <p>Receipt {payment.processorReceipt.processor} · {s.user?.privacyMode ? "Hidden" : payment.processorReceipt.id}{" "}
+        <button type="button" className="btn-quiet" onClick={() => editPayment(payment.key, { processorReceipt: undefined })}>Remove receipt link</button></p>}
       <button className="btn-quiet" type="button" onClick={() => change({ ...value, payments: value.payments.filter((row) => row.key !== payment.key) })}>Remove payment</button>
     </fieldset>)}
     <button className="btn-secondary" type="button" disabled={value.state !== "issued" || value.payments.length >= 100} onClick={() => change({ ...value, payments: [...value.payments, { key: crypto.randomUUID(), date: today, amountMinor: 0, reference: "" }] })}>Record payment</button>
@@ -88,6 +94,48 @@ function InvoiceForm({ value, change, saved }: { value: InvoiceRecord; change: (
     <p role="status"><strong>{totals.status}</strong> · Total <Money minor={totals.totalMinor} currency={currency} /> · Received <Money minor={totals.paidMinor} currency={currency} /> · Balance <Money minor={totals.balanceMinor} currency={currency} /></p>
     <button className="btn-secondary" type="button" disabled={!saved || value.state !== "issued" || !!s.user?.privacyMode} onClick={downloadInvoice}>Download printable invoice</button>
   </section>;
+}
+
+function InvoiceProcessorReceipts({ invoice, change }: { invoice: InvoiceRecord; change: (next: InvoiceRecord) => void }) {
+  const session = useSession();
+  const [csv, setCsv] = useState("");
+  const [error, setError] = useState("");
+  const [matches, setMatches] = useState<{ payment: Payment; receipt: NonNullable<Payment["processorReceipt"]> }[]>();
+  if (session.offline || session.user?.privacyMode || !invoice.payments.length) return null;
+  function preview() {
+    setError(""); setMatches(undefined);
+    try {
+      const [headers, ...rows] = parseCsv(csv.trim());
+      const normalized = headers?.map((value) => value.trim().toLowerCase().replace(/[ _-]/g, "")) ?? [];
+      const names = ["processor", "receiptid", "invoice", "date", "currency", "amount", "status"];
+      const indices = names.map((key) => normalized.indexOf(key));
+      if (indices.some((index) => index < 0) || rows.length > 500) throw new Error("Use the seven template columns and no more than 500 receipts.");
+      const currency = invoice.currency ?? session.currency;
+      const candidates = rows.flatMap<{ payment: Payment; receipt: NonNullable<Payment["processorReceipt"]> }>((row) => {
+        const [processor, id, number, date, code, amount, status] = indices.map((index) => row[index]?.trim() ?? "");
+        if ((processor !== "stripe" && processor !== "paypal") || !/^[A-Za-z0-9_-]{4,150}$/.test(id) ||
+          !["paid", "succeeded", "completed", "settled"].includes(status.toLowerCase()) || number.toUpperCase() !== invoice.number.toUpperCase() ||
+          code.toUpperCase() !== currency || !/^\d+(\.\d+)?$/.test(amount)) return [];
+        const eligible = invoice.payments.filter((payment) => !payment.processorReceipt && payment.date === date && payment.amountMinor === parseAmount(amount, currency));
+        return eligible.length === 1 ? [{ payment: eligible[0], receipt: { processor, id } }] : [];
+      });
+      setMatches(candidates.filter((row, index) => !candidates.some((other, i) => i !== index && (other.payment.key === row.payment.key ||
+        (other.receipt.id === row.receipt.id && other.receipt.processor === row.receipt.processor)))));
+    } catch (caught) { setError(caught instanceof Error ? caught.message : "Could not review the processor receipts."); }
+  }
+  return <details className="card"><summary>Link processor receipts to recorded payments</summary>
+    <p>Paste completed Stripe or PayPal receipts in the template format. The invoice, date, amount and currency must uniquely match an existing payment. Review current refunds in your processor account before attaching a receipt.</p>
+    <Field label="Processor receipt CSV"><textarea maxLength={60000} value={csv}
+      placeholder={"processor,receipt_id,invoice,date,currency,amount,status\nstripe,pi_example,INV-001,2026-11-21,USD,125.00,paid"}
+      onChange={(event) => { setCsv(event.target.value); setMatches(undefined); }} /></Field>
+    <button type="button" className="btn-secondary" disabled={!csv.trim()} onClick={preview}>Preview matching receipts</button>
+    {error && <ErrorNote message={error} />}
+    {matches && (matches.length ? <ul className="workspace-list">{matches.map(({ payment, receipt }) => <li key={payment.key}>
+      <span>{receipt.processor} · {receipt.id} · {payment.date} · <Money minor={payment.amountMinor} currency={invoice.currency ?? session.currency} /></span>
+      <button className="btn-secondary" type="button" onClick={() => change({ ...invoice, payments: invoice.payments.map((row) =>
+        row.key === payment.key ? { ...row, processorReceipt: receipt } : row) })}>Attach receipt and review invoice</button>
+    </li>)}</ul> : <p>No unique receipt matched a recorded payment.</p>)}
+  </details>;
 }
 
 type Receivables = {

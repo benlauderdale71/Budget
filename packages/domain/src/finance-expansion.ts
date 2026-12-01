@@ -80,7 +80,8 @@ export type InvoiceRecord = {
   state: "draft" | "issued" | "void";
   taxBps: number;
   items: Array<{ key: string; description: string; quantity: number; unitMinor: number }>;
-  payments: Array<{ key: string; date: string; amountMinor: number; reference: string; transactionId?: string }>;
+  payments: Array<{ key: string; date: string; amountMinor: number; reference: string; transactionId?: string;
+    processorReceipt?: { processor: "stripe" | "paypal"; id: string } }>;
   notes: string;
 };
 

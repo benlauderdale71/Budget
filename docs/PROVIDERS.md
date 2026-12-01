@@ -30,6 +30,14 @@ Connections show the last refresh, next check, and posting count for each rule. 
 
 The public SimpleFIN demo transport returned three accounts and 112 posted rows during this pass. It did not connect AmFirst or import personal data.
 
+## Plaid and scheduled asset values
+
+Set server-only `PLAID_CLIENT_ID`, `PLAID_SECRET`, `PLAID_ENV` (`sandbox` or `production`), and the same `BUDGETCENTS_PROVIDER_KEY` used for bank encryption. When needed for OAuth, set `PLAID_REDIRECT_URI` to the registered HTTPS Connections URL. In **Connections**, authorize either transaction history or credit and loan statements through Plaid Hosted Link. Choose a single institution per authorization. Transaction CSV exports can be reviewed and imported through the existing Import screen. Statements show the provider's returned data and retrieval time. Check institution and product coverage before enabling production. [Hosted Link](https://plaid.com/docs/link/hosted-link/) · [Liabilities](https://plaid.com/docs/api/products/liabilities/)
+
+Set server-only `RENTCAST_API_KEY` for U.S. residential address estimates and `MARKETCHECK_API_KEY` for U.S. VIN pricing. Verify each plan permits scheduled requests. Opt in on a single asset and enter the address or the VIN, market ZIP and odometer mileage. Scheduled results appear separately from saved estimates until reviewed. [RentCast](https://developers.rentcast.io/reference/value-estimate) · [MarketCheck](https://docs.marketcheck.com/docs/api/cars/market-insights/marketcheck-price)
+
+The same `ALPHA_VANTAGE_API_KEY` can provide ETF fees and constituents under a compatible plan. Fund Review shows the provider's original units for confirmation before applying a profile. CSV constituent weights remain available without a provider setup. [ETF profiles](https://www.alphavantage.co/documentation/#etf-profile)
+
 ## Amazon and Venmo statements
 
 For personal Amazon accounts, use the [Amazon data request](https://www.amazon.com/gp/privacycentral/dsar/preview.html) and upload the relevant order or refund CSV in **Amazon & Venmo matching**. Map a charge or item reference and optionally the order ID. For each group, select items with one currency and direction, review posted charge suggestions, and link the group when the totals balance. Save the record to see those details in Activity.

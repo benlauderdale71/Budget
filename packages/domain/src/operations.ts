@@ -121,19 +121,26 @@ export function commerceReference(row: Pick<CommerceRecord["rows"][number], "ref
   return provider === "amazon" ? JSON.stringify([row.orderId === row.reference ? "" : row.orderId ?? "", row.reference, Math.sign(row.amountMinor)]) : row.reference;
 }
 
-export type WalletBook = { kind: "wallet-book"; wallets: Array<{ key: string; label: string; chain: "bitcoin" | "solana"; address: string }> };
-export type FundReview = { kind: "fund-review"; assessments: Array<{ key: string; holdingId: string; expenseBps: number | null; stressBps: number | null; source: string }> };
+export type WalletBook = { kind: "wallet-book"; wallets: Array<{ key: string; label: string; chain: "bitcoin" | "solana" | "ethereum"; address: string; tokenAddress?: string }> };
+export type FundReview = { kind: "fund-review"; assessments: Array<{ key: string; holdingId: string; expenseBps: number | null; stressBps: number | null; source: string;
+  constituents?: Array<{ symbol: string; weightBps: number }>; profileObservedAt?: string }> };
 
 export function portfolioCoverage(positions: Array<{ holdingId: string; symbol: string; marketValueMinor: number | null }>, review: FundReview) {
   const assessments = new Map(review.assessments.map((item) => [item.holdingId, item]));
   const symbols = new Map<string, bigint>();
-  let total = 0n, feeCoverage = 0n, expense = 0n, stressCoverage = 0n, shock = 0n;
+  const constituents = new Map<string, bigint>();
+  let total = 0n, feeCoverage = 0n, expense = 0n, stressCoverage = 0n, shock = 0n, underlyingCoverage = 0n;
   for (const { holdingId, symbol, marketValueMinor } of positions) {
     if (marketValueMinor == null || !Number.isSafeInteger(marketValueMinor) || marketValueMinor <= 0) continue;
     const value = BigInt(marketValueMinor);
     const detail = assessments.get(holdingId);
     total += value;
     symbols.set(symbol, (symbols.get(symbol) ?? 0n) + value);
+    for (const row of detail?.constituents ?? []) {
+      const exposure = value * BigInt(row.weightBps);
+      constituents.set(row.symbol, (constituents.get(row.symbol) ?? 0n) + exposure);
+      underlyingCoverage += exposure;
+    }
     if (detail?.expenseBps != null && Number.isInteger(detail.expenseBps)) {
       feeCoverage += value;
       expense += value * BigInt(detail.expenseBps);
@@ -153,14 +160,27 @@ export function portfolioCoverage(positions: Array<{ holdingId: string; symbol: 
     feeCoverageBps: total ? safe(divRoundHalfAway(feeCoverage * 10_000n, total)) : null,
     stressChangeMinor: stressCoverage ? safe(divRoundHalfAway(shock, 10_000n)) : null,
     stressCoverageBps: total ? safe(divRoundHalfAway(stressCoverage * 10_000n, total)) : null,
+    underlyingCoverageBps: total ? safe(divRoundHalfAway(underlyingCoverage, total)) : null,
+    underlying: [...constituents.entries()].map(([symbol, weighted]) => ({ symbol, weightBps: Number(divRoundHalfAway(weighted, total)) }))
+      .sort((a, b) => b.weightBps - a.weightBps || a.symbol.localeCompare(b.symbol)),
     concentration: [...symbols.entries()].map(([symbol, value]) => ({ symbol, weightBps: Number(divRoundHalfAway(value * 10_000n, total)) }))
       .sort((a, b) => b.weightBps - a.weightBps || a.symbol.localeCompare(b.symbol)),
   };
 }
 
 export function isPublicWalletAddress(chain: WalletBook["wallets"][number]["chain"], address: string) {
+  if (chain === "ethereum") return /^0x[0-9a-fA-F]{40}$/.test(address);
   if (chain === "solana") return /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(address);
   return /^[13][1-9A-HJ-NP-Za-km-z]{25,34}$/.test(address) || /^bc1[qp][023456789acdefghjklmnpqrstuvwxyz]{11,71}$/.test(address);
+}
+
+export function isWalletAsset(chain: WalletBook["wallets"][number]["chain"], address: string, tokenAddress?: string) {
+  return isPublicWalletAddress(chain, address) && (!tokenAddress || (chain !== "bitcoin" && isPublicWalletAddress(chain, tokenAddress)));
+}
+
+export function walletAssetKey(chain: WalletBook["wallets"][number]["chain"], address: string, tokenAddress = "") {
+  const identity = `${chain}:${address}:${tokenAddress}`;
+  return chain === "ethereum" ? identity.toLowerCase() : identity;
 }
 
 export function formatChainUnits(raw: string, decimals: number) {

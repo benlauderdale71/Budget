@@ -1,0 +1,165 @@
+import { useState } from "react";
+import { toCsv } from "@budgetcents/domain/importers";
+import { api } from "../api.js";
+import { saveTextFile } from "../device-suite.js";
+import { minorToInput as decimal } from "../format.js";
+import { scoped, useAccess, useSession } from "../session.js";
+import { ErrorNote, Field, Money, Notice, useFormError, useLoad } from "../ui.js";
+
+type Product = "transactions" | "liabilities" | "investments";
+type Connection = { id: string; institution: string; product: Product; env: string };
+type Debt = { name: string; mask: string | null; currency: string | null; statementDate: string | null; statementMinor: number | null;
+  minimumMinor: number | null; scheduledMinor: number | null; dueDate: string | null };
+type History = { start: string; end: string; nextOffset: number | null; accounts: { id: string; name: string; mask: string | null }[];
+  transactions: { id: string; accountId: string; date: string; payee: string; amountMinor: number; currency: string }[] };
+type Brokerage = Omit<History, "transactions"> & {
+  positions: { accountId: string; symbol: string | null; name: string; assetClass: string; cashEquivalent: boolean; quantity: number; basisMinor: number | null;
+    valueMinor: number | null; pricedOn: string | null; currency: string | null }[];
+  trades: { accountId: string; id: string; date: string; symbol: string | null; kind: string; subtype: string; quantity: number;
+    amountMinor: number | null; feeMinor: number | null; currency: string | null; correction: boolean }[];
+};
+type Snapshot = { observedAt: string } & ({ liabilities: Debt[] } | History | Brokerage);
+
+export function PlaidConnection() {
+  const session = useSession();
+  const access = useAccess();
+  const path = scoped(session.householdId, "/providers/plaid");
+  const storageKey = `budget-hq-plaid:${session.householdId}`;
+  const [tick, reload] = useState(0);
+  const [ticket, setTicket] = useState(() => sessionStorage.getItem(storageKey) ?? "");
+  const [hostedUrl, setHostedUrl] = useState("");
+  const [note, setNote] = useState("");
+  const [busy, setBusy] = useState(false);
+  const form = useFormError();
+  const state = useLoad(() => api<{ configured: boolean; env: string | null; connections: Connection[] }>(path, { cache: "no-store" }), [path, tick]);
+  return <details className="card">
+    <summary>Plaid bank and credit connections</summary>
+    <p>Authorize an institution in Plaid. Bank history can be reviewed and exported for the existing import workflow. Credit statements show what the institution reports.</p>
+    {state.error && <ErrorNote message={state.error} onRetry={() => reload((value) => value + 1)} />}
+    {form.error && <ErrorNote message={form.error} />}
+    {note && <Notice>{note}</Notice>}
+    {state.data && !state.data.configured && <Notice>Provider needed. Activate Plaid and configure the server encryption key.</Notice>}
+    {state.data?.env === "sandbox" && <Notice>Plaid is in sandbox mode for test institutions.</Notice>}
+    {state.data?.configured && access.canWrite && <>
+      <form onSubmit={(event) => form.run(event, async () => {
+        const data = new FormData(event.currentTarget);
+        setBusy(true); setNote("");
+        try {
+          const result = await api<{ hostedUrl: string; ticket: string }>(`${path}/start`, {
+            method: "POST", body: JSON.stringify({ product: data.get("product"), consent: data.get("consent") === "on" }),
+          }, { queue: false });
+          setTicket(result.ticket); setHostedUrl(result.hostedUrl); sessionStorage.setItem(storageKey, result.ticket);
+        } finally { setBusy(false); }
+      })}>
+        <Field label="Data to authorize"><select name="product"><option value="transactions">Bank transaction history</option><option value="liabilities">Credit and loan statements</option><option value="investments">Brokerage holdings and activity</option></select></Field>
+        <label><input name="consent" type="checkbox" required /> Allow Budget HQ Pro to read the selected data through Plaid.</label>
+        <p><button className="btn-secondary" disabled={busy || session.offline}>Create Plaid authorization link</button></p>
+      </form>
+      {hostedUrl && <p><a className="btn" href={hostedUrl} target="_blank" rel="noreferrer">Authorize the institution on Plaid</a></p>}
+      {ticket && <button className="btn-secondary" type="button" disabled={busy || session.offline} onClick={async () => {
+        setBusy(true); form.setError("");
+        try {
+          await api(`${path}/finish`, { method: "POST", body: JSON.stringify({ ticket }) }, { queue: false });
+          sessionStorage.removeItem(storageKey); setTicket(""); setHostedUrl(""); setNote("Plaid connection saved."); reload((value) => value + 1);
+        } catch (error) { form.setError(error instanceof Error ? error.message : "Could not finish the Plaid connection."); }
+        finally { setBusy(false); }
+      }}>Finish after authorizing</button>}
+    </>}
+    {state.data?.connections.map((connection) => <PlaidItem key={connection.id} connection={connection} path={path} onRemoved={() => reload((value) => value + 1)} />)}
+  </details>;
+}
+
+function PlaidItem({ connection, path, onRemoved }: { connection: Connection; path: string; onRemoved: () => void }) {
+  const session = useSession();
+  const [snapshot, setSnapshot] = useState<Snapshot>();
+  const [busy, setBusy] = useState(false);
+  const [account, selectAccount] = useState("");
+  const [error, setError] = useState("");
+  const hidden = Boolean(session.user?.privacyMode);
+  async function refresh(next?: History | Brokerage) {
+    setBusy(true); setError("");
+    try {
+      setSnapshot(await api<Snapshot>(`${path}/${connection.id}/refresh`, { method: "POST", body: JSON.stringify(next ? {
+        offset: next.nextOffset, start: next.start, end: next.end,
+      } : {}) }, { queue: false }));
+      if (!next) selectAccount("");
+    } catch (caught) { setError(caught instanceof Error ? caught.message : "Could not refresh Plaid."); }
+    finally { setBusy(false); }
+  }
+  const history = snapshot && "transactions" in snapshot ? snapshot : undefined;
+  const brokerage = snapshot && "positions" in snapshot ? snapshot : undefined;
+  const debts = snapshot && "liabilities" in snapshot ? snapshot.liabilities : undefined;
+  const rows = history?.transactions.filter((row) => row.accountId === account) ?? [];
+  const money = (minor: number | null, code: string | null) => minor == null || code == null ? "Unavailable" : <Money minor={minor} currency={code} />;
+  return <section className="card"><h3>{connection.institution}</h3>
+    {connection.env === "sandbox" && <p>Sandbox connection</p>}
+    {error && <ErrorNote message={error} />}
+    <div className="row">
+      <button type="button" className="btn-secondary" disabled={busy || session.offline || hidden} onClick={() => void refresh()}>
+        {connection.product === "liabilities" ? "Refresh credit and loan statements" : connection.product === "investments" ? "Preview brokerage holdings and activity" : "Preview bank history"}</button>
+      <button type="button" className="btn-quiet" disabled={busy || session.offline} onClick={async () => {
+        if (!window.confirm("Disconnect this institution from Plaid?")) return;
+        setBusy(true); setError("");
+        try { await api(`${path}/${connection.id}`, { method: "DELETE" }, { queue: false }); onRemoved(); }
+        catch (caught) { setError(caught instanceof Error ? caught.message : "Could not disconnect Plaid."); }
+        finally { setBusy(false); }
+      }}>Disconnect</button>
+    </div>
+    {snapshot && !hidden && <p>Retrieved {new Date(snapshot.observedAt).toLocaleString()} from Plaid.</p>}
+    {debts && !hidden && (debts.length ? <ul className="workspace-list">{debts.map((debt, index) => <li key={index}>
+      <strong>{debt.name}{debt.mask ? ` •••• ${debt.mask}` : ""}</strong>
+      <span>Statement balance {money(debt.statementMinor, debt.currency)} · Statement date {debt.statementDate ?? "Unavailable"}</span>
+      <span>Minimum payment {money(debt.minimumMinor, debt.currency)} · Next scheduled loan payment {money(debt.scheduledMinor, debt.currency)} · Due {debt.dueDate ?? "Unavailable"}</span>
+    </li>)}</ul> : <p>No statement data was returned for this connection.</p>)}
+    {history && !hidden && <>
+      <p>Posted history from {history.start} through {history.end}. Choose one account before exporting.</p>
+      <Field label="Account to review"><select value={account} onChange={(event) => selectAccount(event.target.value)}><option value="">Choose an account</option>
+        {history.accounts.map((item) => <option key={item.id} value={item.id}>{item.name}{item.mask ? ` •••• ${item.mask}` : ""}</option>)}
+      </select></Field>
+      {account && <p>{rows.length} posted rows on this page.</p>}
+      {rows.length > 0 && <ul className="workspace-list">{rows.slice(0, 20).map((row) => <li key={row.id}>{row.date} · {row.payee} · <Money minor={row.amountMinor} currency={row.currency} /></li>)}</ul>}
+      <button type="button" className="btn-secondary" disabled={!rows.length || busy} onClick={() => saveTextFile(toCsv(rows.map((row) => ({
+        Date: row.date, Payee: row.payee,
+        Debit: row.amountMinor < 0 ? decimal(-row.amountMinor, row.currency) : "",
+        Credit: row.amountMinor > 0 ? decimal(row.amountMinor, row.currency) : "", Currency: row.currency,
+        "Transaction ID": row.id,
+      }))), "plaid-posted-transactions.csv", "text/csv")}>Download CSV for selected account</button>
+      {history.nextOffset != null && <button type="button" className="btn-quiet" disabled={busy} onClick={() => void refresh(history)}>Next history page</button>}
+    </>}
+    {brokerage && !hidden && <>
+      <BrokeragePreview brokerage={brokerage} />
+      {brokerage.nextOffset != null && <button type="button" className="btn-quiet" disabled={busy} onClick={() => void refresh(brokerage)}>Next activity page</button>}
+    </>}
+  </section>;
+}
+
+function BrokeragePreview({ brokerage }: { brokerage: Brokerage }) {
+  const [account, select] = useState("");
+  const positions = brokerage.positions.filter((row) => row.accountId === account);
+  const tradable = positions.filter((row) => row.symbol && row.currency && !row.cashEquivalent && row.quantity > 0 &&
+    /^\d{1,9}(\.\d{1,6})?$/.test(String(row.quantity)) && (row.basisMinor == null || row.basisMinor >= 0));
+  const trades = brokerage.trades.filter((row) => row.accountId === account);
+  return <>
+    <Field label="Brokerage account to review"><select value={account} onChange={(event) => select(event.target.value)}><option value="">Choose an account</option>
+      {brokerage.accounts.map((item) => <option key={item.id} value={item.id}>{item.name}{item.mask ? ` •••• ${item.mask}` : ""}</option>)}</select></Field>
+    {positions.length > 0 && <>
+      <p>Provider positions on the first activity page. Export eligible positions to review in Brokerage Imports. Cash-equivalent positions, short positions and unsupported fractional precision stay in this preview.</p>
+      <ul className="workspace-list">{positions.slice(0, 20).map((row, index) => <li key={index}>
+        {row.symbol ?? row.name} · {row.quantity} units{row.valueMinor != null && row.currency && <> · <Money minor={row.valueMinor} currency={row.currency} /></>}{row.pricedOn ? ` · priced ${row.pricedOn}` : ""}
+      </li>)}</ul>
+      <button type="button" className="btn-secondary" disabled={!tradable.length} onClick={() => saveTextFile(toCsv(tradable.map((row) => ({
+        Symbol: row.symbol!, Name: row.name, Quantity: row.quantity, "Asset Class": row.assetClass, Currency: row.currency!,
+        "Cost Basis": row.basisMinor == null ? "" : decimal(row.basisMinor, row.currency!),
+      }))), "plaid-brokerage-positions.csv", "text/csv")}>Download position import CSV</button>
+    </>}
+    {trades.length > 0 && <>
+      <p>Brokerage activity from {brokerage.start} through {brokerage.end}. Verify cash amounts and fees against the broker before preparing a trade import.</p>
+      <ul className="workspace-list">{trades.slice(0, 20).map((row) => <li key={row.id}>{row.date} · {row.symbol ?? "Cash"} · {row.subtype} · {row.quantity} units{row.correction ? " · Correction" : ""}</li>)}</ul>
+      <button type="button" className="btn-secondary" onClick={() => saveTextFile(toCsv(trades.map((row) => ({
+        Reference: row.id, Date: row.date, Symbol: row.symbol ?? "", Type: row.kind, Subtype: row.subtype, Quantity: row.quantity,
+        "Provider amount": row.amountMinor == null || !row.currency ? "" : decimal(row.amountMinor, row.currency),
+        Fees: row.feeMinor == null || !row.currency ? "" : decimal(row.feeMinor, row.currency), Currency: row.currency ?? "", Correction: row.correction ? "Yes" : "",
+      }))), "plaid-brokerage-activity.csv", "text/csv")}>Download activity for review</button>
+    </>}
+  </>;
+}

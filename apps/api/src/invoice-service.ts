@@ -34,7 +34,7 @@ function referenceMatch(txn: Transaction, number: string) {
   return [txn.payee, txn.originalDescription, txn.notes, txn.checkNumber].some((value) => value && pattern.test(value.toUpperCase()));
 }
 
-export async function saveInvoiceDepositLinks(db: Database, loaded: Loaded, invoiceId: string, invoice: InvoiceRecord) {
+export async function saveInvoiceDepositLinks(db: Database, loaded: Loaded, hid: string, invoiceId: string, invoice: InvoiceRecord) {
   const linked = invoice.payments.filter((payment) => payment.transactionId);
   const ids = linked.map((payment) => payment.transactionId!);
   if (new Set(ids).size !== ids.length) throw new ApiError(400, "Link a posted deposit only once.");
@@ -48,6 +48,15 @@ export async function saveInvoiceDepositLinks(db: Database, loaded: Loaded, invo
     const [saved] = await db.query(`INSERT INTO invoice_deposits(invoice_id,transaction_id) VALUES($1,$2)
       ON CONFLICT(transaction_id) DO UPDATE SET invoice_id=EXCLUDED.invoice_id WHERE invoice_deposits.invoice_id=EXCLUDED.invoice_id RETURNING invoice_id`, [invoiceId, transactionId]);
     if (!saved) throw new ApiError(409, "A deposit is already linked to another invoice.");
+  }
+  const receipts = invoice.payments.flatMap((payment) => payment.processorReceipt ? [{ key: payment.key, ...payment.processorReceipt }] : []);
+  if (new Set(receipts.map((receipt) => `${receipt.processor}:${receipt.id}`)).size !== receipts.length) throw new ApiError(409, "Attach each processor receipt to only one payment.");
+  await db.query("DELETE FROM invoice_processor_receipts WHERE invoice_id=$1", [invoiceId]);
+  for (const receipt of receipts) {
+    const [assigned] = await db.query(`INSERT INTO invoice_processor_receipts(household_id,processor,receipt_id,invoice_id,payment_key)
+      VALUES($1,$2,$3,$4,$5) ON CONFLICT(household_id,processor,receipt_id) DO NOTHING RETURNING invoice_id`,
+    [hid, receipt.processor, receipt.id, invoiceId, receipt.key]);
+    if (!assigned) throw new ApiError(409, "This processor receipt is already attached to another invoice.");
   }
 }
 

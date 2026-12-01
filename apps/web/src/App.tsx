@@ -34,6 +34,7 @@ const HouseholdScenarioPlanner = lazy(() => import("./pages/HouseholdPlanning.js
 const DataVerification = lazy(() => import("./pages/DataVerification.js").then((module) => ({ default: module.DataVerification })));
 const InsuranceWorkspace = lazy(() => import("./pages/InsuranceWorkspace.js").then((module) => ({ default: module.InsuranceWorkspace })));
 const FinancialHandoff = lazy(() => import("./pages/FinancialHandoff.js").then((module) => ({ default: module.FinancialHandoff })));
+const AdvisorWorkspace = lazy(() => import("./pages/AdvisorWorkspace.js").then((module) => ({ default: module.AdvisorWorkspace })));
 const ExpectedRefunds = lazy(() => import("./pages/FinanceTrackers.js").then((module) => ({ default: module.ExpectedRefunds })));
 const MileageTracker = lazy(() => import("./pages/FinanceTrackers.js").then((module) => ({ default: module.MileageTracker })));
 const PrivateInvestmentCommitments = lazy(() => import("./pages/InvestmentPlanning.js").then((module) => ({ default: module.PrivateInvestmentCommitments })));
@@ -197,6 +198,7 @@ export function App() {
         <Route path="/data-verification" element={<Suspense fallback={<Loading />}><DataVerification /></Suspense>} />
         <Route path="/insurance" element={<Suspense fallback={<Loading />}><InsuranceWorkspace /></Suspense>} />
         <Route path="/financial-handoff" element={<Suspense fallback={<Loading />}><FinancialHandoff /></Suspense>} />
+        <Route path="/advisor-workspace" element={<Suspense fallback={<Loading />}><AdvisorWorkspace /></Suspense>} />
         <Route path="/expected-refunds" element={<Suspense fallback={<Loading />}><ExpectedRefunds /></Suspense>} />
         <Route path="/mileage" element={<Suspense fallback={<Loading />}><MileageTracker /></Suspense>} />
         <Route path="/private-commitments" element={<Suspense fallback={<Loading />}><PrivateInvestmentCommitments /></Suspense>} />

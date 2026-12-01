@@ -350,12 +350,14 @@ export async function leaveHousehold(db: Database, me: Actor, householdId: strin
 }
 
 async function revokePlanningHandoffs(db: Database, householdId: string, userId: string) {
+  await db.query("UPDATE scheduled_asset_values s SET active=false FROM physical_assets a WHERE s.asset_id=a.id AND a.household_id=$1 AND a.owner_user_id=$2", [householdId, userId]);
+  await db.query("DELETE FROM portfolio_capture_settings p USING accounts a WHERE p.account_id=a.id AND a.household_id=$1 AND p.user_id=$2", [householdId, userId]);
   await db.query("DELETE FROM financial_read_keys WHERE household_id=$1 AND owner_id=$2", [householdId, userId]);
   await db.query(`UPDATE emergency_handoffs e SET cancelled_at=$3 FROM planning_workspaces w
     WHERE e.record_id=w.id AND w.household_id=$1 AND e.cancelled_at IS NULL AND $2 IN (w.owner_user_id,e.recipient_id,e.approver_a,e.approver_b)`, [householdId, userId, nowIso()]);
   await db.query(`UPDATE planning_workspaces SET recipient_user_id=NULL, expires_on=NULL, version=version+1, updated_at=$3,
     payload_json=(payload_json::jsonb || '{"recipientId":"","expires":""}'::jsonb)::text
-    WHERE household_id=$1 AND kind='handoff' AND recipient_user_id IS NOT NULL AND (owner_user_id=$2 OR recipient_user_id=$2)`, [householdId, userId, nowIso()]);
+    WHERE household_id=$1 AND kind IN ('handoff','advisor-case') AND recipient_user_id IS NOT NULL AND (owner_user_id=$2 OR recipient_user_id=$2)`, [householdId, userId, nowIso()]);
 }
 
 export async function transferOwnership(db: Database, me: Actor, householdId: string, userId: string) {

@@ -79,9 +79,10 @@ it("calculates coverage separately for fees and shocks and aggregates symbol exp
     { holdingId: "c", symbol: "BOND", marketValueMinor: 20000 },
     { holdingId: "d", symbol: "MISSING", marketValueMinor: null },
   ], { kind: "fund-review", assessments: [
-    { key: "fee", holdingId: "a", expenseBps: 20, stressBps: null, source: "" },
-    { key: "shock", holdingId: "c", expenseBps: null, stressBps: -500, source: "" },
+    { key: "fee", holdingId: "a", expenseBps: 20, stressBps: null, source: "", constituents: [{ symbol: "MSFT", weightBps: 1000 }] },
+    { key: "shock", holdingId: "c", expenseBps: null, stressBps: -500, source: "", constituents: [{ symbol: "MSFT", weightBps: 500 }, { symbol: "AAPL", weightBps: 1000 }] },
   ] });
   expect(metrics).toMatchObject({ totalMinor: 100000, annualFeeMinor: 120, feeBps: 20, feeCoverageBps: 6000, stressChangeMinor: -1000,
-    stressCoverageBps: 2000, concentration: [{ symbol: "CORE", weightBps: 8000 }, { symbol: "BOND", weightBps: 2000 }] });
+    stressCoverageBps: 2000, concentration: [{ symbol: "CORE", weightBps: 8000 }, { symbol: "BOND", weightBps: 2000 }],
+    underlyingCoverageBps: 900, underlying: [{ symbol: "MSFT", weightBps: 700 }, { symbol: "AAPL", weightBps: 200 }] });
 });

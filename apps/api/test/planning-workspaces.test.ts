@@ -4,9 +4,11 @@ import { createApp } from "../src/http.js";
 import { openMemoryDatabase, type Database } from "../src/db.js";
 import { pollBankHistory } from "../src/providers/bank-sync.js";
 import { sealProviderSecret } from "../src/providers/secrets.js";
+import { captureDuePortfolios } from "../src/portfolio-capture.js";
+import { revalueDueAssets } from "../src/scheduled-asset-values.js";
 
 let db: Database;
-afterEach(async () => { vi.unstubAllEnvs(); await db?.close(); });
+afterEach(async () => { vi.unstubAllEnvs(); vi.unstubAllGlobals(); await db?.close(); });
 
 async function fixture() {
   db = await openMemoryDatabase();
@@ -166,12 +168,18 @@ it("emails a saved invoice once and links a posted deposit without writing anoth
   const receivables = (await f.call(`${path}/receivables`, owner)).data;
   expect(receivables.matches).toEqual([expect.objectContaining({ id: txn.data.id, reference: true })]);
   expect(receivables.sent).toEqual([expect.objectContaining({ recipient: email.to, status: "queued" })]);
-  const payment = { key: "deposit", date: f.today, amountMinor: 5000, reference: invoice.number, transactionId: txn.data.id };
+  const payment = { key: "deposit", date: f.today, amountMinor: 5000, reference: invoice.number, transactionId: txn.data.id,
+    processorReceipt: { processor: "stripe", id: "pi_fixture_payment" } };
   const save = (payments: unknown[]) => f.call(f.base, owner, { title: "Invoice", id: invoiceId, version: saved.data.version, payload: { ...invoice, payments } });
   expect((await save([{ ...payment, amountMinor: 4000 }])).status).toBe(409);
-  expect((await save([payment])).status).toBe(200);
+  const paid = await save([payment]);
+  expect(paid).toMatchObject({ status: 200, data: { payload: { payments: [payment] } } });
+  expect((await f.call(f.base, owner, { title: "Invoice", id: invoiceId, version: paid.data.version,
+    payload: { ...invoice, payments: [{ ...payment, key: "changed" }] } })).status).toBe(409);
   expect((await f.call(`${path}/receivables`, owner)).data.matches).toEqual([]);
   expect((await f.call(f.base, owner, { title: "Another invoice", payload: { ...invoice, number: "INV-201", payments: [payment] } })).status).toBe(409);
+  expect((await f.call(f.base, owner, { title: "Another invoice", payload: { ...invoice, number: "INV-201",
+    payments: [{ ...payment, transactionId: undefined }] } })).status).toBe(409);
   expect(await db.query("SELECT id FROM transactions WHERE account_id=$1", [account.data.id])).toEqual([{ id: txn.data.id }]);
 });
 
@@ -230,6 +238,186 @@ it("limits the developer API and MCP tools to the key's selected scope and revok
   expect((await f.call(`${f.root}/financial-read-keys/${record.id}?spaceId=${f.spaceId}`, f.owner.token, undefined, "DELETE")).status).toBe(200);
   expect((await mcp("tools/list")).status).toBe(401);
   expect((await f.call("/api/v1/financial-data/cash_flow", key)).status).toBe(401);
+});
+
+it("saves provider requests privately and requires eligible offers and evidence for confirmed changes", async () => {
+  const f = await fixture();
+  const payload = { kind: "service-savings", intent: "switch", provider: "Current Internet", currency: "USD", currentMonthlyMinor: 9000, horizonMonths: 24,
+    supportLink: "https://example.com/support", supportEmail: "", selectedOffer: "replacement",
+    offers: [{ key: "replacement", provider: "Alternate Internet", link: "https://example.org/offer", monthlyMinor: 7000,
+      introductoryMinor: 5000, introductoryMonths: 12, upfrontMinor: 2000, exitMinor: 1500, expires: addDays(f.today, 10) }],
+    activity: [{ key: "first", date: f.today, status: "requested", evidence: "Request recorded" },
+      { key: "last", date: f.today, status: "confirmed", evidence: "Confirmation 991" }],
+    effectiveDate: addDays(f.today, 1), confirmedMonthlyMinor: 5000 };
+  const save = (record: unknown) => f.call(f.base, f.owner.token, { title: "Switch internet", payload: record });
+  expect((await save({ ...payload, selectedOffer: "" })).status).toBe(400);
+  expect((await save({ ...payload, supportLink: "javascript:alert(1)" })).status).toBe(400);
+  expect((await save({ ...payload, activity: payload.activity.slice(1) })).status).toBe(400);
+  expect((await save(payload)).status).toBe(200);
+  expect((await f.call(f.base, f.owner.token)).data.records[0].payload).toEqual(payload);
+  expect((await f.call(f.base, f.helper.token)).data.records).toEqual([]);
+});
+
+it("captures private portfolio values, separates cash modes and keeps prior data when prices expire", async () => {
+  const f = await fixture();
+  const account = await f.call(`${f.root}/accounts`, f.owner.token, { name: "Capture broker", kind: "brokerage", visibility: "private", openingBalanceMinor: 2000,
+    spaceId: f.spaceId, openingDate: addDays(f.today, -15) });
+  expect(account.status).toBe(201);
+  expect((await f.call(`${f.root}/brokerage-import?spaceId=${f.spaceId}`, f.owner.token, { accountId: account.data.id, currency: "USD", statementDate: f.today,
+    opId: "capture-position", positions: [{ symbol: "CAP", name: "Fixture", assetClass: "equity", quantity: "2.5", basisMinor: 10000, priceMinor: 5000, acquired: addDays(f.today, -12) }],
+  })).status).toBe(201);
+  const route = `${f.root}/portfolio-captures?spaceId=${f.spaceId}`;
+  const input = { accountId: account.data.id, includeCash: false };
+  expect((await f.call(route, f.helper.token, input)).status).toBe(404);
+  expect(await f.call(route, f.owner.token, input)).toMatchObject({ status: 200, data: { market_minor: 12500, cash_minor: 0 } });
+  expect(await f.call(route, f.owner.token, { ...input, enabled: true, includeCash: true }, "PUT")).toMatchObject({ status: 200, data: { enabled: true } });
+  const now = new Date(Date.now() + 1000);
+  expect(await captureDuePortfolios(db, now)).toBe(1);
+  expect(await captureDuePortfolios(db, now)).toBe(0);
+  const values = `${route}&accountId=${account.data.id}`;
+  expect((await f.call(values, f.owner.token)).data.points).toEqual(expect.arrayContaining([
+    expect.objectContaining({ include_cash: false, market_minor: 12500, cash_minor: 0 }),
+    expect.objectContaining({ include_cash: true, market_minor: 12500, cash_minor: 2000 }),
+  ]));
+  expect(await captureDuePortfolios(db, new Date(now.getTime() + 10 * 86400000))).toBe(0);
+  expect((await f.call(values, f.owner.token)).data.settings.last_error).toContain("last seven days");
+  expect((await f.call(values, f.owner.token)).data.points).toHaveLength(2);
+});
+
+it("shares selected advisor figures and messages only with the authorized verified advisor", async () => {
+  const f = await fixture();
+  const payload = { kind: "advisor-case", recipientId: f.helper.id, expires: addDays(f.today, 3), agenda: "Review cash reserve",
+    meeting: "", metrics: [{ key: "cash", label: "Cash reserve", amountMinor: 300000, currency: "USD" }], messages: [] };
+  const saved = await f.call(f.base, f.owner.token, { title: "Advisor review", payload });
+  expect(saved.status).toBe(200);
+  expect((await f.call(f.base, f.helper.token)).data.records[0].payload).toEqual(payload);
+  expect((await f.call(f.base, f.other.token)).data.records).toEqual([]);
+  const discussion = `${f.base}/${saved.data.id}/advisor-message`;
+  expect((await f.call(discussion, f.other.token, { text: "Uninvited" })).status).toBe(404);
+  expect((await f.call(discussion, f.helper.token, { text: "Review expenses next appointment" })).status).toBe(201);
+  const current = (await f.call(f.base, f.owner.token)).data.records[0];
+  expect(current.payload.messages).toEqual([expect.objectContaining({ by: "advisor", text: "Review expenses next appointment" })]);
+  const edit = { title: "Advisor review", id: saved.data.id, version: current.version };
+  expect((await f.call(f.base, f.owner.token, { ...edit, payload: { ...payload, recipientId: f.other.id } })).status).toBe(409);
+  expect((await f.call(f.base, f.owner.token, { ...edit, payload: { ...payload, recipientId: "", expires: "" } })).status).toBe(200);
+  expect((await f.call(discussion, f.helper.token, { text: "After revocation" })).status).toBe(404);
+  expect((await f.call(f.base, f.owner.token)).data.records[0].payload.messages).toHaveLength(1);
+});
+
+it("refreshes opted-in property and vehicle values without replacing the saved estimate", async () => {
+  const f = await fixture();
+  vi.stubEnv("RENTCAST_API_KEY", "rentcast-fixture");
+  vi.stubEnv("MARKETCHECK_API_KEY", "marketcheck-fixture");
+  const property = (await f.call(`${f.root}/physical-assets`, f.owner.token, { name: "House", category: "Real estate",
+    estimate: { amountMinor: 11100000, asOf: f.today, sourceName: "Original review", sourceType: "manual" } })).data.asset;
+  const vehicle = (await f.call(`${f.root}/physical-assets`, f.owner.token, { name: "Car", category: "Vehicles" })).data.asset;
+  const base = `${f.root}/asset-valuation-schedule`;
+  const propertyPlan = { enabled: true, days: 7, input: { kind: "property", address: "101 Fixture Street, Example City, AL 35645" }, consent: true };
+  const vehiclePlan = { enabled: true, days: 30, input: { kind: "vehicle", vin: "2T3DWRFV3LW077677", miles: 76000, zip: "35645", dealer: "independent" }, consent: true };
+  expect((await f.call(`${base}/${property.id}`, f.helper.token)).status).toBe(404);
+  expect((await f.call(`${base}/${property.id}`, f.owner.token, { ...propertyPlan, consent: false }, "PUT")).status).toBe(400);
+  expect((await f.call(`${base}/${property.id}`, f.owner.token, propertyPlan, "PUT")).status).toBe(200);
+  expect((await f.call(`${base}/${vehicle.id}`, f.owner.token, vehiclePlan, "PUT")).status).toBe(200);
+  const request = vi.fn<typeof fetch>(async (target, options) => {
+    const url = new URL(String(target));
+    if (url.hostname === "api.rentcast.io") {
+      expect(new Headers(options?.headers).get("X-Api-Key")).toBe("rentcast-fixture");
+      expect(url.searchParams.get("address")).toBe(propertyPlan.input.address);
+      return new Response(JSON.stringify({ price: 200000, priceRangeLow: 180000, priceRangeHigh: 225000 }));
+    }
+    expect(url.origin).toBe("https://api.marketcheck.com");
+    expect(url.searchParams.get("vin")).toBe(vehiclePlan.input.vin);
+    expect(url.searchParams.get("miles")).toBe("76000");
+    return new Response(JSON.stringify({ marketcheck_price: 15000, msrp: 30000 }));
+  });
+  const now = new Date(Date.now() + 1000);
+  expect(await revalueDueAssets(db, now, request)).toBe(2);
+  expect(await revalueDueAssets(db, now, request)).toBe(0);
+  const house = await f.call(`${base}/${property.id}`, f.owner.token);
+  expect(house.data.observations).toEqual([expect.objectContaining({ source: "RentCast", amountMinor: 20000000, highMinor: 22500000, current: true })]);
+  expect((await f.call(`${base}/${vehicle.id}`, f.owner.token)).data.observations[0]).toMatchObject({ source: "MarketCheck", amountMinor: 1500000 });
+  const saved = await db.query("SELECT payload_json FROM physical_asset_estimates WHERE asset_id=$1", [property.id]);
+  expect(saved).toHaveLength(1);
+  expect(JSON.parse(String(saved[0].payload_json)).amountMinor).toBe(11100000);
+  const racing = vi.fn<typeof fetch>(async () => {
+    expect((await f.call(`${base}/${property.id}`, f.owner.token, { enabled: false }, "PUT")).status).toBe(200);
+    return new Response(JSON.stringify({ price: 250000 }));
+  });
+  expect(await revalueDueAssets(db, new Date(now.getTime() + 7 * 86400000), racing)).toBe(0);
+  expect(racing).toHaveBeenCalledOnce();
+  expect((await f.call(`${base}/${property.id}`, f.owner.token)).data.observations).toHaveLength(1);
+});
+
+it("connects a Plaid institution and reads posted transactions and statement fields within the consented product", async () => {
+  const f = await fixture();
+  vi.stubEnv("BUDGETCENTS_PROVIDER_KEY", "ab".repeat(32));
+  vi.stubEnv("PLAID_CLIENT_ID", "fixture-client");
+  vi.stubEnv("PLAID_SECRET", "fixture-secret");
+  vi.stubEnv("PLAID_ENV", "sandbox");
+  let sequence = 0;
+  const request = vi.fn<typeof fetch>(async (target, options) => {
+    const url = new URL(String(target));
+    expect(url.origin).toBe("https://sandbox.plaid.com");
+    expect(new Headers(options?.headers).get("PLAID-SECRET")).toBe("fixture-secret");
+    const body = JSON.parse(String(options?.body));
+    const accounts = [{ account_id: "checking", name: "Fixture institution", type: "credit", mask: "1234", balances: { iso_currency_code: "USD" } }];
+    let result: unknown;
+    if (url.pathname === "/link/token/create") {
+      sequence++;
+      expect(body.hosted_link).toEqual({});
+      result = { link_token: `link-fixture-${sequence}`, hosted_link_url: "https://secure.plaid.com/link/l/fixture", expiration: new Date(Date.now() + 3600000).toISOString() };
+    } else if (url.pathname === "/link/token/get") {
+      result = { link_sessions: [{ results: { item_add_results: [{ public_token: body.link_token.replace("link", "public"), institution: { name: "Fixture bank" } }] } }] };
+    } else if (url.pathname === "/item/public_token/exchange") {
+      result = { access_token: body.public_token.replace("public", "access"), item_id: body.public_token.replace("public", "item") };
+    } else if (url.pathname === "/transactions/get") {
+      expect(body.access_token).toBe("access-fixture-1");
+      result = { accounts, transactions: [{ transaction_id: "one", account_id: "checking", date: f.today, name: "Fixture payee", amount: 2.50, pending: false, iso_currency_code: "USD" },
+        { transaction_id: "pending", account_id: "checking", date: f.today, name: "Pending payee", amount: 1, pending: true, iso_currency_code: "USD" }], total_transactions: 2 };
+    } else if (url.pathname === "/liabilities/get") {
+      expect(body.access_token).toBe("access-fixture-2");
+      result = { accounts, liabilities: { credit: [{ account_id: "checking", last_statement_balance: 125.5, minimum_payment_amount: 15, next_payment_due_date: addDays(f.today, 10) }] } };
+    } else if (url.pathname === "/investments/holdings/get") {
+      expect(body.access_token).toBe("access-fixture-3");
+      result = { accounts, securities: [{ security_id: "position", ticker_symbol: "TEST", name: "Fixture security", type: "equity" }],
+        holdings: [{ account_id: "checking", security_id: "position", quantity: 2.25, cost_basis: 45, institution_value: 50, iso_currency_code: "USD" }] };
+    } else if (url.pathname === "/investments/transactions/get") {
+      expect(body.access_token).toBe("access-fixture-3");
+      result = { accounts, securities: [{ security_id: "position", ticker_symbol: "TEST" }], total_investment_transactions: 1,
+        investment_transactions: [{ account_id: "checking", investment_transaction_id: "trade-one", security_id: "position", date: f.today, type: "buy", subtype: "buy",
+          amount: 45, quantity: 2.25, fees: 1, iso_currency_code: "USD" }] };
+    } else if (url.pathname === "/item/remove") {
+      expect(body.access_token).toBe("access-fixture-2"); result = { removed: true };
+    } else throw new Error("Unexpected Plaid call");
+    return new Response(JSON.stringify(result));
+  });
+  vi.stubGlobal("fetch", request);
+  const path = `${f.root}/providers/plaid`;
+  async function link(product: string) {
+    const started = await f.call(`${path}/start`, f.owner.token, { product, consent: true });
+    expect(started.status).toBe(200);
+    const { ticket } = started.data;
+    expect(JSON.stringify(started.data)).not.toContain("link-fixture");
+    const finished = await f.call(`${path}/finish`, f.owner.token, { ticket });
+    expect(finished.status).toBe(200);
+    expect((await f.call(`${path}/finish`, f.owner.token, { ticket })).data).toEqual(finished.data);
+    return finished.data.id as string;
+  }
+  const activity = await link("transactions");
+  const statements = await link("liabilities");
+  const brokerage = await link("investments");
+  expect((await f.call(path, f.helper.token)).data.connections).toEqual([]);
+  const history = await f.call(`${path}/${activity}/refresh`, f.owner.token, {});
+  expect(history).toMatchObject({ status: 200, data: { transactions: [expect.objectContaining({ amountMinor: -250, currency: "USD" })] } });
+  const balance = await f.call(`${path}/${statements}/refresh`, f.owner.token, {});
+  expect(balance.data.liabilities).toEqual([expect.objectContaining({ statementMinor: 12550, minimumMinor: 1500, scheduledMinor: null })]);
+  const investments = await f.call(`${path}/${brokerage}/refresh`, f.owner.token, {});
+  expect(investments.data.positions).toEqual([expect.objectContaining({ symbol: "TEST", quantity: 2.25, basisMinor: 4500 })]);
+  expect(investments.data.trades).toEqual([expect.objectContaining({ symbol: "TEST", amountMinor: 4500, feeMinor: 100 })]);
+  const secrets = await db.query("SELECT secret FROM plaid_connections");
+  expect(JSON.stringify(secrets)).not.toContain("access-fixture");
+  expect((await f.call(`${path}/${statements}`, f.owner.token, undefined, "DELETE")).status).toBe(200);
+  expect((await f.call(`${path}/${statements}/refresh`, f.owner.token, {})).status).toBe(404);
 });
 
 it("keeps a recorded mileage trip private and rejects a trip filed in the wrong year", async () => {

@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { compareConversionBands, projectLongPlan, replayHistoricalMix, type HistoricalMix, type LongPlan } from "../src/lifetime-plan.js";
+import { compareConversionBands, projectLongPlan, publishedFederalTable, replayHistoricalMix, type HistoricalMix, type LongPlan } from "../src/lifetime-plan.js";
 import { consolidatedCurrencies } from "../src/currency-report.js";
 
 const example: LongPlan = {
@@ -29,6 +29,22 @@ it("fills to the next tax-band threshold only during retirement", () => {
   expect(view.baseline.rows[1].convertedMinor).toBe(5000);
   expect(view.choices[0].rows.map((row) => row.convertedMinor)).toEqual([0, 10000]);
   expect(() => projectLongPlan({ ...example, years: 1000 })).toThrow("1 to 80");
+});
+
+it("uses exact published years and an annual incremental Roth tax cap", () => {
+  const taxable = { ...example, startYear: 2026, years: 3, retirementYear: 2040,
+    workingIncomeMinor: 10_000_000, overrides: [], brackets: [], federalFiling: "single" as const, stateTaxBps: 0, inflationBps: 0,
+    traditionalMinor: 10_000_000, rothBudget: { first: 2027, last: 2027, extraTaxMinor: 100000 } };
+  expect(publishedFederalTable(2027, "head")?.deductionMinor).toBe(2492500);
+  const baseline = projectLongPlan(taxable);
+  expect(baseline.rows.map((row) => row.taxTableYear)).toEqual([2026, 2027, 2027]);
+  expect(baseline.rows[0].taxMinor).toBe(1317000);
+  expect(baseline.rows[1].taxMinor).toBe(1288950);
+  const result = projectLongPlan(taxable, { conversionTaxBudget: true });
+  expect(result.rows[0].convertedMinor).toBe(0);
+  expect(result.rows[1].convertedMinor).toBeGreaterThan(0);
+  expect(result.rows[1].conversionTaxMinor).toBe(100000);
+  expect(result.rows[2].convertedMinor).toBe(0);
 });
 
 it("replays sourced stock and bond returns, with distinct annual rebalancing and drift", () => {

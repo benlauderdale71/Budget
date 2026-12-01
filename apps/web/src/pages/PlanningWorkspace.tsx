@@ -46,7 +46,7 @@ export function WorkspaceLibrary<T extends WorkspacePayload>({ kind, empty, crea
   render: (options: { value: T; change: (value: T) => void; record?: SavedWorkspace; list: WorkspaceList; busy: boolean; dirty: boolean }) => ReactNode;
 }) {
   const session = useSession();
-  const workspace = useWorkspaces(kind === "handoff" || kind === "group-expenses");
+  const workspace = useWorkspaces(kind === "handoff" || kind === "group-expenses" || kind === "advisor-case");
   const [selection, setSelection] = useState("");
   const [record, setRecord] = useState<SavedWorkspace>();
   const [title, setTitle] = useState(createTitle);
@@ -86,10 +86,12 @@ export function WorkspaceLibrary<T extends WorkspacePayload>({ kind, empty, crea
   }
 
   if (!workspace.list) return workspace.state.error ? <ErrorNote message={workspace.state.error} onRetry={session.bump} /> : <Loading label="Opening workspace" />;
-  const displayRecord = record?.owned ? record : current;
+  const latest = kind === "advisor-case" && !dirty && current && record && current.version > record.version ? current : record;
+  const displayRecord = record?.owned ? latest : current;
   const received = !!displayRecord && !displayRecord.owned;
   const canEdit = !received || (kind === "group-expenses" && displayRecord.canEdit);
   const groupChanged = kind === "group-expenses" && !!current && !!record && current.version > record.version;
+  const advisorChanged = kind === "advisor-case" && !!current && !!record && current.version > record.version;
   return <>
     <div className="card row">
       <Field label="Saved records"><select value={selection} disabled={busy} onChange={(event) => select(event.target.value)}>
@@ -100,11 +102,15 @@ export function WorkspaceLibrary<T extends WorkspacePayload>({ kind, empty, crea
       {received && !canEdit ? <strong>{displayRecord.title}</strong> : !receivedMissing ? <Field label="Record name"><input maxLength={150} value={title} disabled={busy} onChange={(event) => { setTitle(event.target.value); setDirty(true); }} /></Field> : null}
     </div>
     {groupChanged && canEdit && !receivedMissing && <Notice>There is a newer saved version of this group. <button className="btn-quiet" type="button" disabled={busy} onClick={() => select(selection)}>Load latest group</button></Notice>}
+    {advisorChanged && dirty && canEdit && <Notice>The advisor discussion changed. <button className="btn-quiet" type="button" disabled={busy} onClick={() => select(selection)}>Load the latest record</button></Notice>}
     {receivedMissing ? <Notice kind="bad">This shared record is unavailable. Reconnect or ask the owner to verify access.</Notice> : <fieldset className="workspace-editor" disabled={busy || (kind === "group-expenses" && !canEdit)}>
-      {render({ value: received && !canEdit ? displayRecord.payload as T : value, change: (next) => { setValue(next); setDirty(true); setFeedback(""); }, record: displayRecord, list: workspace.list, busy, dirty })}
+      {render({ value: displayRecord && ((received && !canEdit) || (kind === "advisor-case" && !dirty && advisorChanged)) ? displayRecord.payload as T : value, change: (next) => {
+        if (kind === "advisor-case" && !dirty && advisorChanged && current) setRecord(current);
+        setValue(next); setDirty(true); setFeedback("");
+      }, record: displayRecord, list: workspace.list, busy, dirty })}
     </fieldset>}
     {canEdit && !receivedMissing ? <div className="row workspace-save">
-      <button className="btn" type="button" disabled={busy || groupChanged || session.offline || !title.trim() || !dirty} onClick={save}>{kind === "handoff" && "recipientId" in value && value.recipientId ? "Save and share handoff" : "Save record"}</button>
+      <button className="btn" type="button" disabled={busy || groupChanged || advisorChanged || session.offline || !title.trim() || !dirty} onClick={save}>{kind === "handoff" && "recipientId" in value && value.recipientId ? "Save and share handoff" : "Save record"}</button>
       {record?.owned ? <button className="btn-quiet" type="button" disabled={busy || session.offline} onClick={remove}>Delete record</button> : null}
     </div> : null}
     {workspace.state.error && <ErrorNote message={workspace.state.error} onRetry={session.bump} />}

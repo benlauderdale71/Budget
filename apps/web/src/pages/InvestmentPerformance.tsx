@@ -8,6 +8,7 @@ import { parseAmount, todayISO } from "../format.js";
 import { scoped, useSession } from "../session.js";
 import { ErrorNote, Field, Money, Page, useLoad } from "../ui.js";
 import { AmountField, WorkspaceLibrary } from "./PlanningWorkspace.js";
+import { PortfolioCapture } from "./PortfolioCapture.js";
 
 const percent = (value: number | null) => value == null ? "Unavailable" : `${(value * 100).toFixed(2)}%`;
 
@@ -92,6 +93,16 @@ function PerformanceEditor({ value, change }: { value: Record; change: (next: Re
   return <>
     {error && <ErrorNote message={error} />}
     <section className="card"><h2>Portfolio valuations</h2>
+      <PortfolioCapture currency={value.currency} apply={(points) => {
+        try {
+          const byDate = new Map(value.values.map((point) => [point.date, point]));
+          for (const point of points) if (!byDate.has(point.date)) byDate.set(point.date, { date: point.date, valueMinor: point.total, externalFlowMinor: point.flow });
+          const values = [...byDate.values()].sort((a, b) => a.date.localeCompare(b.date));
+          if (values.length > 360) throw new Error("Keep no more than 360 portfolio valuations.");
+          if (values[0]?.externalFlowMinor) throw new Error("The first observation is the starting value. Set its external flow to zero.");
+          accept({ ...value, values }); setError("");
+        } catch (caught) { setError(caught instanceof Error ? caught.message : "Could not copy the captured values."); }
+      }} />
       <p>At each date enter the total portfolio value in {value.currency}. Enter deposits as positive and withdrawals as negative in the following row. The model applies that flow at the start of the interval. Include dividends retained in the portfolio in its value.</p>
       {value.values.map((row, index) => <fieldset key={index} disabled={busy}><legend>Valuation {index + 1}</legend>
         <Field label="Valuation date"><input type="date" max={today} value={row.date} disabled={busy} onChange={(event) => update(index, { date: event.target.value })} /></Field>

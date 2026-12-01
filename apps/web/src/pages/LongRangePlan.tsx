@@ -1,6 +1,6 @@
 import { useState } from "react";
-import { compareConversionBands, historicalMixError, projectLongPlan, stressFirstYear, stressFunds, stressLastYear,
-  type HistoricalMix, type LongPlan, type PlanYearOverride } from "@budgetcents/domain/lifetime-plan";
+import { compareConversionBands, filingStatuses, historicalMixError, projectLongPlan, stressFirstYear, stressFunds, stressLastYear,
+  type FilingStatus, type HistoricalMix, type LongPlan, type PlanYearOverride } from "@budgetcents/domain/lifetime-plan";
 import { parseCsv, toCsv } from "@budgetcents/domain/importers";
 import { api } from "../api.js";
 import { saveTextFile } from "../device-suite.js";
@@ -67,7 +67,8 @@ function PlanEditor({ value, change }: { value: LongPlan; change: (value: LongPl
       projection = projectLongPlan(value, { replay: "mix" });
       const rebalance = value.historicalMix.rebalance === "annual" ? "drift" : "annual";
       alternate = projectLongPlan({ ...value, historicalMix: { ...value.historicalMix, rebalance } }, { replay: "mix" });
-    } else projection = comparison?.choices.find((row) => String(row.band) === view) ?? comparison?.baseline;
+    } else if (view === "roth-budget" && value.rothBudget) projection = projectLongPlan(value, { conversionTaxBudget: true });
+    else projection = comparison?.choices.find((row) => String(row.band) === view) ?? comparison?.baseline;
   } catch (caught) { error = caught instanceof Error ? caught.message : "Review the projection inputs."; }
 
   function loadHistory() {
@@ -102,6 +103,7 @@ function PlanEditor({ value, change }: { value: LongPlan; change: (value: LongPl
       "Alternate rebalancing ending position (minor units)": alternate?.rows[index]?.endingAfterTaxMinor ?? "",
       "Gross income (minor units)": row.incomeMinor,
       "Living costs (minor units)": row.livingMinor, "Healthcare (minor units)": row.healthMinor, "Tax (minor units)": row.taxMinor,
+      "Published federal table year": row.taxTableYear ?? "", "Additional conversion tax (minor units)": row.conversionTaxMinor,
       "Debt paid (minor units)": row.debtPaidMinor, "Debt balance (minor units)": row.debtMinor, "Traditional draw (minor units)": row.withdrawalMinor, "Roth conversion (minor units)": row.convertedMinor,
       "Cash (minor units)": row.cashMinor, "Taxable investments (minor units)": row.investedMinor, "Traditional retirement (minor units)": row.traditionalMinor,
       "Roth (minor units)": row.rothMinor, "Unfunded (minor units)": row.unfundedMinor, "After-tax ending position (minor units)": row.endingAfterTaxMinor,
@@ -140,6 +142,12 @@ function PlanEditor({ value, change }: { value: LongPlan; change: (value: LongPl
       </div>
     </section>
     <details className="card"><summary>Tax bands and year-by-year changes</summary>
+      {value.currency === "USD" && <Field label="Federal tax schedule"><select value={value.federalFiling ?? ""}
+        onChange={(event) => change({ ...value, federalFiling: (event.target.value || undefined) as FilingStatus | undefined })}>
+        <option value="">Enter your own tax bands</option>{filingStatuses.map(([key, label]) =>
+          <option key={key} value={key} disabled={value.startYear !== 2026 && value.startYear !== 2027}>{label} · IRS schedule</option>)}
+      </select></Field>}
+      {value.federalFiling && <p>Uses the published brackets and standard deduction for 2026–2027. After 2027 the plan projects those values with your inflation assumptions. Year-specific deductions, state tax and healthcare costs use your entries. <a href="https://www.irs.gov/irb/2026-48_irb" target="_blank" rel="noreferrer">IRS schedules</a></p>}
       <p>Enter the tax bands and deductions you want modeled. Baseline assumptions rise with inflation. Enter overrides in that year's currency amounts. Automatic Roth comparisons assume pretax dollars and start in retirement.</p>
       {value.brackets.map((row, i) => <fieldset key={row.key}><legend>Tax band {i + 1}</legend>
         <div className="workspace-grid">
@@ -161,6 +169,20 @@ function PlanEditor({ value, change }: { value: LongPlan; change: (value: LongPl
         const year = Array.from({ length: Math.min(80, Math.max(0, value.years)) }, (_, i) => i + value.startYear).find((item) => !used.has(item));
         if (year != null) change({ ...value, overrides: [...value.overrides, { key: crypto.randomUUID(), year }] });
       }}>Add year changes</button>
+    </details>
+    <details className="card"><summary>Roth conversion tax budget</summary>
+      <p>Compare a conversion schedule with a cap on additional modeled income tax each year. This scenario replaces entered conversions, and leaves the baseline available for comparison. Healthcare subsidies and other benefits use the amounts entered in the plan.</p>
+      <label><input type="checkbox" checked={Boolean(value.rothBudget)} onChange={(event) => change({ ...value, rothBudget: event.target.checked ?
+        { first: Math.max(value.startYear, Math.min(value.retirementYear, value.startYear + value.years - 1)), last: value.startYear + value.years - 1, extraTaxMinor: 0 } : undefined })} /> Enable the tax-budget comparison</label>
+      {value.rothBudget && <div className="workspace-grid">
+        <Field label="First conversion year"><input type="number" min={value.startYear} max={value.rothBudget.last} value={value.rothBudget.first} onChange={(event) =>
+          change({ ...value, rothBudget: { ...value.rothBudget!, first: Number(event.target.value) } })} /></Field>
+        <Field label="Last conversion year"><input type="number" min={value.rothBudget.first} max={value.startYear + value.years - 1} value={value.rothBudget.last} onChange={(event) =>
+          change({ ...value, rothBudget: { ...value.rothBudget!, last: Number(event.target.value) } })} /></Field>
+        <AmountField label="Annual additional tax limit" currency={value.currency} value={value.rothBudget.extraTaxMinor} onValue={(minor) =>
+          change({ ...value, rothBudget: { ...value.rothBudget!, extraTaxMinor: minor ?? 0 } })} />
+        <button className="btn-secondary" type="button" onClick={() => setView("roth-budget")}>Show tax-budget scenario</button>
+      </div>}
     </details>
     <details className="card"><summary>Historical stress test</summary>
       {value.currency === "USD" && <>
@@ -215,6 +237,7 @@ function PlanEditor({ value, change }: { value: LongPlan; change: (value: LongPl
         <option value="baseline">Entered assumptions and conversions</option>
         {!!value.history.length && <option value="historical">Replay supplied historical returns</option>}
         {value.historicalMix && <option value="mix">Replay the historical portfolio mix</option>}
+        {value.rothBudget && <option value="roth-budget">Limit annual added income tax</option>}
         {comparison?.choices.map((choice) => <option key={choice.band} value={choice.band}>Fill through the {choice.rateBps / 100}% band · band {choice.band + 1}</option>)}
       </select></Field>
       {!!comparison?.choices.length && <p>Conversion options are ordered by lowest unfunded costs, then highest estimated after-tax ending position. Compare these against your entered plan.</p>}
@@ -223,6 +246,7 @@ function PlanEditor({ value, change }: { value: LongPlan; change: (value: LongPl
         <p>Estimated after-tax ending position <Money minor={projection.terminalAfterTaxMinor} currency={value.currency} /> · Total modeled tax <Money minor={projection.taxes} currency={value.currency} /> · Unfunded <Money minor={projection.unpaid} currency={value.currency} /></p>
         {isReplay && baselineSameYear != null && <p>Baseline ending position after the same {projection.rows.length} years <Money minor={baselineSameYear} currency={value.currency} />. Replay ends at the selected historical window or the plan horizon, whichever comes first.</p>}
         {alternate && <p>Ending position with {value.historicalMix?.rebalance === "annual" ? "drifting weights" : "annual rebalancing"} <Money minor={alternate.terminalAfterTaxMinor} currency={value.currency} /></p>}
+        {view === "roth-budget" && value.rothBudget && comparison && <p>Baseline ending position <Money minor={comparison.baseline.terminalAfterTaxMinor} currency={value.currency} /> · Total additional tax from modeled conversions <Money minor={projection.rows.reduce((sum, row) => sum + row.conversionTaxMinor, 0)} currency={value.currency} /></p>}
         <button type="button" className="btn-secondary" disabled={!projection.rows.length || !!s.user?.privacyMode} onClick={downloadProjection}>Export projection CSV</button>
         <div className="table-scroll"><table><thead><tr><th>Year</th>{isReplay && <><th>Portfolio return</th><th>Inflation</th></>}<th>Tax</th><th>Healthcare</th><th>Debt</th><th>Conversion</th><th>Unfunded</th><th>Ending position</th>{isReplay && <th>Baseline ending position</th>}</tr></thead><tbody>
           {projection.rows.map((row) => <tr key={row.year}>
