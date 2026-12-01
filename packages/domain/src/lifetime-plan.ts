@@ -1,3 +1,6 @@
+import { historicalMixError, replayHistoricalMix, type HistoricalMix } from "./historical-stress.js";
+export { historicalMixError, replayHistoricalMix, stressFunds, stressFirstYear, stressLastYear, type HistoricalMix } from "./historical-stress.js";
+
 export type PlanYearOverride = {
   key: string;
   year: number;
@@ -38,6 +41,7 @@ export type LongPlan = {
   brackets: Array<{ key: string; startsMinor: number; rateBps: number }>;
   overrides: PlanYearOverride[];
   history: Array<{ year: number; returnBps: number; inflationBps: number }>;
+  historicalMix?: HistoricalMix;
 };
 
 export function longPlanError(plan: LongPlan): string | null {
@@ -50,6 +54,7 @@ export function longPlanError(plan: LongPlan): string | null {
   if (plan.brackets.some((row, index) => index > 0 && row.startsMinor <= plan.brackets[index - 1].startsMinor)) return "Enter tax bands in ascending threshold order.";
   if (plan.overrides.some((row) => row.year < plan.startYear || row.year > last) || new Set(plan.overrides.map((row) => row.year)).size !== plan.overrides.length) return "Use one override per year within this plan.";
   if (plan.history.some((row, index) => index > 0 && row.year !== plan.history[index - 1].year + 1)) return "Historical years must be unique, consecutive, and in ascending order.";
+  if (plan.historicalMix) return historicalMixError(plan.historicalMix, plan.currency);
   return null;
 }
 
@@ -59,18 +64,19 @@ function checked(amount: number) {
   return rounded;
 }
 
-export function projectLongPlan(plan: LongPlan, options: { replay?: boolean; conversionBand?: number } = {}) {
+export function projectLongPlan(plan: LongPlan, options: { replay?: boolean | "mix"; conversionBand?: number } = {}) {
   const invalid = longPlanError(plan);
   if (invalid) throw new RangeError(invalid);
   let cash = plan.cashMinor, invested = plan.investmentsMinor, traditional = plan.traditionalMinor, roth = plan.rothMinor, debt = plan.debtMinor;
   let inflation = 1, unpaid = 0, taxes = 0;
   const rows = [];
   const overrides = new Map(plan.overrides.map((row) => [row.year, row]));
-  const count = options.replay ? Math.min(plan.years, plan.history.length) : plan.years;
+  const sequence = options.replay === "mix" && plan.historicalMix ? replayHistoricalMix(plan.historicalMix) : options.replay ? plan.history : undefined;
+  const count = sequence ? Math.min(plan.years, sequence.length) : plan.years;
   for (let index = 0; index < count; index++) {
     const year = plan.startYear + index;
     const override = overrides.get(year);
-    const history = options.replay ? plan.history[index] : undefined;
+    const history = sequence?.[index];
     const rate = (history?.returnBps ?? plan.growthBps) / 10000;
     const inflate = (minor: number) => checked(minor * inflation);
     const retired = year >= plan.retirementYear;
@@ -115,7 +121,9 @@ export function projectLongPlan(plan: LongPlan, options: { replay?: boolean; con
     unpaid = checked(unpaid + unfundedMinor);
     taxes = checked(taxes + taxMinor);
     const endingAfterTaxMinor = checked(cash + invested + roth + traditional * (1 - plan.terminalTaxBps / 10000) - debt);
-    rows.push({ year, historicalYear: history?.year, incomeMinor, livingMinor, healthMinor, taxMinor, debtPaidMinor, debtMinor: debt,
+    rows.push({ year, historicalYear: history?.year, historicalReturnBps: history?.returnBps, historicalInflationBps: history?.inflationBps,
+      beginningWeights: history && "beginningWeights" in history ? history.beginningWeights as number[] : undefined,
+      incomeMinor, livingMinor, healthMinor, taxMinor, debtPaidMinor, debtMinor: debt,
       withdrawalMinor, convertedMinor, cashMinor: cash, investedMinor: invested, traditionalMinor: traditional, rothMinor: roth,
       unfundedMinor, endingAfterTaxMinor });
     inflation *= 1 + (history?.inflationBps ?? plan.inflationBps) / 10000;

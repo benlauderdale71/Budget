@@ -30,7 +30,7 @@ The numbering follows the 42-feature competitive review. “Implemented” means
 | 24 | Scheduled property and vehicle valuations | Pending. Requires permitted address and VIN valuation feeds, scheduled updates, coverage reporting, and valuation dates. |
 | 25 | Capital calls and commitments | Implemented. Record funds, call and distribution dates, paid amounts, overdue calls, unfunded commitments, and net contributions. |
 | 26 | Integrated multidecade plan | Implemented. Seed the plan from visible cash, debt, priced holdings, and posted activity. Save and export up to 80 annual projections with separate retirement balances and year-specific changes. |
-| 27 | Historical stress testing | Partial. Replay an uploaded sequence of actual returns and inflation against plan cash flows. Built-in licensed historical series and asset-level portfolio rebalancing remain. |
+| 27 | Historical stress testing | Implemented. Replay a custom CSV or 2006–2025 U.S. inflation and five historical TSP fund returns. Set the asset mix, choose annual rebalancing or drift, compare against the same years of the baseline plan, and export returns, weights and projected outcomes. |
 | 28 | Year-by-year taxes and healthcare | Partial. Model entered progressive tax bands, deductions, health costs, and annual subsidies. Automatic statutory rates, eligibility, and jurisdiction rules remain. |
 | 29 | Roth conversion optimization | Partial. Compare entered conversions with filling user-defined tax bands after retirement. Rank modeled paths by unfunded expenses and after-tax ending position. Statutory limits, benefit interactions, and broader optimization remain. |
 | 30 | Employee equity vesting | Implemented. Save stock grants and dated vesting, distinguish vested and unallocated units, and model entered prices, option exercise cost, and withholding. |
@@ -46,3 +46,12 @@ The numbering follows the 42-feature competitive review. “Implemented” means
 | 40 | Public developer API and AI connectors | Partial. A versioned JSON/CSV endpoint can read a single opted-in saved spending report using a scoped, expiring, revocable key. Wider API coverage and AI connector authorization remain. |
 | 41 | Local-first and end-to-end encrypted sync | Pending. Requires a sync protocol, device keys, recovery and revocation design, and migration from existing server-side storage. |
 | 42 | Native Apple apps and widgets | Pending. Requires native Apple targets and signing, secure session storage, widgets, and device and distribution testing. |
+
+## Historical stress test sources
+
+The built-in replay uses the published TSP fund returns in USD, with the G, F, C, S and I funds modeling five investment exposures. The engine uses each calendar year's published net fund returns and computes inflation from consecutive annual-average CPI-U levels. Returns apply before each year's cash flows. Inflation applies to the following year. Annual rebalancing resets to target weights between years. The drift option carries the previous year's resulting weights forward. Model balances share a common portfolio mix.
+
+- [USPS TSP fact sheet for 2006–2019](https://about.usps.com/postal-bulletin/2021/pb22564/html/po_001.htm)
+- [U.S. Department of Labor audit Exhibit I-7 for 2020–2022](https://www.dol.gov/sites/dolgov/files/EBSA/about-ebsa/our-activities/resource-center/reports/thrift-savings-plan-audit/state-street-global-advisors-trust-company-tsp-investment-management-operations-2023.pdf#page=20)
+- FRTIB year-end performance reviews for [2023](https://www.frtib.gov/pdf/minutes/2024/Jan/Att2-December-2023-Investment-Program-Review.pdf#page=4), [2024](https://www.frtib.gov/pdf/minutes/2025/Jan/att2-FRTIB%20December%202024%20Investment%20Program%20Review.pdf#page=4), and [2025](https://www.frtib.gov/pdf/minutes/2026/Jan/Att2-FRTIB-Investment-Program-Review-January-2026.pdf#page=4)
+- [BLS annual-average CPI-U levels, 2005–2025](https://www.bls.gov/pir/spm/spm_chart_2025data.htm)

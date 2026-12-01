@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { compareConversionBands, projectLongPlan, type LongPlan } from "../src/lifetime-plan.js";
+import { compareConversionBands, projectLongPlan, replayHistoricalMix, type HistoricalMix, type LongPlan } from "../src/lifetime-plan.js";
 import { consolidatedCurrencies } from "../src/currency-report.js";
 
 const example: LongPlan = {
@@ -29,6 +29,25 @@ it("fills to the next tax-band threshold only during retirement", () => {
   expect(view.baseline.rows[1].convertedMinor).toBe(5000);
   expect(view.choices[0].rows.map((row) => row.convertedMinor)).toEqual([0, 10000]);
   expect(() => projectLongPlan({ ...example, years: 1000 })).toThrow("1 to 80");
+});
+
+it("replays sourced stock and bond returns, with distinct annual rebalancing and drift", () => {
+  const mix: HistoricalMix = { series: "tsp-cpi-u-2025", first: 2008, last: 2009, rebalance: "annual", weights: { g: 0, f: 4000, c: 6000, s: 0, i: 0 } };
+  const [first, second] = replayHistoricalMix(mix);
+  expect(first.returnBps).toBeCloseTo(-2001.4);
+  expect(first.inflationBps).toBeCloseTo(384.0277, 2);
+  expect(second.returnBps).toBeCloseTo(1840.4);
+  const drift = replayHistoricalMix({ ...mix, rebalance: "drift" });
+  expect(drift[1].beginningWeights[2]).toBeCloseTo(0.4726577);
+  expect(drift[1].returnBps).toBeLessThan(second.returnBps);
+  const plan = { ...example, historicalMix: mix };
+  const result = projectLongPlan(plan, { replay: "mix" });
+  expect(result.rows.map((row) => row.historicalYear)).toEqual([2008, 2009]);
+  expect(result.rows[0].traditionalMinor).toBe(39993);
+  expect(result.rows[1].livingMinor).toBe(20768);
+  expect(projectLongPlan(plan).rows[0].traditionalMinor).toBe(50000);
+  expect(() => projectLongPlan({ ...plan, currency: "CAD" })).toThrow("uses USD");
+  expect(() => replayHistoricalMix({ ...mix, weights: { ...mix.weights, g: 10 } })).toThrow("100%");
 });
 
 it("does not use future or stale FX rates, and converts differing currency exponents", () => {

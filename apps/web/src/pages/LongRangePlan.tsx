@@ -1,5 +1,6 @@
 import { useState } from "react";
-import { compareConversionBands, projectLongPlan, type LongPlan, type PlanYearOverride } from "@budgetcents/domain/lifetime-plan";
+import { compareConversionBands, historicalMixError, projectLongPlan, stressFirstYear, stressFunds, stressLastYear,
+  type HistoricalMix, type LongPlan, type PlanYearOverride } from "@budgetcents/domain/lifetime-plan";
 import { parseCsv, toCsv } from "@budgetcents/domain/importers";
 import { api } from "../api.js";
 import { saveTextFile } from "../device-suite.js";
@@ -46,17 +47,27 @@ function PlanEditor({ value, change }: { value: LongPlan; change: (value: LongPl
   const [historyText, setHistoryText] = useState("");
   const [historyError, setHistoryError] = useState("");
   const [view, setView] = useState("baseline");
+  const [mix, setMix] = useState<HistoricalMix>(() => value.historicalMix ?? {
+    series: "tsp-cpi-u-2025", first: 2008, last: 2012, weights: { g: 0, f: 4000, c: 6000, s: 0, i: 0 }, rebalance: "annual",
+  });
   const [showSeed, setShowSeed] = useState(false);
   const url = scoped(s.householdId, "/planning-workspaces/long-plan-start", s.spaceId);
   const seed = useLoad(() => showSeed ? api<PlanSeed>(url, { cache: "no-store" }) : Promise.resolve(undefined), [url, showSeed, s.tick]);
   const updateYear = (key: string, patch: Partial<PlanYearOverride>) => change({ ...value, overrides: value.overrides.map((row) => row.key === key ? { ...row, ...patch } : row) });
   let comparison: ReturnType<typeof compareConversionBands> | undefined;
   let projection: ReturnType<typeof projectLongPlan> | undefined;
+  let alternate: ReturnType<typeof projectLongPlan> | undefined;
   let error = "";
   try {
     comparison = compareConversionBands(value);
-    projection = view === "historical" && value.history.length ? projectLongPlan(value, { replay: true })
-      : comparison.choices.find((row) => String(row.band) === view) ?? comparison.baseline;
+  } catch (caught) { error = caught instanceof Error ? caught.message : "Review the baseline projection inputs."; }
+  try {
+    if (view === "historical" && value.history.length) projection = projectLongPlan(value, { replay: true });
+    else if (view === "mix" && value.historicalMix) {
+      projection = projectLongPlan(value, { replay: "mix" });
+      const rebalance = value.historicalMix.rebalance === "annual" ? "drift" : "annual";
+      alternate = projectLongPlan({ ...value, historicalMix: { ...value.historicalMix, rebalance } }, { replay: "mix" });
+    } else projection = comparison?.choices.find((row) => String(row.band) === view) ?? comparison?.baseline;
   } catch (caught) { error = caught instanceof Error ? caught.message : "Review the projection inputs."; }
 
   function loadHistory() {
@@ -80,8 +91,16 @@ function PlanEditor({ value, change }: { value: LongPlan; change: (value: LongPl
 
   function downloadProjection() {
     if (!projection?.rows.length) return;
-    const rows = projection.rows.map((row) => ({
-      Year: row.year, "Historical year": row.historicalYear ?? "", Currency: value.currency, "Gross income (minor units)": row.incomeMinor,
+    const rows = projection.rows.map((row, index) => ({
+      Year: row.year, "Historical year": row.historicalYear ?? "", Currency: value.currency,
+      "Historical series": row.historicalYear ? row.beginningWeights ? value.historicalMix?.series ?? "" : "Imported CSV" : "",
+      "Rebalancing": row.beginningWeights ? value.historicalMix?.rebalance ?? "" : "",
+      "Historical portfolio return (%)": row.historicalReturnBps == null ? "" : (row.historicalReturnBps / 100).toFixed(4),
+      "Historical inflation (%)": row.historicalInflationBps == null ? "" : (row.historicalInflationBps / 100).toFixed(4),
+      ...Object.fromEntries(stressFunds.map(([fund], fundIndex) => [`Start weight ${fund.toUpperCase()} Fund (%)`, row.beginningWeights ? (row.beginningWeights[fundIndex] * 100).toFixed(4) : ""])),
+      "Baseline ending position (minor units)": row.historicalYear ? comparison?.baseline.rows[index]?.endingAfterTaxMinor ?? "" : "",
+      "Alternate rebalancing ending position (minor units)": alternate?.rows[index]?.endingAfterTaxMinor ?? "",
+      "Gross income (minor units)": row.incomeMinor,
       "Living costs (minor units)": row.livingMinor, "Healthcare (minor units)": row.healthMinor, "Tax (minor units)": row.taxMinor,
       "Debt paid (minor units)": row.debtPaidMinor, "Debt balance (minor units)": row.debtMinor, "Traditional draw (minor units)": row.withdrawalMinor, "Roth conversion (minor units)": row.convertedMinor,
       "Cash (minor units)": row.cashMinor, "Taxable investments (minor units)": row.investedMinor, "Traditional retirement (minor units)": row.traditionalMinor,
@@ -89,6 +108,9 @@ function PlanEditor({ value, change }: { value: LongPlan; change: (value: LongPl
     }));
     saveTextFile(toCsv(rows), `household-projection-${value.startYear}.csv`, "text/csv");
   }
+  const mixError = historicalMixError(mix, value.currency);
+  const isReplay = Boolean(projection?.rows[0]?.historicalYear);
+  const baselineSameYear = projection && comparison?.baseline.rows[projection.rows.length - 1]?.endingAfterTaxMinor;
 
   return <>
     <section className="card"><h2>Starting position</h2>
@@ -141,6 +163,46 @@ function PlanEditor({ value, change }: { value: LongPlan; change: (value: LongPl
       }}>Add year changes</button>
     </details>
     <details className="card"><summary>Historical stress test</summary>
+      {value.currency === "USD" && <>
+        <h3>U.S. market history</h3>
+        <p>Apply published calendar-year TSP fund returns and annual-average U.S. CPI-U from {stressFirstYear} through {stressLastYear}. Use the funds as proxies for the mix you want to test.</p>
+        <div className="row">
+          <button className="btn-quiet" type="button" onClick={() => setMix({ ...mix, first: 2008, last: 2012 })}>2008 crisis and recovery</button>
+          <button className="btn-quiet" type="button" onClick={() => setMix({ ...mix, first: 2020, last: 2025 })}>2020 pandemic and inflation</button>
+          <button className="btn-quiet" type="button" onClick={() => setMix({ ...mix, first: stressFirstYear, last: stressLastYear })}>All available years</button>
+        </div>
+        <div className="workspace-grid">
+          <Field label="First historical year"><input type="number" min={stressFirstYear} max={stressLastYear} value={mix.first}
+            onChange={(event) => setMix({ ...mix, first: Number(event.target.value) })} /></Field>
+          <Field label="Last historical year"><input type="number" min={stressFirstYear} max={stressLastYear} value={mix.last}
+            onChange={(event) => setMix({ ...mix, last: Number(event.target.value) })} /></Field>
+          {stressFunds.map(([fund, label]) => <Field key={fund} label={`${label} (%)`}>
+            <input type="number" min="0" max="100" step="0.01" value={mix.weights[fund] / 100}
+              onChange={(event) => setMix({ ...mix, weights: { ...mix.weights, [fund]: Math.round(Number(event.target.value) * 100) } })} />
+          </Field>)}
+          <Field label="Allocation after each year"><select value={mix.rebalance} onChange={(event) => setMix({ ...mix, rebalance: event.target.value === "drift" ? "drift" : "annual" })}>
+            <option value="annual">Rebalance to target weights</option><option value="drift">Let weights drift with returns</option>
+          </select></Field>
+        </div>
+        <p>Weights total {Object.values(mix.weights).reduce((sum, weight) => sum + weight, 0) / 100}%. The same mix applies to taxable, traditional, and Roth investments. Cash flows use the portfolio’s mix after returns, and inflation adjusts the next year’s costs.</p>
+        {mixError && <ErrorNote message={mixError} />}
+        <button className="btn-secondary" type="button" disabled={Boolean(mixError)} onClick={() => {
+          change({ ...value, historicalMix: mix }); setView("mix");
+        }}>Run portfolio stress test</button>
+        {value.historicalMix && <p>Applied replay {value.historicalMix.first}–{value.historicalMix.last} · {value.historicalMix.rebalance === "annual" ? "Annual rebalancing" : "Drifting weights"}</p>}
+        <p><a href="https://www.frtib.gov/meeting-minutes/" target="_blank" rel="noreferrer">TSP fund performance reports</a> · <a href="https://www.bls.gov/pir/spm/spm_chart_2025data.htm" target="_blank" rel="noreferrer">BLS annual CPI-U series</a></p>
+      </>}
+      <h3>Custom return history</h3>
+      <Field label="Upload historical CSV"><input type="file" accept=".csv,text/csv" onChange={async (event) => {
+        const file = event.target.files?.[0];
+        event.target.value = "";
+        if (!file) return;
+        setHistoryError("");
+        try {
+          if (file.size > 8000) throw new Error("Choose a CSV under 8 KB.");
+          setHistoryText(await file.text());
+        } catch (caught) { setHistoryError(caught instanceof Error ? caught.message : "Could not open the historical CSV."); }
+      }} /></Field>
       <p>Paste consecutive annual data in three columns: year, portfolio return percent, inflation percent. Replay uses the supplied sequence from the first projection year. It ends when the data runs out.</p>
       <Field label="Historical CSV"><textarea value={historyText} maxLength={8000} placeholder={"year,return_percent,inflation_percent\n2000,-8.25,3.38"} onChange={(event) => setHistoryText(event.target.value)} /></Field>
       {historyError && <ErrorNote message={historyError} />}
@@ -152,17 +214,22 @@ function PlanEditor({ value, change }: { value: LongPlan; change: (value: LongPl
       <Field label="Scenario"><select value={view} onChange={(event) => setView(event.target.value)}>
         <option value="baseline">Entered assumptions and conversions</option>
         {!!value.history.length && <option value="historical">Replay supplied historical returns</option>}
+        {value.historicalMix && <option value="mix">Replay the historical portfolio mix</option>}
         {comparison?.choices.map((choice) => <option key={choice.band} value={choice.band}>Fill through the {choice.rateBps / 100}% band · band {choice.band + 1}</option>)}
       </select></Field>
       {!!comparison?.choices.length && <p>Conversion options are ordered by lowest unfunded costs, then highest estimated after-tax ending position. Compare these against your entered plan.</p>}
       <p>Accessible cash and taxable investments fund gaps. Traditional withdrawals occur only where entered. Review assumptions for investment taxes, credits, and healthcare eligibility before acting.</p>
       {projection && <>
         <p>Estimated after-tax ending position <Money minor={projection.terminalAfterTaxMinor} currency={value.currency} /> · Total modeled tax <Money minor={projection.taxes} currency={value.currency} /> · Unfunded <Money minor={projection.unpaid} currency={value.currency} /></p>
+        {isReplay && baselineSameYear != null && <p>Baseline ending position after the same {projection.rows.length} years <Money minor={baselineSameYear} currency={value.currency} />. Replay ends at the selected historical window or the plan horizon, whichever comes first.</p>}
+        {alternate && <p>Ending position with {value.historicalMix?.rebalance === "annual" ? "drifting weights" : "annual rebalancing"} <Money minor={alternate.terminalAfterTaxMinor} currency={value.currency} /></p>}
         <button type="button" className="btn-secondary" disabled={!projection.rows.length || !!s.user?.privacyMode} onClick={downloadProjection}>Export projection CSV</button>
-        <div className="table-scroll"><table><thead><tr><th>Year</th><th>Tax</th><th>Healthcare</th><th>Debt</th><th>Conversion</th><th>Unfunded</th><th>Ending position</th></tr></thead><tbody>
+        <div className="table-scroll"><table><thead><tr><th>Year</th>{isReplay && <><th>Portfolio return</th><th>Inflation</th></>}<th>Tax</th><th>Healthcare</th><th>Debt</th><th>Conversion</th><th>Unfunded</th><th>Ending position</th>{isReplay && <th>Baseline ending position</th>}</tr></thead><tbody>
           {projection.rows.map((row) => <tr key={row.year}>
             <th scope="row">{row.year}{row.historicalYear ? ` (${row.historicalYear})` : ""}</th>
+            {isReplay && <><td>{((row.historicalReturnBps ?? 0) / 100).toFixed(2)}%</td><td>{((row.historicalInflationBps ?? 0) / 100).toFixed(2)}%</td></>}
             {[row.taxMinor, row.healthMinor, row.debtMinor, row.convertedMinor, row.unfundedMinor, row.endingAfterTaxMinor].map((minor, index) => <td key={index}><Money minor={minor} currency={value.currency} /></td>)}
+            {isReplay && comparison && <td><Money minor={comparison.baseline.rows[row.year - value.startYear].endingAfterTaxMinor} currency={value.currency} /></td>}
           </tr>)}
         </tbody></table></div>
       </>}

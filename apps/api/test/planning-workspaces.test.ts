@@ -53,6 +53,26 @@ it("saves a private investment comparison and rejects duplicated dates and a for
   expect((await f.call(f.base, f.owner.token, { title: "Currency conflict", payload: { ...payload, currency: "EUR", benchmark: { ...benchmark, source: "alpha-vantage" } } })).status).toBe(400);
 });
 
+it("round-trips a private historical stress scenario and validates range, currency and allocation", async () => {
+  const f = await fixture();
+  const payload = {
+    kind: "long-plan", currency: "USD", startYear: 2027, years: 2, retirementYear: 2028,
+    cashMinor: 0, investmentsMinor: 100000, traditionalMinor: 0, rothMinor: 0, debtMinor: 0, annualDebtPaymentMinor: 0, debtBps: 0,
+    workingIncomeMinor: 0, retirementIncomeMinor: 0, livingMinor: 0, healthMinor: 0, postRetirementHealthMinor: 0,
+    reserveMinor: 0, growthBps: 0, inflationBps: 0, stateTaxBps: 0, terminalTaxBps: 0, deductionMinor: 0, brackets: [], overrides: [],
+    history: [{ year: 2010, returnBps: 400, inflationBps: 200 }],
+    historicalMix: { series: "tsp-cpi-u-2025", first: 2008, last: 2009, weights: { g: 0, f: 4000, c: 6000, s: 0, i: 0 }, rebalance: "drift" },
+  };
+  const save = (data: unknown) => f.call(f.base, f.owner.token, { title: "Historical stress", payload: data });
+  const record = await save(payload);
+  expect(record.status).toBe(200);
+  expect((await f.call(f.base, f.owner.token)).data.records[0].payload).toEqual(payload);
+  expect((await f.call(f.base, f.helper.token)).data.records).toEqual([]);
+  expect((await save({ ...payload, currency: "EUR" })).status).toBe(400);
+  expect((await save({ ...payload, historicalMix: { ...payload.historicalMix, first: 2000 } })).status).toBe(400);
+  expect((await save({ ...payload, historicalMix: { ...payload.historicalMix, weights: { ...payload.historicalMix.weights, i: 1 } } })).status).toBe(400);
+});
+
 it("keeps a recorded mileage trip private and rejects a trip filed in the wrong year", async () => {
   const f = await fixture();
   const year = Number(f.today.slice(0, 4));
