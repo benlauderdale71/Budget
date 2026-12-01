@@ -4,6 +4,7 @@ import { fetchSimplefin } from "./simplefin.js";
 import { openProviderSecret } from "./secrets.js";
 
 type BankData = Awaited<ReturnType<typeof fetchSimplefin>>;
+type BackgroundPosting = (scope: { hid: string; userId: string; linkId: string }, data: BankData, fetchedAt: string) => Promise<void>;
 type Link = { id: string; household_id: string; user_id: string; secret: string; last_fetch_at: string | null; cache_json: string | null; cache_fetched_at: string | null };
 const hour = 3_600_000;
 
@@ -15,7 +16,7 @@ async function activeLink(db: Database, linkId: string, hid: string, userId: str
 }
 
 export async function refreshBankHistory(db: Database, hid: string, userId: string, linkId: string, options: {
-  background?: boolean; now?: Date; request?: typeof fetch;
+  background?: boolean; now?: Date; request?: typeof fetch; post?: BackgroundPosting;
 } = {}) {
   const clock = options.now?.getTime() ?? Date.now();
   const startedAt = new Date(clock).toISOString();
@@ -57,6 +58,8 @@ export async function refreshBankHistory(db: Database, hid: string, userId: stri
         if (!canWrite(member.role)) return null;
         const updated = await db.query("UPDATE bank_background_sync SET next_attempt_at=$1,last_error=NULL WHERE link_id=$2 AND enabled_at=$3 RETURNING link_id", [new Date(clock + 6 * hour).toISOString(), linkId, reserve.generation]);
         if (!updated.length) return null;
+        if (!data.warnings.length) await options.post?.({ hid, userId, linkId }, data, startedAt);
+        else await db.query("UPDATE bank_background_sync SET last_error=$1 WHERE link_id=$2", ["The bank reported a warning. Review the saved refresh before importing.", linkId]);
       }
       await db.query("UPDATE bank_links SET cache_json=$1,cache_fetched_at=$2 WHERE id=$3", [JSON.stringify(data), startedAt, linkId]);
       return { data, fetchedAt: startedAt, cached: false };
@@ -70,7 +73,7 @@ export async function refreshBankHistory(db: Database, hid: string, userId: stri
   }
 }
 
-export async function pollBankHistory(db: Database, options: { now?: Date; request?: typeof fetch } = {}) {
+export async function pollBankHistory(db: Database, options: { now?: Date; request?: typeof fetch; post?: BackgroundPosting } = {}) {
   const now = options.now ?? new Date();
   const links = await db.query<{ id: string; household_id: string; user_id: string }>(`
     SELECT b.id,b.household_id,b.user_id FROM bank_background_sync s JOIN bank_links b ON b.id=s.link_id

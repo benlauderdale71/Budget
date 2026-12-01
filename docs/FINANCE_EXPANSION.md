@@ -5,7 +5,7 @@ The numbering follows the 42-feature competitive review. “Implemented” means
 | # | Feature | Status and remaining work |
 | --- | --- | --- |
 | 1 | Multiple bank providers | Pending. Add institution routing, linking and reconnection adapters, and deployment credentials for each approved aggregator. |
-| 2 | Unattended bank sync | Partial. Opted-in SimpleFIN feeds run server-side, update posted history and reference balances, report failures, and can be disabled. Users approve ledger imports. Automatic posting rules and additional providers remain. |
+| 2 | Unattended bank sync | Implemented for supported SimpleFIN connections. Opt in to background refresh, authorize future postings by exact bank payee and direction, and choose a ledger account. Possible duplicates, changed transactions, and unmatched rows stay in the preview. Additional bank coverage is tracked in item 1. |
 | 3 | Live statements, minimums and due dates | Pending. Add provider liability and statement fields, freshness tracking, and coverage by institution. |
 | 4 | Recurring-charge discovery | Implemented. Bills detects patterns in posted expenses and lets users review evidence, dismiss a match, or create a schedule. |
 | 5 | Subscription cancellation concierge | Pending. Integrate authorized cancellation channels and track requests, provider acknowledgments, and effective dates. |

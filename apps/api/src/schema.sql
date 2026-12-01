@@ -289,6 +289,17 @@ CREATE TABLE IF NOT EXISTS bank_background_sync (
   last_error text
 );
 CREATE INDEX IF NOT EXISTS bank_background_sync_due ON bank_background_sync(next_attempt_at, link_id);
+CREATE TABLE IF NOT EXISTS bank_posting_rules (
+  id text PRIMARY KEY,
+  link_id text NOT NULL REFERENCES bank_background_sync(link_id) ON DELETE CASCADE,
+  external_account_id text NOT NULL,
+  account_id text NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+  payee text NOT NULL,
+  type text NOT NULL CHECK(type IN ('income','expense')),
+  starts_after text NOT NULL,
+  posted_count integer NOT NULL DEFAULT 0,
+  UNIQUE (link_id, external_account_id, payee, type)
+);
 CREATE TABLE IF NOT EXISTS bank_previews (
   id text PRIMARY KEY,
   link_id text NOT NULL REFERENCES bank_links(id) ON DELETE CASCADE,

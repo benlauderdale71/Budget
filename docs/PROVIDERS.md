@@ -24,7 +24,9 @@ Preview posted history, map its account to a ledger account of the same currency
 
 Repeated provider account/id imports are skipped, including after reconnect by the same person in the same household. Changed imported records are refused for review. Changed provider ids, manual duplicates and another external transfer side still require human review. Missing provider history never deletes the ledger.
 
-Enable background refresh on a connection to download posted history and reference balances on the server, approximately every six hours after a successful check. Connections show the time of the last successful refresh and offer its results for review. Failed attempts retry after the hourly provider window. Each import still requires approval. Disconnect clears local credentials, the background schedule, and the cache. Also revoke the token with SimpleFIN. Imported transactions remain.
+Enable background refresh on a connection to download posted history and reference balances on the server, approximately every six hours after a successful check. In a bank preview, open Automatic posting, pick a posted example and ledger account, and authorize future transactions with that exact payee and payment direction. The rule applies after the displayed UTC date. Keep transfer and refund descriptors out of posting rules and review them in the preview. Bank warnings pause automatic posting for that refresh. Possible duplicates and changed transactions stay available for review.
+
+Connections show the last refresh, next check, and posting count for each rule. Failed attempts retry after the hourly provider window. Removing a rule or disabling background refresh stops future postings. Disconnect also clears local credentials and the cache. Revoke the token with SimpleFIN after disconnecting. Imported transactions remain.
 
 The public SimpleFIN demo transport returned three accounts and 112 posted rows during this pass. It did not connect AmFirst or import personal data.
 

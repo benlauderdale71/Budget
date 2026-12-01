@@ -96,6 +96,66 @@ it("refreshes an opted-in bank in the background, respects its interval and disc
   expect((await f.call(`${base}/preview?saved=1`, f.owner.token, {})).data.accounts[0].referenceBalance).toBe("27.99");
 });
 
+it("posts approved bank matches once, leaves ambiguous rows for review, and stops in flight", async () => {
+  const f = await fixture();
+  vi.stubEnv("BUDGETCENTS_PROVIDER_KEY", "ab".repeat(32));
+  const link = "posting-feed";
+  const base = `${f.root}/providers/simplefin/${link}`;
+  const secret = sealProviderSecret("https://fixture:password@bridge.simplefin.org/simplefin", `${f.hid}:${f.owner.id}:${link}`);
+  await db.query("INSERT INTO bank_links(id,household_id,user_id,label,secret,created_at) VALUES($1,$2,$3,$4,$5,$6)", [link, f.hid, f.owner.id, "Posting feed", secret, f.today]);
+  const owner = f.owner.token;
+  const today = new Date().toISOString().slice(0, 10);
+  const nextDate = addDays(today, 1);
+  const ledger = await f.call(`${f.root}/accounts`, owner, { name: "Automatic ledger", kind: "checking", spaceId: f.spaceId, openingBalanceMinor: 20000, openingDate: today });
+  expect(ledger.status).toBe(201);
+  const row = (id: string, amount: string, date = nextDate, description = "Grocery Store") => ({ id, amount, posted: Date.parse(date) / 1000, description });
+  const example = row("example", "-10", today);
+  const response = (transactions: ReturnType<typeof row>[], errors: string[] = []) => new Response(JSON.stringify({
+    accounts: [{ id: "feed-checking", name: "Bank checking", currency: "USD", balance: "200.00", "balance-date": example.posted, transactions }], errors,
+  }));
+  const initial = new Date(Date.now() + 1000);
+  expect((await f.call(`${base}/background`, owner, { enabled: true })).status).toBe(200);
+  expect(await f.app.pollBanks({ now: initial, request: async () => response([example]) })).toEqual({ updated: 1, failures: 0 });
+  const preview = await f.call(`${base}/preview?saved=1`, owner, {});
+  const rule = { previewId: preview.data.previewId, externalAccountId: "feed-checking", accountId: ledger.data.id, exampleId: example.id, type: "expense", consent: true };
+  expect((await f.call(`${base}/posting-rules`, f.helper.token, rule)).status).toBe(403);
+  expect((await f.call(`${base}/posting-rules`, owner, { ...rule, consent: false })).status).toBe(400);
+  const created = await f.call(`${base}/posting-rules`, owner, rule);
+  expect(created).toMatchObject({ status: 201, data: { startsAfter: today } });
+  expect((await f.call(`${base}/posting-rules`, owner, rule)).status).toBe(409);
+  const possibleDuplicate = await f.call(`${f.root}/transactions`, owner, { spaceId: f.spaceId, accountId: ledger.data.id, date: nextDate,
+    payee: "Entered manually", amountMinor: -2000, type: "expense", bankStatus: "posted", splits: [] });
+  expect(possibleDuplicate.status).toBe(201);
+  const matching = row("match", "-31.50");
+  const feed = [example, matching, row("existing", "-20"), row("refund", "6"), row("other", "-5", nextDate, "Other Store"),
+    row("ambiguous-1", "-14"), row("ambiguous-2", "-14"), { ...row("pending", "-18"), pending: true }];
+  const pollDate = new Date(`${nextDate}T23:00:00Z`);
+  const imported = () => db.query("SELECT external_id FROM bank_imported_rows WHERE link_id=$1", [link]);
+  expect(await f.app.pollBanks({ now: pollDate, request: async () => response(feed, ["Fixture connection warning"]) })).toEqual({ updated: 1, failures: 0 });
+  expect(await imported()).toEqual([]);
+  const later = new Date(pollDate.getTime() + 6 * 3600000);
+  expect(await f.app.pollBanks({ now: later, request: async () => response(feed) })).toEqual({ updated: 1, failures: 0 });
+  expect(await imported()).toEqual([{ external_id: "match" }]);
+  const [posted] = await db.query("SELECT payee,amount_minor,type,bank_status FROM transactions WHERE household_id=$1 AND provider_transaction_id IS NOT NULL", [f.hid]);
+  expect(posted).toEqual({ payee: "Grocery Store", amount_minor: -3150, type: "expense", bank_status: "posted" });
+  const changed = row("match", "-32");
+  const retry = new Date(later.getTime() + 6 * 3600000);
+  expect(await f.app.pollBanks({ now: retry, request: async () => response([changed]) })).toEqual({ updated: 1, failures: 0 });
+  expect(await imported()).toEqual([{ external_id: "match" }]);
+  const history = await f.call(`${base}/preview?saved=1`, owner, {});
+  expect(history.data.accounts[0].rows[0].status).toBe("changed");
+  const connections = `${f.root}/providers/simplefin`;
+  expect((await f.call(connections, owner)).data.rules).toEqual([expect.objectContaining({ posted_count: 1 })]);
+  expect((await f.call(connections, f.helper.token)).data.rules).toEqual([]);
+  const afterRetry = new Date(retry.getTime() + 6 * 3600000);
+  expect(await f.app.pollBanks({ now: afterRetry, request: async () => {
+    expect((await f.call(`${base}/background`, owner, { enabled: false })).status).toBe(200);
+    return response([row("disabled", "-8")]);
+  } })).toEqual({ updated: 0, failures: 0 });
+  expect(await imported()).toEqual([{ external_id: "match" }]);
+  expect((await f.call(connections, owner)).data.rules).toEqual([]);
+});
+
 it("exports an owner-only tax worksheet and preserves draft rental ownership", async () => {
   const f = await fixture();
   const account = await f.call(`${f.root}/accounts`, f.owner.token, { name: "Private tax account", kind: "checking", visibility: "private", spaceId: f.spaceId, openingBalanceMinor: 10000, openingDate: addDays(f.today, -100) });

@@ -12,7 +12,6 @@ import { flushAccountMail, mailConfigured } from "./providers/mail.js";
 import { fcmConfigured } from "./providers/fcm.js";
 import { runRemoteAlerts } from "./alerts.js";
 import { mountMarketPulse } from "./market-session.js";
-import { pollBankHistory } from "./providers/bank-sync.js";
 
 const db = await openDatabase();
 if (process.env.SEED_DEMO !== "false") await ensureDemo(db);
@@ -65,7 +64,7 @@ serve({ fetch: app.fetch, port, hostname: process.env.HOST }, () => {
     const pollBanks = async () => {
       if (bankPollRunning) return;
       bankPollRunning = true;
-      try { await pollBankHistory(db); }
+      try { await app.pollBanks(); }
       catch { console.error("The background bank sync poll could not finish."); }
       finally { bankPollRunning = false; }
     };

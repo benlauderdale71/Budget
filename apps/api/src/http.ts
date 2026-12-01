@@ -2866,7 +2866,7 @@ export function createApp(db: Database) {
     }));
   }
 
-  async function insertTransaction(me: Actor, householdId: string, body: z.infer<typeof transactionSchema>, categorization?: {
+  async function insertTransaction(me: Pick<Actor, "id">, householdId: string, body: z.infer<typeof transactionSchema>, categorization?: {
     estimate: ReturnType<typeof importedCategoryEstimator>;
     bankCategory?: string;
   }) {
@@ -3111,7 +3111,7 @@ export function createApp(db: Database) {
     return { version: num(updated[0].version) };
   }
 
-  mountBankRoutes(app, db, actor, (user, householdId, body) => insertTransaction(user, householdId, transactionSchema.parse(body)).then((result) => ({ id: result.id ?? undefined })));
+  const pollBanks = mountBankRoutes(app, db, actor, (user, householdId, body) => insertTransaction(user, householdId, transactionSchema.parse(body)).then((result) => ({ id: result.id ?? undefined })));
   mountMarketRoutes(app, db, actor);
   mountLiveMessages(app, db, actor);
   mountContinuation(app, db, {
@@ -3135,7 +3135,7 @@ export function createApp(db: Database) {
     uploadDir,
   });
 
-  return app;
+  return Object.assign(app, { pollBanks });
 }
 
 function cleanImportColumns(mapping: Record<string, string> | undefined): ColumnMap {
