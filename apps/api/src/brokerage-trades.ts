@@ -89,6 +89,7 @@ export function mountBrokerageTrades(app: Hono, db: Database, actor: (c: Context
         SELECT trade_date AS date FROM brokerage_trades WHERE account_id=$1
         UNION ALL SELECT statement_date FROM brokerage_position_dates WHERE account_id=$1
         UNION ALL SELECT s.sold_on FROM lot_sales s JOIN holdings h ON h.id=s.holding_id WHERE h.account_id=$1
+        UNION ALL SELECT e.effective_date FROM corporate_actions e JOIN holdings h ON h.id=e.holding_id WHERE h.account_id=$1 AND e.kind='split' AND e.reversed_at IS NULL
       ) prior`, [accountId]);
       if (checkpoint.date && newRows[0].date <= checkpoint.date) throw new ApiError(409, `New trades must follow the recorded history through ${checkpoint.date}. Include each trading day in one batch.`);
 

@@ -350,6 +350,7 @@ export async function leaveHousehold(db: Database, me: Actor, householdId: strin
 }
 
 async function revokePlanningHandoffs(db: Database, householdId: string, userId: string) {
+  await db.query("DELETE FROM financial_read_keys WHERE household_id=$1 AND owner_id=$2", [householdId, userId]);
   await db.query(`UPDATE emergency_handoffs e SET cancelled_at=$3 FROM planning_workspaces w
     WHERE e.record_id=w.id AND w.household_id=$1 AND e.cancelled_at IS NULL AND $2 IN (w.owner_user_id,e.recipient_id,e.approver_a,e.approver_b)`, [householdId, userId, nowIso()]);
   await db.query(`UPDATE planning_workspaces SET recipient_user_id=NULL, expires_on=NULL, version=version+1, updated_at=$3,

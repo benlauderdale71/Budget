@@ -3,6 +3,7 @@ import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { CsvSourceDetails, type SourceCell } from "../CsvSourceDetails.js";
 import { Link } from "react-router-dom";
 import { BankConnection } from "./BankConnection.js";
+import { FinancialConnector } from "./FinancialConnector.js";
 import { LiveMessageTests } from "./LiveMessageTests.js";
 import { api, clearLocalSession, downloadFile } from "../api.js";
 import { formatMoney, parseAmount } from "../format.js";
@@ -502,6 +503,7 @@ export function Providers() {
   return (
     <Page title="Connections" lede="Connect a data source, review its history, and choose what enters your ledger. Provider setup and delivery status are listed below.">
       <BankConnection key={session.householdId} />
+      <FinancialConnector key={`${session.householdId}:${session.spaceId}`} />
       <article className="card" style={{ marginBottom: 12 }}>
         <h2>Sandbox bank</h2>
         <p>Connect imports the built-in test history into Sandbox Checking. Sync posts the pending line in place and adds the next fixture. This is not your bank.</p>

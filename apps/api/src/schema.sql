@@ -414,6 +414,21 @@ CREATE TABLE IF NOT EXISTS brokerage_position_dates (
   account_id text PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
   statement_date text NOT NULL
 );
+CREATE TABLE IF NOT EXISTS corporate_actions (
+  id text PRIMARY KEY,
+  household_id text NOT NULL REFERENCES households(id) ON DELETE CASCADE,
+  holding_id text NOT NULL REFERENCES holdings(id) ON DELETE CASCADE,
+  statement_reference text NOT NULL,
+  effective_date text NOT NULL,
+  kind text NOT NULL,
+  cash_transaction_id text REFERENCES transactions(id) ON DELETE SET NULL,
+  fingerprint text NOT NULL,
+  details_json text NOT NULL,
+  reversed_at text,
+  UNIQUE(holding_id,statement_reference)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS corporate_actions_active_cash ON corporate_actions(cash_transaction_id)
+  WHERE cash_transaction_id IS NOT NULL AND reversed_at IS NULL;
 
 CREATE TABLE IF NOT EXISTS provider_rate_limits (
   provider text PRIMARY KEY,
@@ -1210,6 +1225,19 @@ CREATE TABLE IF NOT EXISTS planning_workspaces (
 );
 CREATE INDEX IF NOT EXISTS planning_workspaces_owner ON planning_workspaces(household_id,space_id,owner_user_id);
 CREATE INDEX IF NOT EXISTS planning_workspaces_recipient ON planning_workspaces(household_id,recipient_user_id,expires_on);
+CREATE TABLE IF NOT EXISTS financial_read_keys (
+  id text PRIMARY KEY,
+  household_id text NOT NULL REFERENCES households(id) ON DELETE CASCADE,
+  space_id text NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+  owner_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  token_hash text NOT NULL UNIQUE,
+  label text NOT NULL,
+  scopes_json text NOT NULL,
+  expires_at text NOT NULL,
+  created_at text NOT NULL,
+  last_used_at text
+);
+CREATE INDEX IF NOT EXISTS financial_read_keys_owner ON financial_read_keys(household_id,owner_id,space_id);
 CREATE TABLE IF NOT EXISTS invoice_deliveries (
   invoice_id text NOT NULL REFERENCES planning_workspaces(id) ON DELETE CASCADE,
   operation_id text NOT NULL,

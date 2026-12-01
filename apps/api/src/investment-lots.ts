@@ -6,6 +6,7 @@ import type { Database } from "./db.js";
 import { num, str } from "./db.js";
 import { id, nowIso, sha256 } from "./crypto.js";
 import { ApiError, type Actor, assertWrite, audit, canSeeAccount, lockHousehold, requireMember } from "./finance.js";
+import { mountCorporateActions } from "./corporate-actions.js";
 
 const integer = z.number().int().safe().nonnegative();
 const date = z.string().regex(/^\d{4}-\d{2}-\d{2}$/).refine((v) => Number.isFinite(Date.parse(v)) && new Date(v).toISOString().slice(0, 10) === v, "Enter a valid date.");
@@ -19,6 +20,7 @@ function shares(value: string) {
 function quantity(value: number) { return `${Math.floor(value / 1000000)}.${String(value % 1000000).padStart(6, "0")}`; }
 
 export function mountInvestmentLots(app: Hono, db: Database, actor: (c: Context) => Promise<Actor>) {
+  mountCorporateActions(app, db, actor);
   async function visible(userId: string, hid: string) {
     await requireMember(db, userId, hid);
     return (await db.query(`SELECT h.*, a.visibility, a.owner_user_id, s.kind AS space_kind, s.owner_user_id AS space_owner FROM holdings h JOIN accounts a ON a.id = h.account_id JOIN spaces s ON s.id = a.space_id WHERE h.household_id = $1 AND a.household_id = $1`, [hid])).filter((h) => canSeeAccount(userId, { visibility: String(h.visibility), owner_user_id: str(h.owner_user_id) ?? null }) && !(h.space_kind === "personal" && h.space_owner && h.space_owner !== userId));
@@ -108,6 +110,8 @@ export function mountInvestmentLots(app: Hono, db: Database, actor: (c: Context)
         return { ...JSON.parse(String(previous.result_json)), duplicate: true };
       }
       if (Number(h.lot_revision) !== body.expectedRevision) throw new ApiError(409, "The lots changed. Reload and review this sale again.");
+      const [laterSplit] = await db.query("SELECT id FROM corporate_actions WHERE holding_id=$1 AND kind='split' AND reversed_at IS NULL AND effective_date>$2 LIMIT 1", [h.id, body.soldOn]);
+      if (laterSplit) throw new ApiError(409, "The split changed the recorded shares after this sale date. Reconcile the earlier sale first.");
       const rows = await db.query(`SELECT * FROM lots WHERE holding_id = $1 ORDER BY acquired, id`, [h.id]);
       if (body.quantityMicro > shares(String(h.quantity))) throw new ApiError(409, "The sale exceeds the holding's shares.");
       const method = body.method ?? "fifo";

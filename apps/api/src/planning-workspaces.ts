@@ -14,6 +14,7 @@ import { commerceCandidates, commerceReference, isPublicWalletAddress, maskPayme
 import { longPlanError } from "@budgetcents/domain/lifetime-plan";
 import { emergencyGrant, mountEmergencyHandoffs } from "./emergency-handoffs.js";
 import { mountInvoiceService, saveInvoiceDepositLinks } from "./invoice-service.js";
+import { mountFinancialConnector } from "./financial-connector.js";
 import { publicWallet, readWalletBalance } from "./wallet-balances.js";
 import { amazonChargeSuggestions, amazonGroupError } from "@budgetcents/domain/amazon-matching";
 import { performanceError } from "@budgetcents/domain/performance";
@@ -133,6 +134,7 @@ export function mountPlanningWorkspaces(app: Hono, db: Database, actor: (context
   const base = "/api/households/:hid/planning-workspaces";
   mountEmergencyHandoffs(app, db, actor);
   mountInvoiceService(app, db, actor);
+  mountFinancialConnector(app, db, actor, limit);
   const benchmarkCache = new Map<BenchmarkSymbol, { until: number; points: ReturnType<typeof loadMonthlyBenchmark> }>();
   app.use(base, bodyLimit({ maxSize: 160_000 }));
   app.use(`${base}/documents`, bodyLimit({ maxSize: 8_200_000 }));

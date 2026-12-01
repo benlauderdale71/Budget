@@ -175,6 +175,63 @@ it("emails a saved invoice once and links a posted deposit without writing anoth
   expect(await db.query("SELECT id FROM transactions WHERE account_id=$1", [account.data.id])).toEqual([{ id: txn.data.id }]);
 });
 
+it("confirms and reverses broker splits and links fractional proceeds only once", async () => {
+  const f = await fixture();
+  const owner = f.owner.token;
+  const account = await f.call(`${f.root}/accounts`, owner, { name: "Test brokerage", kind: "brokerage", visibility: "private", spaceId: f.spaceId });
+  const digest = await f.call(`${f.root}/brokerage-import?spaceId=${f.spaceId}`, owner, {
+    accountId: account.data.id, currency: "USD", statementDate: addDays(f.today, -10), opId: "corporate-position",
+    positions: [{ symbol: "SPLT", name: "Fixture", assetClass: "equity", quantity: "3", basisMinor: 9000, priceMinor: null, acquired: addDays(f.today, -20) }],
+  });
+  expect(digest.status).toBe(201);
+  const cashAccount = await f.call(`${f.root}/accounts`, owner, { name: "Broker cash", kind: "checking", visibility: "private", spaceId: f.spaceId });
+  const deposit = await f.call(`${f.root}/transactions`, owner, { date: f.today, payee: "Cash in lieu", amountMinor: 1700, type: "income",
+    bankStatus: "posted", spaceId: f.spaceId, accountId: cashAccount.data.id, splits: [] });
+  expect(deposit.status).toBe(201);
+  const root = `${f.root}/corporate-actions`;
+  expect((await f.call(root, f.helper.token)).data.holdings).toEqual([]);
+  const list = await f.call(root, owner);
+  const [holding] = list.data.holdings;
+  const input = { holdingId: holding.id, reference: "RS-1", date: f.today, kind: "split", ratioNew: 1, ratioOld: 2,
+    cashId: deposit.data.id, cashLots: [{ id: holding.lots[0].id, retained: "1", disposedBasis: 3000 }] };
+  const preview = await f.call(root, owner, input);
+  expect(preview).toMatchObject({ status: 200, data: { before: "3", after: "1.000000", remainingBasis: 6000, cashMinor: 1700, disposedBasisMinor: 3000 } });
+  const confirm = { ...input, signature: preview.data.signature };
+  const saved = await f.call(root, owner, confirm);
+  expect(saved).toMatchObject({ status: 200, data: { duplicate: false } });
+  expect((await f.call(root, owner, confirm)).data.duplicate).toBe(true);
+  expect((await f.call(root, owner, { holdingId: holding.id, reference: "D-1", date: f.today, kind: "dividend", cashId: deposit.data.id })).status).toBe(409);
+  expect((await f.call(`${root}/${saved.data.id}/reverse`, owner, {})).status).toBe(200);
+  const restored = await f.call(root, owner);
+  expect(restored.data.holdings[0]).toMatchObject({ quantity: "3", cost_basis_minor: 9000 });
+  expect(restored.data.history[0].reversed_at).toEqual(expect.any(String));
+  expect(await db.query("SELECT id FROM transactions WHERE account_id=$1", [cashAccount.data.id])).toEqual([{ id: deposit.data.id }]);
+});
+
+it("limits the developer API and MCP tools to the key's selected scope and revokes immediately", async () => {
+  const f = await fixture();
+  const url = `${f.root}/financial-read-keys?spaceId=${f.spaceId}`;
+  const issued = await f.call(url, f.owner.token, { label: "Integration fixture", scopes: ["cash_flow"], days: 3, consent: true });
+  expect(issued.status).toBe(201);
+  const key = issued.data.key;
+  expect(key).toMatch(/^bhq_data_/);
+  const management = await f.call(url, f.owner.token);
+  const [record] = management.data.entries;
+  expect(JSON.stringify(management.data)).not.toContain(key);
+  const api = await f.call("/api/v1/financial-data/cash_flow", key);
+  expect(api).toMatchObject({ status: 200, data: { months: expect.any(Array) } });
+  expect((await f.call("/api/v1/financial-data/balances", key)).status).toBe(403);
+  const mcp = (method: string, params?: unknown) => f.call("/api/v1/mcp", key, { jsonrpc: "2.0", id: 1, method, params });
+  expect((await mcp("initialize", { protocolVersion: "2025-11-25" })).data.result.protocolVersion).toBe("2025-11-25");
+  expect((await mcp("tools/list")).data.result.tools.map((tool: { name: string }) => tool.name)).toEqual(["cash_flow"]);
+  expect((await mcp("tools/call", { name: "cash_flow", arguments: {} })).data.result.structuredContent).toEqual(api.data);
+  expect((await mcp("tools/call", { name: "cash_flow", arguments: { householdId: "elsewhere" } })).data.error.code).toBe(-32602);
+  expect((await mcp("tools/call", { name: "balances" })).data.error.code).toBe(-32602);
+  expect((await f.call(`${f.root}/financial-read-keys/${record.id}?spaceId=${f.spaceId}`, f.owner.token, undefined, "DELETE")).status).toBe(200);
+  expect((await mcp("tools/list")).status).toBe(401);
+  expect((await f.call("/api/v1/financial-data/cash_flow", key)).status).toBe(401);
+});
+
 it("keeps a recorded mileage trip private and rejects a trip filed in the wrong year", async () => {
   const f = await fixture();
   const year = Number(f.today.slice(0, 4));
