@@ -113,7 +113,7 @@ function CatalogSearch({value,change}: {value:ServiceSavings;change:(next:Servic
   const session=useSession(), access=useAccess(), form=useFormError();
   const path=scoped(session.householdId,"/service-catalog",session.spaceId);
   const [busy,setBusy]=useState(false);
-  const [response,setResponse]=useState<{configured:boolean;offers:(ServiceOffer & {checkedOn:string;terms:string})[]}>();
+  const [response,setResponse]=useState<{configured:boolean;catalogSource:"partner"|"configured"|null;offers:(ServiceOffer & {checkedOn:string;terms:string})[]}>();
   const ranked=[...(response?.offers??[])].sort((a,b)=>serviceOfferCost(a,value.horizonMonths)-serviceOfferCost(b,value.horizonMonths));
   return <section className="card"><h2>Find plans by ZIP code</h2>
     <p>Search participating providers’ listed service areas. Confirm availability for your address and any plan requirements with the provider.</p>
@@ -133,6 +133,7 @@ function CatalogSearch({value,change}: {value:ServiceSavings;change:(next:Servic
       <button className="btn-secondary" disabled={busy}>Search plans</button>
     </form>
     {response&&!response.offers.length&&<Notice>{response.configured?"No current plans were listed for that ZIP code and service.":"The provider catalog is unavailable."}</Notice>}
+    {Boolean(response?.offers.length)&&<p>{response?.catalogSource==="partner"?"Pricing from the latest signed partner catalog.":"Pricing from the configured catalog."}</p>}
     <ul className="workspace-list">{ranked.map(({checkedOn,terms,...offer})=><li key={offer.key}>
       <strong>{offer.provider}</strong>
       <span>{value.horizonMonths} month cost <Money minor={serviceOfferCost(offer,value.horizonMonths)} currency="USD" /> before any current provider exit fee</span>
@@ -145,24 +146,31 @@ function CatalogSearch({value,change}: {value:ServiceSavings;change:(next:Servic
 }
 
 type ServiceResponse = { outcome: "canceled" | "applied"; effectiveDate: string; evidence: string }
-  | { outcome: "offer"; quote: Omit<ServiceOffer, "key">; evidence: string }
-  | { outcome: "cannot-help"; evidence: string };
+  | { outcome: "offer"; quote: Omit<ServiceOffer, "key">; evidence: string;addressVerified?:true }
+  | { outcome: "cannot-help" | "staff-plan"; evidence: string };
 type Delivery = { id: string; provider: string; recipient: string; sent_at: string; expires_at: string; canceled_at: string | null;
-  answered_at: string | null; response: ServiceResponse | null; transport_status: string; offer_request_id: string | null };
+  answered_at: string | null; response: ServiceResponse | null; transport_status: string; offer_request_id: string | null; address_check:boolean;staff_review:boolean };
 
 function ContactRequests({ record, value, change, dirty, finished }: { record: SavedWorkspace; value: ServiceSavings;
   change: (next: ServiceSavings) => void; dirty: boolean; finished: boolean }) {
   const session = useSession(), access = useAccess(), form = useFormError();
   const [busy, setBusy] = useState(false), [note, setNote] = useState("");
   const [reviewing,setReviewing]=useState("");
+  const [checkAddress,setCheckAddress]=useState(false);
   const operation = useRef<{ fingerprint: string; id: string }>(undefined);
   const path = scoped(session.householdId, `/service-contacts/${record.id}`, session.spaceId);
-  const state = useLoad(() => api<{ configured: boolean; history: Delivery[] }>(path, { cache: "no-store" }), [path, session.tick]);
+  const state = useLoad(() => api<{ configured: boolean; addressChecks:boolean;negotiationDesk:string|null;history: Delivery[] }>(path, { cache: "no-store" }), [path, session.tick]);
+  const desk=state.data?.negotiationDesk;
   async function mutate(input: object, after: () => void) {
     setBusy(true); setNote(""); form.setError("");
     try { await api(path, { method: "POST", body: JSON.stringify(input) }, { queue: false }); after(); session.bump(); }
     catch (caught) { form.setError(caught instanceof Error ? caught.message : "Could not update the provider request."); }
     finally { setBusy(false); }
+  }
+  async function send(input:object,after:()=>void) {
+    const fingerprint=JSON.stringify(input);
+    if(operation.current?.fingerprint!==fingerprint) operation.current={fingerprint,id:crypto.randomUUID()};
+    await mutate({...input,opId:operation.current.id},()=>{operation.current=undefined;after();});
   }
   return <section className="card"><h2>Contact providers and review replies</h2>
     {(state.error || form.error) && <ErrorNote message={state.error || form.error} />}
@@ -173,17 +181,30 @@ function ContactRequests({ record, value, change, dirty, finished }: { record: S
       const fields = new FormData(element);
       const input = { action: "send", version: record.version, recipient: value.intent === "switch" ? fields.get("recipient") : value.supportEmail,
         provider: value.intent === "switch" ? fields.get("provider") : value.provider, accountReference: fields.get("reference"),
-        note: fields.get("note"), consent: fields.get("consent") === "on" };
-      const fingerprint = JSON.stringify(input);
-      if (operation.current?.fingerprint !== fingerprint) operation.current = { fingerprint, id: crypto.randomUUID() };
-      await mutate({ ...input, opId: operation.current.id }, () => {
-        operation.current = undefined; element.reset(); setNote("Request queued for delivery.");
+        note: fields.get("note"), consent: fields.get("consent") === "on",
+        eligibility:checkAddress&&value.intent==="switch"&&value.currency==="USD"&&state.data?.addressChecks?{
+          address:{street:fields.get("street"),city:fields.get("city"),region:String(fields.get("region")??"").trim().toUpperCase(),zip:fields.get("zip")},
+          shareAddress:fields.get("shareAddress")==="on",
+        }:undefined };
+      await send(input, () => {
+        element.reset();setCheckAddress(false);setNote("Request queued for delivery.");
       });
     })}>
       {value.intent === "switch" ? <>
         <Field label="Provider to quote"><input name="provider" required maxLength={150} /></Field>
         <Field label="Official sales email"><input name="recipient" type="email" maxLength={250} required /></Field>
       </> : <p>To {value.supportEmail || "the official email saved in this case"}</p>}
+      {value.intent==="switch"&&value.currency==="USD"&&state.data?.addressChecks&&<fieldset>
+        <legend>Address eligibility</legend>
+        <label><input type="checkbox" checked={checkAddress} onChange={(event)=>setCheckAddress(event.target.checked)} /> Ask the provider to check my service address</label>
+        {checkAddress&&<>
+          <Field label="Street and unit"><input name="street" maxLength={120} autoComplete="address-line1" required /></Field>
+          <Field label="City"><input name="city" maxLength={80} autoComplete="address-level2" required /></Field>
+          <Field label="State code"><input name="region" pattern="[A-Za-z]{2}" maxLength={2} autoComplete="address-level1" required /></Field>
+          <Field label="ZIP code"><input name="zip" pattern="[0-9]{5}(-[0-9]{4})?" maxLength={10} inputMode="numeric" autoComplete="postal-code" required /></Field>
+          <label><input type="checkbox" name="shareAddress" required /> Share this address with the selected provider through the private reply link.</label>
+        </>}
+      </fieldset>}
       <Field label="Optional account or service reference"><input name="reference" maxLength={80} /></Field>
       <Field label="Details the provider needs"><textarea name="note" maxLength={700} /></Field>
       <p>Share only what is needed to locate the account or check eligibility. Leave passwords, payment details and identity numbers out of the message.</p>
@@ -191,6 +212,19 @@ function ContactRequests({ record, value, change, dirty, finished }: { record: S
       {dirty && <p>Save the case before sending.</p>}
       <p><button className="btn-secondary" disabled={busy || dirty || (value.intent !== "switch" && !value.supportEmail)}>Send request</button></p>
     </form>}
+    {desk&&state.data?.configured&&value.intent==="negotiate"&&!finished&&access.canWrite&&<details>
+      <summary>Request staffed negotiation help</summary>
+      <p>The desk at {desk} receives the provider name, current monthly price and the note you enter. Review its plan before approving a provider change.</p>
+      <form onSubmit={(event)=>form.run(event,async()=>{
+        const form=event.currentTarget,fields=new FormData(form);
+        await send({action:"staff-review",version:record.version,recipient:desk,note:fields.get("note"),consent:fields.get("consent")==="on"},
+          ()=>{form.reset();setNote("Request queued for the negotiation desk.");});
+      })}>
+        <Field label="What help do you need?"><textarea name="note" maxLength={500}/></Field>
+        <label><input type="checkbox" name="consent" required /> Share these details with the negotiation desk.</label>
+        <p><button className="btn-secondary" disabled={busy||dirty||!value.provider}>Send staff review request</button></p>
+      </form>
+    </details>}
     {Boolean(state.data?.history.length) && <button type="button" className="btn-quiet" disabled={busy} onClick={session.bump}>Refresh delivery and replies</button>}
     <ul className="workspace-list">{state.data?.history.map((row) => {
       const response = row.response;
@@ -203,9 +237,11 @@ function ContactRequests({ record, value, change, dirty, finished }: { record: S
       return <li key={row.id}>
         <strong>{row.provider} · {row.recipient}</strong>
         {row.offer_request_id&&<span>Authorized offer acceptance</span>}
+        {row.staff_review&&<span>{response?.outcome==="staff-plan"?"Staff plan received":"Negotiation desk request"}</span>}
         <span>{row.sent_at.slice(0, 10)} · {row.canceled_at ? "Withdrawn" : response ? "Response received" :
           expired ? "Reply link expired" : row.transport_status === "accepted" ? "Accepted by mail provider" : row.transport_status}</span>
         {response && <p>{response.evidence}</p>}
+        {row.address_check&&<span>{response?.outcome==="offer"&&response.addressVerified?"Provider confirmed address eligibility":"Address eligibility requested"}</span>}
         {response?.outcome === "offer" && <p>{response.quote.provider} · regular monthly price <Money minor={response.quote.monthlyMinor} currency={value.currency} /> · expires {response.quote.expires}</p>}
         {response?.outcome === "canceled" && <p>Provider reported cancellation effective {response.effectiveDate}.</p>}
         {response?.outcome === "applied" && <p>Provider reported the quoted offer was applied effective {response.effectiveDate}.</p>}
@@ -216,9 +252,7 @@ function ContactRequests({ record, value, change, dirty, finished }: { record: S
             change({ ...value, offers: [...value.offers, { ...response.quote, key: row.id }] })}>Add offer to comparison</button>}
         {acceptanceAllowed&&response?.outcome==="offer"&&(reviewing===row.id?<form onSubmit={(event)=>form.run(event,async()=>{
           const input={action:"accept-offer",version:record.version,requestId:row.id,consent:new FormData(event.currentTarget).get("consent")==="on"};
-          const fingerprint=JSON.stringify(input);
-          if(operation.current?.fingerprint!==fingerprint) operation.current={fingerprint,id:crypto.randomUUID()};
-          await mutate({...input,opId:operation.current.id},()=>{operation.current=undefined;setReviewing("");setNote("Acceptance queued. The provider must confirm the effective date.");});
+          await send(input,()=>{setReviewing("");setNote("Acceptance queued. The provider must confirm the effective date.");});
         })}>
           <p>Regular monthly price <Money minor={response.quote.monthlyMinor} currency={value.currency} />. Upfront fees <Money minor={response.quote.upfrontMinor} currency={value.currency} />. Quoted exit costs <Money minor={response.quote.exitMinor} currency={value.currency} />.</p>
           {response.quote.introductoryMonths>0&&<p>Introductory price <Money minor={response.quote.introductoryMinor} currency={value.currency} /> per month for {response.quote.introductoryMonths} months.</p>}

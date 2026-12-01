@@ -1,4 +1,4 @@
-import { createHash, createHmac, generateKeyPairSync, randomUUID, verify } from "node:crypto";
+import { createHash, createHmac, generateKeyPairSync, randomUUID, sign as signPayload, verify } from "node:crypto";
 import { afterEach, expect, it, vi } from "vitest";
 import { addDays } from "@budgetcents/domain";
 import { createApp } from "../src/http.js";
@@ -80,6 +80,42 @@ it("versions encrypted vault writes and keeps credit comparisons private", async
   expect((await f.call(reports,f.helper.token)).data.schedules).toEqual([]);
   expect((await f.call(`${f.root}/credit-reviews/schedule/Equifax?spaceId=${f.spaceId}`,f.owner.token,undefined,"DELETE")).status).toBe(200);
   expect((await f.call(reports,f.owner.token)).data.schedules).toEqual([]);
+});
+
+it("pairs cloud vault sessions, denies revoked access and replaces lost approvals with a separate reset code",async()=>{
+  const f=await fixture(),owner=f.owner.token;
+  const vault=`${f.root}/encrypted-vault?spaceId=${f.spaceId}`,devices=`${f.root}/encrypted-vault/devices?spaceId=${f.spaceId}`;
+  const second=(await f.call("/api/auth/login","",{email:"owner@example.com",password:"test-passphrase"})).data.token;
+  const third=(await f.call("/api/auth/login","",{email:"owner@example.com",password:"test-passphrase"})).data.token;
+  const enable={action:"enable",label:"Primary browser",resetCode:"r".repeat(43)};
+  const envelope={format:1,owner:f.owner.id,space:f.spaceId,iv:"A".repeat(16),ciphertext:"A".repeat(50)};
+  expect((await f.call(vault,owner,{version:0,envelope},"PUT")).status).toBe(200);
+  expect((await f.call(vault,second)).status).toBe(200);
+  expect((await f.call(devices,owner,enable)).status).toBe(200);
+  expect((await f.call(devices,owner,enable)).status).toBe(200);
+  expect((await f.call(vault,second)).status).toBe(403);
+  expect((await f.call(vault,second,{version:1,envelope:null},"PUT")).status).toBe(403);
+  const pair="a".repeat(16);
+  expect((await f.call(devices,second,{action:"request",label:"Secondary browser",pairingCode:pair})).status).toBe(200);
+  expect((await f.call(devices,second)).data).toMatchObject({current:"pending",devices:[]});
+  const pending=(await f.call(devices,owner)).data.devices.find((row:{approved:boolean})=>!row.approved);
+  expect(pending).toMatchObject({label:"Secondary browser",current:false});
+  const approve={action:"approve",sessionId:pending.id,pairingCode:pair};
+  expect((await f.call(devices,third,approve)).status).toBe(403);
+  expect((await f.call(devices,owner,{...approve,pairingCode:"x".repeat(16)})).status).toBe(409);
+  expect((await f.call(devices,owner,approve)).status).toBe(200);
+  expect((await f.call(vault,second)).data).toMatchObject({version:1,envelope});
+  expect((await f.call(devices,owner,{action:"revoke",sessionId:pending.id})).status).toBe(200);
+  expect((await f.call(vault,second)).status).toBe(403);
+  expect((await f.call(devices,second,{action:"request",label:"Secondary browser",pairingCode:pair})).status).toBe(403);
+  const reset={action:"reset",label:"Recovered browser",resetCode:enable.resetCode,newResetCode:"n".repeat(43)};
+  expect((await f.call(devices,third,{...reset,resetCode:"x".repeat(43)})).status).toBe(403);
+  expect((await f.call(devices,third,reset)).status).toBe(200);
+  expect((await f.call(devices,third,reset)).status).toBe(200);
+  expect((await f.call(vault,owner)).status).toBe(403);
+  expect((await f.call(vault,third)).data.envelope).toEqual(envelope);
+  expect((await f.call(devices,owner,reset)).status).toBe(403);
+  expect(JSON.stringify(await db.query("SELECT * FROM encrypted_vault_access"))).not.toContain(reset.newResetCode);
 });
 
 it("sends an enrolled sandbox bank payment only after authorization and tracks the same provider transfer", async () => {
@@ -462,6 +498,7 @@ it("queues a delegated service request once, accepts one private response and re
   vi.stubEnv("BUDGETCENTS_MAIL_ENABLED", "true");
   vi.stubEnv("RESEND_API_KEY", "fixture-mail-key");
   vi.stubEnv("RESEND_FROM", "notices@example.test");
+  vi.stubEnv("BUDGETCENTS_PROVIDER_KEY","bc".repeat(32));
   const create = async (intent: string) => {
     const row = await f.call(f.base, owner, { title: intent, payload: { kind: "service-savings", intent, provider: "Fixture ISP",
       currency: "USD", currentMonthlyMinor: 8000, horizonMonths: 12, supportLink: "https://isp.example.test", supportEmail: "support@isp.example.test",
@@ -472,9 +509,9 @@ it("queues a delegated service request once, accepts one private response and re
     expect((await f.call(path, f.helper.token)).status).toBe(404);
     return { path, id: row.data.id, version: row.data.version, payload: row.data.payload };
   };
-  const submit = async (current: Awaited<ReturnType<typeof create>>, recipient: string) => {
+  const submit = async (current: Awaited<ReturnType<typeof create>>, recipient: string, eligibility?:object) => {
     const body = { version: current.version, action: "send", opId: crypto.randomUUID(), provider: "Fixture ISP", recipient,
-      accountReference: "Ref 42", note: "Fixture address for eligibility.", consent: true };
+      accountReference: "Ref 42", note: "Fixture service request.", consent: true, eligibility };
     const queued = await f.call(current.path, owner, body);
     expect(queued).toMatchObject({ status: 200, data: { duplicate: false } });
     expect((await f.call(current.path, owner, body)).data.duplicate).toBe(true);
@@ -487,7 +524,7 @@ it("queues a delegated service request once, accepts one private response and re
     expect((await post()).status).toBe(404);
     await db.query("UPDATE outbox SET transport_status='accepted' WHERE id=$1", [mail.id]);
     expect((await post()).data).toMatchObject({ provider: "Fixture ISP", answered: false });
-    return { id: queued.data.requestId, post };
+    return { id: queued.data.requestId, post, mail:mail.body };
   };
   const cancellation = await create("cancel");
   const sent = await submit(cancellation, "support@isp.example.test");
@@ -536,6 +573,46 @@ it("queues a delegated service request once, accepts one private response and re
   const withdrawal = await submit(marketplace, "unused@isp.example.test");
   expect((await f.call(marketplace.path, owner, { action: "withdraw", requestId: withdrawal.id })).status).toBe(200);
   expect((await withdrawal.post()).status).toBe(404);
+  const address={street:"123 Private Service Road",city:"Example",region:"AL",zip:"35645"};
+  const checked=await submit(marketplace,"sales@isp.example.test",{address,shareAddress:true});
+  expect(checked.mail).not.toContain(address.street);
+  const [storedAddress]=await db.query("SELECT sealed_service_address,message FROM service_contact_requests WHERE id=$1",[checked.id]);
+  expect(JSON.stringify(storedAddress)).not.toContain(address.street);
+  expect((await checked.post()).data.address).toEqual(address);
+  expect((await checked.post(quote)).status).toBe(400);
+  expect((await checked.post({...quote,addressVerified:true})).status).toBe(200);
+  expect((await checked.post()).data.address).toBeNull();
+  expect((await f.call(marketplace.path,owner)).data.history).toEqual(expect.arrayContaining([
+    expect.objectContaining({id:checked.id,address_check:true,response:expect.objectContaining({addressVerified:true})}),
+  ]));
+});
+
+it("keeps staffed negotiation assistance separate from a provider offer or acceptance",async()=>{
+  const f=await fixture(),owner=f.owner.token;
+  vi.stubEnv("BUDGETCENTS_PUBLIC_URL","https://budgethq.example.test");
+  vi.stubEnv("BUDGETCENTS_MAIL_ENABLED","true");
+  vi.stubEnv("RESEND_API_KEY","fixture-mail-key");
+  vi.stubEnv("RESEND_FROM","notices@example.test");
+  vi.stubEnv("BUDGETCENTS_NEGOTIATION_DESK_EMAIL","desk@example.test");
+  const saved=await f.call(f.base,owner,{title:"Review utility",payload:{kind:"service-savings",intent:"negotiate",provider:"Fixture utility",
+    currency:"USD",currentMonthlyMinor:6200,horizonMonths:12,supportLink:"",supportEmail:"",offers:[],selectedOffer:"",activity:[],effectiveDate:"",confirmedMonthlyMinor:null}});
+  const path=`${f.root}/service-contacts/${saved.data.id}`;
+  const input={action:"staff-review",opId:randomUUID(),version:saved.data.version,recipient:"desk@example.test",note:"Check current pricing",consent:true};
+  expect((await f.call(path,owner,{...input,recipient:"other@example.test"})).status).toBe(409);
+  const request=await f.call(path,owner,input);
+  expect(request).toMatchObject({status:200,data:{duplicate:false}});
+  expect((await f.call(path,owner,input)).data.duplicate).toBe(true);
+  expect((await f.call(path,owner,{...input,opId:randomUUID()})).status).toBe(409);
+  const [mail]=await db.query<{id:string;body:string}>(`SELECT o.id,o.body FROM outbox o JOIN service_contact_requests r ON r.mail_id=o.id WHERE r.id=$1`,[request.data.requestId]);
+  const token=mail.body.match(/service-reply#([a-zA-Z0-9_-]+)/)![1];
+  await db.query("UPDATE outbox SET transport_status='accepted' WHERE id=$1",[mail.id]);
+  const post=(response?:object)=>f.call("/api/public/service-reply","",{token,response});
+  expect((await post()).data.staffReview).toBe(true);
+  expect((await post({outcome:"applied",effectiveDate:addDays(f.today,3),evidence:"Unexpected status"})).status).toBe(400);
+  const plan={outcome:"staff-plan",evidence:"Ask for a comparable twelve-month rate."};
+  expect((await post(plan)).status).toBe(200);
+  expect((await f.call(path,owner)).data.history[0]).toMatchObject({staff_review:true,response:plan});
+  expect((await f.call(f.base,owner)).data.records[0].payload.offers).toEqual([]);
 });
 
 it("lists recently checked marketplace offers only in their configured ZIP and service",async()=>{
@@ -544,7 +621,7 @@ it("lists recently checked marketplace offers only in their configured ZIP and s
     introductoryMonths:6,upfrontMinor:1200,expires:addDays(f.today,14),checkedOn:f.today,currency:"USD",service:"internet",
     zipCodes:["01234"],terms:"Provider checks address and equipment requirements."};
   const lookup=(zip:string,service="internet",owner=f.owner.token)=>f.call(path,owner,{zip,service});
-  expect((await lookup("01234")).data).toEqual({configured:false,offers:[]});
+  expect((await lookup("01234")).data).toEqual({configured:false,catalogSource:null,offers:[]});
   vi.stubEnv("BUDGETCENTS_SERVICE_CATALOG",JSON.stringify([entry,{...entry,id:randomUUID(),checkedOn:addDays(f.today,-31)},
     {...entry,id:randomUUID(),expires:addDays(f.today,-1)}]));
   expect((await lookup("01234")).data).toMatchObject({configured:true,offers:[{key:entry.id,provider:entry.provider,exitMinor:0}]});
@@ -553,6 +630,24 @@ it("lists recently checked marketplace offers only in their configured ZIP and s
   expect((await lookup("01234","mobile")).data.offers).toEqual([]);
   expect((await lookup("1234")).status).toBe(400);
   expect((await lookup("01234","internet","")).status).toBe(401);
+  const key=generateKeyPairSync("ed25519");
+  const body=JSON.stringify({version:1,publishedAt:new Date().toISOString(),offers:[{...entry,provider:"Partner Fiber"}]});
+  const signature=signPayload(null,Buffer.from(body),key.privateKey).toString("base64url");
+  const fetchCatalog=vi.fn(async(input:URL,init:RequestInit)=>{
+    expect(input.href).toMatch(/^https:\/\/feeds\.example\.test\/catalog/);
+    expect(init).toMatchObject({redirect:"error"});
+    expect(init.body).toBeUndefined();
+    return new Response(input.pathname.endsWith("tampered")?body.replace("Partner Fiber","Unauthorized change"):body,
+      {headers:{"x-budgethq-catalog-signature":signature}});
+  });
+  vi.stubGlobal("fetch",fetchCatalog);
+  vi.stubEnv("BUDGETCENTS_SERVICE_CATALOG_PUBLIC_KEY",key.publicKey.export({type:"spki",format:"der"}).toString("base64"));
+  vi.stubEnv("BUDGETCENTS_SERVICE_CATALOG_URL","https://feeds.example.test/catalog");
+  expect((await lookup("01234")).data).toMatchObject({catalogSource:"partner",offers:[{provider:"Partner Fiber"}]});
+  expect((await lookup("01235")).data.offers).toEqual([]);
+  expect(fetchCatalog).toHaveBeenCalledTimes(1);
+  vi.stubEnv("BUDGETCENTS_SERVICE_CATALOG_URL","https://feeds.example.test/catalog-tampered");
+  expect((await lookup("01234")).data).toMatchObject({catalogSource:"configured",offers:[{provider:entry.provider}]});
 });
 
 it("keeps estate revisions and federal acknowledgments encrypted, private and tied to status history", async () => {
@@ -600,6 +695,46 @@ it("keeps estate revisions and federal acknowledgments encrypted, private and ti
   expect((await f.call(`${e}/checklist`,owner,{dueOn,revision:1,version:3,completed:["signing"]},"PUT")).status).toBe(200);
   expect((await f.call(`${e}/revisions`,owner,{version:4,purpose:"draft",filename:"review.pdf",data:doc.toString("base64")})).status).toBe(201);
   expect((await f.call(e,owner)).data.checklist.completed).toEqual([]);
+});
+
+it("requests and records an in-person estate witness only for the current signed revision",async()=>{
+  const f=await fixture(),owner=f.owner.token;
+  vi.stubEnv("BUDGETCENTS_PROVIDER_KEY","11".repeat(32));
+  const legal=`${f.root}/legal-documents`,inbox=`${f.root}/estate-witnesses`;
+  const testCase=await f.call(legal,owner,{kind:"estate",title:"Private estate preferences",jurisdiction:"AL",documentType:"advance-directive"});
+  const path=`${legal}/${testCase.data.id}`;
+  const sign=(version:number,mark:string)=>f.call(`${path}/revisions`,owner,{version,purpose:"signed",filename:"signed.pdf",
+    data:Buffer.from(`%PDF-1.4\n${mark}\n%%EOF\n`).toString("base64")});
+  const request=(witness:string,version=2)=>f.call(`${path}/witnesses`,owner,{action:"request",version,witness,signedOn:f.today,consent:true});
+  expect((await request(f.helper.id,1)).status).toBe(409);
+  expect((await sign(1,"first")).status).toBe(201);
+  expect((await request(f.owner.id)).status).toBe(400);
+  expect((await request(randomUUID())).status).toBe(400);
+  const first=await request(f.helper.id);
+  expect(first).toMatchObject({status:200,data:{duplicate:false}});
+  expect((await request(f.helper.id)).data).toEqual({id:first.data.id,duplicate:true});
+  const id=first.data.id;
+  const view=(token:string)=>f.call(inbox,token);
+  const reply=(token:string,decision:string,witnessedInPerson?:boolean,requestId=id)=>f.call(`${inbox}/${requestId}`,token,{decision,witnessedInPerson});
+  const page=await view(f.helper.token);
+  expect(page.data.requests).toEqual([expect.objectContaining({id,requested_by:"Owner",signed_on:f.today,revision:1})]);
+  expect(JSON.stringify(page.data)).not.toContain("Private estate preferences");
+  expect((await f.request(`${path}/revisions/1`,f.helper.token)).status).toBe(404);
+  expect((await reply(f.other.token,"confirmed",true)).status).toBe(404);
+  expect((await reply(f.helper.token,"confirmed")).status).toBe(400);
+  expect((await reply(f.helper.token,"confirmed",true)).status).toBe(200);
+  expect((await reply(f.helper.token,"confirmed",true)).status).toBe(200);
+  expect((await reply(f.helper.token,"declined")).status).toBe(409);
+  const other=(await request(f.other.id)).data.id;
+  expect((await sign(2,"second")).status).toBe(201);
+  expect((await view(f.other.token)).data.requests).toEqual([]);
+  expect((await reply(f.other.token,"confirmed",true,other)).status).toBe(404);
+  const next=(await request(f.other.id,3)).data.id;
+  expect((await f.call(`${path}/witnesses`,owner,{action:"withdraw",requestId:next})).status).toBe(200);
+  expect((await reply(f.other.token,"confirmed",true,next)).status).toBe(404);
+  expect((await f.call(path,owner)).data.witnesses).toEqual(expect.arrayContaining([
+    expect.objectContaining({id,decision:"confirmed",revision:1}),expect.objectContaining({id:next,withdrawn_at:expect.any(String)}),
+  ]));
 });
 
 it("captures private portfolio values, separates cash modes and keeps prior data when prices expire", async () => {

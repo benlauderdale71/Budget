@@ -3050,7 +3050,7 @@ export function createApp(db: Database) {
   mountHouseholdTools(app, db, actor);
   mountPlanningWorkspaces(app, db, actor, limit);
   mountExternalPayments(app, db, actor, limit);
-  mountEncryptedVault(app, db, actor);
+  mountEncryptedVault(app, db, actor, limit);
   mountCreditReviews(app, db, actor);
   mountIssuingSandbox(app, db, actor);
   mountCurrencyReports(app, db, actor, limit);

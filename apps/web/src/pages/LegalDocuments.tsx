@@ -2,14 +2,17 @@ import { useState } from "react";
 import { Link } from "react-router-dom";
 import { api, downloadFile } from "../api.js";
 import { todayISO } from "../format.js";
+import { useHouseholdPeople } from "../ownership.js";
 import { scoped, useAccess, useSession } from "../session.js";
 import { ErrorNote, Field, Notice, Page, useFormError, useLoad } from "../ui.js";
 
 type Kind = "tax" | "estate";
 type Case = { id: string; title: string; kind: Kind; jurisdiction: string; taxYear: number | null; status: string; documentType: string; version: number; revision:number };
 type Revision = { revision: number; purpose: string; filename: string };
+type WitnessRequest = { id:string;revision:number;signed_on:string;expires_at:string;decision:"confirmed"|"declined"|null;
+  answered_at:string|null;fingerprint:string };
 type Detail = { case: Case; documents: Revision[]; history: { version: number; status: string; document_revision: number | null; date: string; detail: string }[];
-  checklist:{dueOn:string|null;completed:string[];revision:number}|null };
+  checklist:{dueOn:string|null;completed:string[];revision:number}|null;witnesses:(WitnessRequest & {witness_name:string;withdrawn_at:string|null})[] };
 const states = "AL AK AZ AR CA CO CT DE DC FL GA HI ID IL IN IA KS KY LA ME MD MA MI MN MS MO MT NE NV NH NJ NM NY NC ND OH OK OR PA RI SC SD TN TX UT VT VA WA WV WI WY".split(" ");
 const terms: Record<string, string> = { draft: "Draft", prepared: "Ready to file", submitted: "Submitted outside Budget HQ", accepted: "Acceptance recorded",
   rejected: "Rejection recorded", executed: "Signed copy recorded", superseded: "Superseded", revoked: "Revocation recorded",
@@ -62,6 +65,7 @@ function DocumentCases({ kind }: { kind: Kind }) {
     <p>{kind === "tax" ? "Prepare your records, open the official filing service, and track each authority's acceptance or rejection." :
       "Keep the official form, draft revisions, signed copy and any revocation together in a private case."}</p>
     {kind === "tax" && <p><Link to="/tax-worksheet">Open transaction tax worksheet</Link></p>}
+    {kind === "estate" && <WitnessInbox />}
     {(form.error || index.error) && <ErrorNote message={form.error || index.error || ""} />}
     {index.data?.configured === false && <Notice>Server encryption must be configured before uploading private PDFs.</Notice>}
     {access.canWrite && <details className="card"><summary>{kind === "tax" ? "Create a return case" : "Create an estate document case"}</summary>
@@ -87,6 +91,59 @@ function DocumentCases({ kind }: { kind: Kind }) {
     {selected && <DocumentCase key={selected} path={path} id={selected} encryption={Boolean(index.data?.configured)}
       updated={() => refresh((n) => n + 1)} deleted={() => { select(""); refresh((n) => n + 1); }} />}
   </>;
+}
+
+function WitnessInbox() {
+  const session=useSession(),form=useFormError();
+  const [tick,reload]=useState(0),[busy,setBusy]=useState(false);
+  const path=scoped(session.householdId,"/estate-witnesses");
+  const state=useLoad(()=>api<{requests:(WitnessRequest & {requested_by:string;document_type:string;jurisdiction:string})[]}>(path,
+    {cache:"no-store"}),[path,tick]);
+  return <details className="card"><summary>Witness requests{state.data?.requests.length?` (${state.data.requests.filter((row)=>!row.decision).length} open)`:""}</summary>
+    {(state.error||form.error)&&<ErrorNote message={state.error||form.error}/>}
+    <p>Confirm only a signing you personally witnessed and signed in person. The confirmation records what happened at the signing and does not sign the document.</p>
+    {!state.data?.requests.length&&<p>No witness requests.</p>}
+    {state.data?.requests.map((row)=><div key={row.id} className="card">
+      <strong>{row.requested_by} · {row.jurisdiction} {row.document_type.replaceAll("-"," ")}</strong>
+      <p>Signed {row.signed_on} · Revision {row.revision} · File fingerprint ends in <code>{row.fingerprint}</code></p>
+      {row.decision?<p>{row.decision==="confirmed"?"Confirmed":"Declined"} {row.answered_at?.slice(0,10)}</p>:<form onSubmit={(event)=>form.run(event,async()=>{
+        const choice=(event.nativeEvent as SubmitEvent).submitter?.getAttribute("value");
+        const confirmed=new FormData(event.currentTarget).get("witnessed")==="on";
+        if(choice!=="declined"&&!confirmed) throw new Error("Confirm that you witnessed and signed the original document in person.");
+        setBusy(true);
+        try {
+          await api(`${path}/${row.id}`,{method:"POST",body:JSON.stringify({decision:choice==="declined"?"declined":"confirmed",witnessedInPerson:confirmed})},{queue:false});
+          reload((n)=>n+1);
+        } finally {setBusy(false);}
+      })}>
+        <label><input name="witnessed" type="checkbox" /> I was eligible under the document instructions, witnessed this signing, and signed the original in person.</label>
+        <p><button className="btn-secondary" value="confirmed" disabled={busy}>Confirm witnessing</button>{" "}
+        <button className="btn-quiet" value="declined" disabled={busy}>Decline</button></p>
+      </form>}
+    </div>)}
+    <button type="button" className="btn-quiet" disabled={busy} onClick={()=>reload((n)=>n+1)}>Refresh witness requests</button>
+  </details>;
+}
+
+function RequestWitness({item,submit,busy}:{item:Case;submit:(body:object)=>Promise<void>;busy:boolean}) {
+  const session=useSession(),people=useHouseholdPeople(),form=useFormError();
+  const others=people.data?.people.filter((person)=>person.id!==session.user?.id)??[];
+  return <details><summary>Request an in-person witness confirmation</summary>
+    <p>Choose someone who already witnessed and signed the current revision in person. Eligible witnesses can respond in their Estate documents workspace. The PDF remains private.</p>
+    {(people.error||form.error)&&<ErrorNote message={people.error||form.error}/>}
+    <form onSubmit={(event)=>form.run(event,async()=>{
+      const form=event.currentTarget, fields=new FormData(form);
+      await submit({action:"request",version:item.version,signedOn:fields.get("signedOn"),witness:fields.get("witness"),consent:fields.get("consent")==="on"});
+      form.reset();
+    })}>
+      <Field label="Witness"><select name="witness" required defaultValue=""><option value="">Choose a member</option>
+        {others.map((person)=><option key={person.id} value={person.id}>{person.displayName}</option>)}
+      </select></Field>
+      <Field label="In-person signing date"><input name="signedOn" type="date" max={todayISO()} defaultValue={todayISO()} required /></Field>
+      <label><input name="consent" type="checkbox" required /> Share the signing date, revision and fingerprint suffix with this witness.</label>
+      <p><button className="btn-secondary" disabled={busy||!others.length}>Request confirmation</button></p>
+    </form>
+  </details>;
 }
 
 function Guidance({ item }: { item: Case }) {
@@ -171,6 +228,19 @@ function DocumentCase({ path, id, encryption, updated, deleted }: { path: (suffi
       <button type="button" className="btn-quiet" onClick={() => void downloadFile(endpoint(`/revisions/${doc.revision}`), doc.filename).catch((caught) =>
         form.setError(caught instanceof Error ? caught.message : "Could not download the document."))}>Download PDF</button>
     </li>)}</ul>}
+    {item.kind==="estate"&&["draft","executed"].includes(item.status)&&access.canWrite&&
+      data.documents.some((doc)=>doc.revision===item.revision&&doc.purpose==="signed")&&
+      <RequestWitness item={item} busy={busy} submit={(body)=>submit("POST","/witnesses",body)}/>}
+    {Boolean(data.witnesses?.length)&&<ul className="workspace-list">{data.witnesses.map((row)=>{
+      const closed=row.withdrawn_at||row.revision!==item.revision||["revoked","superseded"].includes(item.status)||row.expires_at<=new Date().toISOString();
+      return <li key={row.id}>
+        <strong>{row.witness_name} · Revision {row.revision}</strong>
+        <span>Signing date {row.signed_on} · {row.decision??(closed?"Closed":"Awaiting confirmation")}</span>
+        {!closed&&!row.decision&&access.canWrite&&<button type="button" className="btn-quiet" disabled={busy} onClick={()=>{
+          void submit("POST","/witnesses",{action:"withdraw",requestId:row.id}).catch((caught)=>form.setError(caught instanceof Error?caught.message:"Could not withdraw the request."));
+        }}>Withdraw request</button>}
+      </li>;
+    })}</ul>}
     {access.canWrite && allowed.length > 0 && <form onSubmit={(event) => form.run(event, async () => {
       const element = event.currentTarget, values = new FormData(element);
       await submit("POST", "/status", { status, version: item.version, date: values.get("date"), detail: values.get("detail"), reviewed: values.get("reviewed") === "on",

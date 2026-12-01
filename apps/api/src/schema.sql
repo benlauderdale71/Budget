@@ -1368,6 +1368,8 @@ CREATE TABLE IF NOT EXISTS service_contact_requests (
   UNIQUE(case_id,operation_id)
 );
 ALTER TABLE service_contact_requests ADD COLUMN IF NOT EXISTS offer_request_id text;
+ALTER TABLE service_contact_requests ADD COLUMN IF NOT EXISTS sealed_service_address text;
+ALTER TABLE service_contact_requests ADD COLUMN IF NOT EXISTS staff_review boolean NOT NULL DEFAULT false;
 CREATE UNIQUE INDEX IF NOT EXISTS service_contact_offer_acceptance ON service_contact_requests(offer_request_id)
   WHERE offer_request_id IS NOT NULL AND canceled_at IS NULL;
 CREATE TABLE IF NOT EXISTS legal_document_cases (
@@ -1410,6 +1412,22 @@ CREATE TABLE IF NOT EXISTS legal_document_events (
   created_at text NOT NULL,
   PRIMARY KEY(case_id,version)
 );
+CREATE TABLE IF NOT EXISTS estate_witness_requests (
+  id text PRIMARY KEY,
+  case_id text NOT NULL,
+  revision integer NOT NULL,
+  witness_user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  signed_on text NOT NULL,
+  requested_at text NOT NULL,
+  expires_at text NOT NULL,
+  answered_at text,
+  decision text CHECK(decision IN ('confirmed','declined')),
+  withdrawn_at text,
+  FOREIGN KEY(case_id,revision) REFERENCES legal_document_revisions(case_id,revision) ON DELETE CASCADE
+);
+CREATE UNIQUE INDEX IF NOT EXISTS estate_witness_open_request ON estate_witness_requests(case_id,revision,witness_user_id)
+  WHERE withdrawn_at IS NULL;
+CREATE INDEX IF NOT EXISTS estate_witness_inbox ON estate_witness_requests(witness_user_id,expires_at);
 CREATE TABLE IF NOT EXISTS external_bank_payments (
   id text PRIMARY KEY,
   household_id text NOT NULL REFERENCES households(id) ON DELETE CASCADE,
@@ -1458,6 +1476,26 @@ CREATE TABLE IF NOT EXISTS credit_report_reviews (
   sealed_snapshot text NOT NULL,
   created_at text NOT NULL,
   UNIQUE(user_id,household_id,space_id,bureau,report_date)
+);
+CREATE TABLE IF NOT EXISTS encrypted_vault_access (
+  user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  household_id text NOT NULL REFERENCES households(id) ON DELETE CASCADE,
+  space_id text NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+  reset_hash text NOT NULL,
+  PRIMARY KEY(user_id,household_id,space_id)
+);
+CREATE TABLE IF NOT EXISTS encrypted_vault_devices (
+  user_id text NOT NULL,
+  household_id text NOT NULL,
+  space_id text NOT NULL,
+  session_id text NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  label text NOT NULL,
+  requested_at text NOT NULL,
+  approved_at text,
+  revoked_at text,
+  pairing_hash text,
+  PRIMARY KEY(user_id,household_id,space_id,session_id),
+  FOREIGN KEY(user_id,household_id,space_id) REFERENCES encrypted_vault_access(user_id,household_id,space_id) ON DELETE CASCADE
 );
 CREATE TABLE IF NOT EXISTS issuer_authorization_reviews (
   authorization_id text PRIMARY KEY,

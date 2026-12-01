@@ -14,27 +14,22 @@ jobs:
   build:
     runs-on: macos-15
     timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - scheme: BudgetHQ
-            configuration: Release
-          - scheme: BudgetHQ-FinanceKit
-            configuration: FinanceKit
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Generate the Xcode project
+        id: generate
         working-directory: ios
         run: |
           brew install xcodegen
           xcodegen generate
-      - name: Build the app and widget without signing
-        env:
-          SCHEME: ${{ matrix.scheme }}
-          CONFIGURATION: ${{ matrix.configuration }}
+      - name: Build standard app and widget without signing
         run: |
-          xcodebuild -project ios/BudgetHQ.xcodeproj -scheme "$SCHEME" -configuration "$CONFIGURATION" \
+          xcodebuild -project ios/BudgetHQ.xcodeproj -scheme BudgetHQ -configuration Release \
+            -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO build
+      - name: Build FinanceKit app and widget without signing
+        if: ${{ !cancelled() && steps.generate.conclusion == 'success' }}
+        run: |
+          xcodebuild -project ios/BudgetHQ.xcodeproj -scheme BudgetHQ-FinanceKit -configuration FinanceKit \
             -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO build

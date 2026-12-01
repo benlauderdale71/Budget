@@ -2,9 +2,11 @@ import { useState } from "react";
 import { api } from "../api.js";
 import { scoped, useSession } from "../session.js";
 import { createVaultKey, openVault, sealVault, type VaultEnvelope } from "../vault-crypto.js";
-import { ErrorNote, Field, Notice, Page } from "../ui.js";
+import { ErrorNote, Field, Notice, Page, useFormError, useLoad } from "../ui.js";
 
 type Snapshot = { version: number; envelope: VaultEnvelope | null };
+type Devices = { protected:boolean;current:"unrestricted"|"approved"|"unregistered"|"pending"|"revoked";
+  devices:{id:string;label:string;current:boolean;approved:boolean;requestedAt:string}[] };
 
 export function EncryptedVault() {
   const s = useSession();
@@ -30,6 +32,10 @@ function Vault({owner,space}: {owner:string;space:string}) {
   const [notice,setNotice] = useState("");
   const [busy,setBusy] = useState(false);
   const url = scoped(s.householdId,"/encrypted-vault",space);
+  const devicesUrl=scoped(s.householdId,"/encrypted-vault/devices",space);
+  const [deviceTick,refreshDevices]=useState(0);
+  const policy=useLoad(()=>s.offline ? Promise.resolve(undefined):api<Devices>(devicesUrl,{cache:"no-store"}),[devicesUrl,s.offline,deviceTick]);
+  const cloud=policy.data?.current==="approved"||policy.data?.current==="unrestricted";
   function persist(next:Snapshot) {
     localStorage.setItem(location,JSON.stringify(next));
     setLocal(next);
@@ -45,6 +51,7 @@ function Vault({owner,space}: {owner:string;space:string}) {
   return <section className="card">
     <p>Save your recovery key securely. You’ll need it to open your notes on another device. The server keeps an encrypted copy when you sync.</p>
     {error && <ErrorNote message={error} />}{notice && <Notice>{notice}</Notice>}
+    {!s.offline&&<DeviceManagement policy={policy.data} error={policy.error} path={devicesUrl} refresh={()=>refreshDevices((n)=>n+1)} />}
     {!unlocked && <Field label="Recovery key"><input type="password" autoComplete="off" value={recovery} maxLength={43} onChange={(e)=>setRecovery(e.target.value)} /></Field>}
     {!unlocked && <div className="row">
       {local.envelope && <button type="button" className="btn-secondary" disabled={busy || !recovery}
@@ -59,7 +66,7 @@ function Vault({owner,space}: {owner:string;space:string}) {
         <button type="button" className="btn-secondary" disabled={busy} onClick={()=>void run(async()=>{
           persist({version:local.version,envelope:await seal()});setNotice("Encrypted copy saved on this device.");
         })}>Save on this device</button>
-        <button type="button" className="btn-secondary" disabled={busy||s.offline} onClick={()=>void run(async()=>{
+        <button type="button" className="btn-secondary" disabled={busy||s.offline||!cloud} onClick={()=>void run(async()=>{
           const envelope=await seal();
           persist({version:local.version,envelope});
           const result=await api<{version:number}>(url,{method:"PUT",body:JSON.stringify({version:local.version,envelope})},{queue:false});
@@ -68,12 +75,12 @@ function Vault({owner,space}: {owner:string;space:string}) {
         <button type="button" className="btn-quiet" disabled={busy} onClick={()=>{unlock(false);setRecovery("");setText("");showKey(false);setNextKey("");}}>Lock vault</button>
       </div>
       <button type="button" className="btn-quiet" disabled={busy} onClick={()=>showKey(!exportKey)}>{exportKey?"Hide recovery key":"Show recovery key"}</button>
-      {!nextKey ? <button type="button" className="btn-quiet" disabled={busy||s.offline||!local.version}
+      {!nextKey ? <button type="button" className="btn-quiet" disabled={busy||s.offline||!cloud||!local.version}
         onClick={()=>{setNextKey(createVaultKey());setKeySaved(false);}}>Replace recovery key</button> : <fieldset>
         <legend>Replace the synced recovery key</legend>
         <Field label="New recovery key"><input value={nextKey} readOnly /></Field>
         <label><input type="checkbox" checked={keySaved} onChange={(e)=>setKeySaved(e.target.checked)} /> I saved the new key in a secure place.</label>
-        <p><button type="button" className="btn-secondary" disabled={busy||s.offline||!keySaved} onClick={()=>void run(async()=>{
+        <p><button type="button" className="btn-secondary" disabled={busy||s.offline||!cloud||!keySaved} onClick={()=>void run(async()=>{
           const envelope=await sealVault(owner,space,text,nextKey);
           const result=await api<{version:number}>(url,{method:"PUT",body:JSON.stringify({version:local.version,envelope})},{queue:false});
           setRecovery(nextKey);showKey(true);setRemote(undefined);setNextKey("");
@@ -84,10 +91,10 @@ function Vault({owner,space}: {owner:string;space:string}) {
       </fieldset>}
       {exportKey && <Field label="Recovery key to keep offline"><input value={recovery} readOnly /></Field>}
     </>}
-    <p><button type="button" className="btn-quiet" disabled={busy||s.offline} onClick={()=>void run(async()=>{
+    <p><button type="button" className="btn-quiet" disabled={busy||s.offline||!cloud} onClick={()=>void run(async()=>{
       setRemote(await api<Snapshot>(url,{cache:"no-store"}));
     })}>Check cloud copy</button></p>
-    {remote && <div>
+    {remote && cloud && <div>
       <p>{remote.envelope?`Encrypted cloud copy · version ${remote.version}`:"There are no encrypted notes in the cloud."}</p>
       {remote.envelope && <button type="button" className="btn-secondary" disabled={busy||!recovery} onClick={()=>{
         if ((local.envelope || text) && !window.confirm("Replace the notes on this device with the encrypted cloud copy?")) return;
@@ -109,4 +116,69 @@ function Vault({owner,space}: {owner:string;space:string}) {
       }}>Delete cloud copy</button>}
     </div>}
   </section>;
+}
+
+function DeviceManagement({policy,error,path,refresh}:{policy?:Devices;error?:string;path:string;refresh:()=>void}) {
+  const form=useFormError();
+  const [busy,setBusy]=useState(false),[notice,setNotice]=useState("");
+  const [newCode,setNewCode]=useState(""),[pairing,setPairing]=useState("");
+  const [resetting,setResetting]=useState(false);
+  const approved=policy?.current==="approved";
+  async function change(body:object, message:string) {
+    setBusy(true);setNotice("");
+    try {
+      await api(path,{method:"POST",body:JSON.stringify(body)},{queue:false});
+      setNotice(message);refresh();
+    } finally {setBusy(false);}
+  }
+  return <details className="card"><summary>Cloud vault device approval</summary>
+    <p>Device approval controls which signed-in sessions can access the cloud copy. Keep your separate vault recovery key to decrypt it.</p>
+    {(error||form.error)&&<ErrorNote message={error||form.error}/>}
+    {notice&&<Notice>{notice}</Notice>}
+    <button type="button" className="btn-quiet" onClick={refresh} disabled={busy}>Refresh device status</button>
+    {policy?.current==="unrestricted"&&!newCode&&<p><button type="button" className="btn-secondary" disabled={busy} onClick={()=>setNewCode(createVaultKey())}>Set up device approval</button></p>}
+    {policy?.protected&&!approved&&<>
+      <p>{policy.current==="revoked"?"This session was revoked. Sign in again or use your device reset code.":policy.current==="pending"?"Approve this request from another enrolled session.":"This session needs approval to access the cloud copy."}</p>
+      {policy.current!=="revoked"&&!resetting&&<form onSubmit={(event)=>form.run(event,async()=>{
+        const data=new FormData(event.currentTarget),code=createVaultKey().slice(0,16);
+        await change({action:"request",label:data.get("label"),pairingCode:code},"Pairing request saved.");setPairing(code);
+      })}>
+        <Field label="Name this device"><input name="label" maxLength={50} required disabled={busy} /></Field>
+        <button className="btn-secondary" disabled={busy}>{policy.current==="pending"?"Replace pairing code":"Request device approval"}</button>
+        {pairing&&<Field label="Enter this pairing code on your approved device"><input value={pairing} readOnly autoComplete="off" /></Field>}
+      </form>}
+      {!resetting&&<p><button type="button" className="btn-quiet" disabled={busy} onClick={()=>{setResetting(true);setNewCode(createVaultKey());}}>Recover access with a device reset code</button></p>}
+    </>}
+    {newCode&&(policy?.current==="unrestricted"||resetting)&&<form onSubmit={(event)=>form.run(event,async()=>{
+      const data=new FormData(event.currentTarget),label=data.get("label");
+      await change(resetting?{action:"reset",label,resetCode:data.get("oldCode"),newResetCode:newCode}:{action:"enable",label,resetCode:newCode},
+        resetting?"This session is approved. Other vault sessions were revoked.":"Device approval is enabled.");
+      setNewCode("");setResetting(false);setPairing("");
+    })}>
+      <Field label="Name this device"><input name="label" maxLength={50} required disabled={busy} /></Field>
+      {resetting&&<Field label="Previous device reset code"><input type="password" name="oldCode" minLength={43} maxLength={43} autoComplete="off" required disabled={busy} /></Field>}
+      <Field label="New device reset code"><input value={newCode} readOnly autoComplete="off" /></Field>
+      <p>Save this code separately. After signing in, you can use it to replace all device approvals if you lose access to your approved sessions.</p>
+      <label><input type="checkbox" required disabled={busy}/> I saved the new device reset code.</label>
+      <p><button className="btn-secondary" disabled={busy}>{resetting?"Reset device access":"Enable device approval"}</button>{" "}
+      <button className="btn-quiet" type="button" disabled={busy} onClick={()=>{setNewCode("");setResetting(false);}}>Cancel</button></p>
+    </form>}
+    {approved&&<>
+      <p>Revocation blocks future cloud access. Rotate the vault recovery key if an old device had access to it.</p>
+      <ul className="workspace-list">{policy.devices.map((row)=><li key={row.id}>
+        <strong>{row.label} · {row.current?"This session":row.approved?"Approved":"Approval requested"}</strong>
+        {!row.approved&&<form onSubmit={(event)=>form.run(event,async()=>{
+          const data=new FormData(event.currentTarget);
+          await change({action:"approve",sessionId:row.id,pairingCode:data.get("code")},"Device approved.");
+        })}>
+          <Field label="Pairing code from the other device"><input name="code" minLength={16} maxLength={16} autoComplete="off" required disabled={busy} /></Field>
+          <button className="btn-secondary" disabled={busy}>Approve device</button>
+        </form>}
+        {!row.current&&<button className="btn-quiet" type="button" disabled={busy} onClick={()=>{
+          form.setError("");void change({action:"revoke",sessionId:row.id},"Device access revoked.")
+            .catch((caught)=>form.setError(caught instanceof Error?caught.message:"Could not revoke device access."));
+        }}>{row.approved?"Revoke access":"Reject request"}</button>}
+      </li>)}</ul>
+    </>}
+  </details>;
 }

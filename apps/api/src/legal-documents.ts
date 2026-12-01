@@ -5,10 +5,11 @@ import { z } from "zod";
 import { isIsoDate } from "@budgetcents/domain";
 import { id, nowIso } from "./crypto.js";
 import type { Database } from "./db.js";
-import { ApiError, assertWrite, loadSpace, lockHousehold, type Actor } from "./finance.js";
+import { ApiError, assertWrite, loadSpace, lockHousehold, requireMember, type Actor } from "./finance.js";
 import { openProviderSecret, sealProviderSecret } from "./providers/secrets.js";
 
 const base = "/api/households/:hid/legal-documents";
+const witnessInbox = "/api/households/:hid/estate-witnesses";
 const kind = z.enum(["tax", "estate"]);
 const version = z.number().int().positive();
 const taxState = z.string().regex(/^(US|AL|AK|AZ|AR|CA|CO|CT|DE|DC|FL|GA|HI|ID|IL|IN|IA|KS|KY|LA|ME|MD|MA|MI|MN|MS|MO|MT|NE|NV|NH|NJ|NM|NY|NC|ND|OH|OK|OR|PA|RI|SC|SD|TN|TX|UT|VT|VA|WA|WV|WI|WY)$/);
@@ -60,6 +61,93 @@ export function mountLegalDocumentCases(app: Hono, db: Database, actor: (c: Cont
     return { ...scope, row };
   }
 
+  async function witnessAccess(c: Context) {
+    const me=await actor(c),hid=c.req.param("hid")!;
+    if(me.privacyMode) throw new ApiError(403,"Show private records before reviewing witness requests.");
+    await requireMember(db,me.id,hid);
+    c.header("Cache-Control","no-store");
+    return {me,hid};
+  }
+
+  const witnessInboxFrom=`FROM estate_witness_requests r JOIN legal_document_cases c ON c.id=r.case_id
+    JOIN users u ON u.id=c.owner_user_id AND u.deleted_at IS NULL
+    JOIN memberships m ON m.household_id=c.household_id AND m.user_id=c.owner_user_id
+    JOIN legal_document_revisions d ON d.case_id=c.id AND d.revision=r.revision
+    JOIN users w ON w.id=r.witness_user_id AND w.email_verified_at IS NOT NULL AND w.deleted_at IS NULL
+    WHERE c.household_id=$1 AND r.witness_user_id=$2 AND c.status IN ('draft','executed')
+      AND r.withdrawn_at IS NULL AND c.revision=r.revision`;
+
+  app.get(witnessInbox,async(c)=>{
+    const {me,hid}=await witnessAccess(c);
+    const requests=await db.query(`SELECT r.id,r.revision,r.signed_on,r.expires_at,r.decision,r.answered_at,
+      c.jurisdiction,c.document_type,u.display_name AS requested_by,right(d.sha256,12) AS fingerprint
+      ${witnessInboxFrom} AND (r.expires_at>$3 OR r.answered_at IS NOT NULL) ORDER BY r.requested_at DESC LIMIT 40`,[hid,me.id,nowIso()]);
+    return c.json({requests});
+  });
+
+  app.post(`${witnessInbox}/:requestId`,bodyLimit({maxSize:1024}),async(c)=>{
+    const input=z.discriminatedUnion("decision",[
+      z.object({decision:z.literal("declined")}),
+      z.object({decision:z.literal("confirmed"),witnessedInPerson:z.literal(true)}),
+    ]).parse(await c.req.json());
+    const {me,hid}=await witnessAccess(c);
+    const requestId=z.string().uuid().parse(c.req.param("requestId"));
+    limit(`estate-witness-response:${me.id}`,20);
+    return c.json(await db.tx(async()=>{
+      await lockHousehold(db,hid);
+      await requireMember(db,me.id,hid);
+      const [current]=await db.query<{decision:string|null;expires_at:string}>(`SELECT r.decision,r.expires_at ${witnessInboxFrom} AND r.id=$3`,[hid,me.id,requestId]);
+      if(!current) throw new ApiError(404,"Witness request unavailable.");
+      if(current.decision===input.decision) return {decision:current.decision};
+      const at=nowIso();
+      if(current.decision || current.expires_at<=at) throw new ApiError(409,"This witness request has closed.");
+      await db.query("UPDATE estate_witness_requests SET decision=$1,answered_at=$2 WHERE id=$3",[input.decision,at,requestId]);
+      return {decision:input.decision};
+    }));
+  });
+
+  app.post(`${base}/:id/witnesses`,bodyLimit({maxSize:1024}),async(c)=>{
+    const input=z.discriminatedUnion("action",[
+      z.object({action:z.literal("request"),version,witness:z.string().uuid(),signedOn:z.string().refine(isIsoDate),consent:z.literal(true)}),
+      z.object({action:z.literal("withdraw"),requestId:z.string().uuid()}),
+    ]).parse(await c.req.json());
+    const {me,hid}=await access(c);
+    limit(`estate-witness-request:${me.id}`,20);
+    return c.json(await db.tx(async()=>{
+      await lockHousehold(db,hid);
+      const {row,loaded}=await read(c);
+      assertWrite(loaded.member);
+      if(row.kind!=="estate") throw new ApiError(404,"Estate case unavailable.");
+      const at=nowIso();
+      if(input.action==="withdraw") {
+        const [result]=await db.query(`UPDATE estate_witness_requests SET withdrawn_at=$1 WHERE case_id=$2 AND id=$3
+          AND answered_at IS NULL AND withdrawn_at IS NULL RETURNING id`,[at,row.id,input.requestId]);
+        if(!result) throw new ApiError(409,"The witness request has already closed.");
+        return {withdrawn:true};
+      }
+      if(input.version!==row.version || !["draft","executed"].includes(row.status)) throw new ApiError(409,"Reload the current estate case.");
+      if(input.signedOn>loaded.input.asOf || input.witness===me.id) throw new ApiError(400,"Choose a different witness and a past or current signing date.");
+      const [doc]=await db.query("SELECT 1 FROM legal_document_revisions WHERE case_id=$1 AND revision=$2 AND purpose='signed'",[row.id,row.revision]);
+      if(!doc) throw new ApiError(409,"Upload the signed copy as the current revision first.");
+      const [witness]=await db.query(`SELECT 1 FROM memberships m JOIN users u ON u.id=m.user_id
+        WHERE m.household_id=$1 AND m.user_id=$2 AND u.email_verified_at IS NOT NULL AND u.deleted_at IS NULL`,[hid,input.witness]);
+      if(!witness) throw new ApiError(400,"Choose a verified household member who witnessed the signing.");
+      const [prior]=await db.query<{id:string;signed_on:string;decision:string|null;expires_at:string}>(`SELECT id,signed_on,decision,expires_at FROM estate_witness_requests
+        WHERE case_id=$1 AND revision=$2 AND witness_user_id=$3 AND withdrawn_at IS NULL`,[row.id,row.revision,input.witness]);
+      if(prior && (prior.decision || prior.expires_at>at)) {
+        if(prior.signed_on!==input.signedOn) throw new ApiError(409,"An open or answered request already uses a different signing date.");
+        return {id:prior.id,duplicate:true};
+      }
+      if(prior) await db.query("UPDATE estate_witness_requests SET withdrawn_at=$1 WHERE id=$2",[at,prior.id]);
+      const [count]=await db.query<{count:number}>("SELECT count(*)::int AS count FROM estate_witness_requests WHERE case_id=$1 AND revision=$2",[row.id,row.revision]);
+      if(count.count>=20) throw new ApiError(409,"This signed revision has reached its witness request limit.");
+      const requestId=id();
+      await db.query(`INSERT INTO estate_witness_requests(id,case_id,revision,witness_user_id,signed_on,requested_at,expires_at)
+        VALUES($1,$2,$3,$4,$5,$6,$7)`,[requestId,row.id,row.revision,input.witness,input.signedOn,at,new Date(Date.parse(at)+14*86400000).toISOString()]);
+      return {id:requestId,duplicate:false};
+    }));
+  });
+
   app.get(base, async (c) => {
     const { me, hid, loaded } = await access(c);
     const choice = kind.parse(c.req.query("kind"));
@@ -91,7 +179,12 @@ export function mountLegalDocumentCases(app: Hono, db: Database, actor: (c: Cont
     const history = await db.query(`SELECT version,status,document_revision,date,detail,created_at FROM legal_document_events WHERE case_id=$1 ORDER BY version DESC`, [row.id]);
     const saved=row.sealed_checklist?checklist.parse(JSON.parse(openProviderSecret(row.sealed_checklist,checklistContext(row)))):null;
     const current=saved && row.kind==="estate" && saved.revision!==row.revision ? {...saved,completed:[]} : saved;
-    return c.json({ case: summary(row), documents, history, checklist:current });
+    const witnesses=row.kind==="estate"?await db.query(`SELECT r.id,r.revision,r.signed_on,r.expires_at,r.withdrawn_at,
+      r.decision,r.answered_at,u.display_name AS witness_name,right(d.sha256,12) AS fingerprint
+      FROM estate_witness_requests r JOIN users u ON u.id=r.witness_user_id
+      JOIN legal_document_revisions d ON d.case_id=r.case_id AND d.revision=r.revision WHERE r.case_id=$1
+      ORDER BY r.requested_at DESC LIMIT 60`,[row.id]):[];
+    return c.json({ case: summary(row), documents, history, checklist:current, witnesses });
   });
   app.put(`${base}/:id/checklist`,bodyLimit({maxSize:2048}),async(c)=>{
     const input=checklist.extend({version}).parse(await c.req.json());

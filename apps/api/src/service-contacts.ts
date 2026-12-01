@@ -1,4 +1,5 @@
-import { randomBytes } from "node:crypto";
+import { createPublicKey, randomBytes, verify } from "node:crypto";
+import { isIP } from "node:net";
 import type { Context, Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { z } from "zod";
@@ -8,6 +9,7 @@ import { id, nowIso, sha256 } from "./crypto.js";
 import type { Database } from "./db.js";
 import { ApiError, assertWrite, loadSpace, lockHousehold, type Actor } from "./finance.js";
 import { mailConfigured, queueAccountMail } from "./providers/mail.js";
+import { openProviderSecret, sealProviderSecret } from "./providers/secrets.js";
 
 const own = "/api/households/:hid/service-contacts/:case";
 const publicPath = "/api/public/service-reply";
@@ -21,31 +23,64 @@ const quote = z.object({ provider: z.string().trim().min(1).max(150), link: z.st
 const feedback = z.discriminatedUnion("outcome", [
   z.object({ outcome: z.literal("cannot-help"), evidence: z.string().trim().min(1).max(400) }),
   z.object({ outcome: z.literal("canceled"), effectiveDate: date, evidence: z.string().trim().min(1).max(400) }),
-  z.object({ outcome: z.literal("offer"), quote, evidence: z.string().trim().min(1).max(400) }),
+  z.object({ outcome: z.literal("offer"), quote, evidence: z.string().trim().min(1).max(400), addressVerified:z.literal(true).optional() }),
   z.object({ outcome: z.literal("applied"), effectiveDate: date, evidence: z.string().trim().min(1).max(400) }),
+  z.object({ outcome: z.literal("staff-plan"), evidence: z.string().trim().min(1).max(400) }),
 ]);
 
 const serviceTypes = ["internet", "mobile", "tv", "home-security"] as const;
+const streetLine=(max:number)=>z.string().trim().min(1).max(max).regex(/^[^\p{C}\u2028\u2029]+$/u);
+const serviceAddress=z.object({street:streetLine(120),city:streetLine(80),region:z.string().regex(/^[A-Z]{2}$/),zip:z.string().regex(/^\d{5}(?:-\d{4})?$/)});
+const addressContext=(requestId:string)=>`service-address:${requestId}`;
 const catalogEntry = quote.omit({available:true,exitMinor:true}).extend({
   id: z.string().uuid(), link: z.string().min(1).max(1500).refine(serviceContactUrl),
   service: z.enum(serviceTypes), currency: z.literal("USD"), checkedOn: date,
   zipCodes: z.array(z.string().regex(/^\d{5}$/)).min(1).max(500),
   terms: z.string().trim().min(1).max(500),
 });
+const catalogEntries=z.array(catalogEntry).max(300).refine((entries)=>new Set(entries.map((entry)=>entry.id)).size===entries.length);
+const partnerFeed=z.object({version:z.literal(1),publishedAt:z.iso.datetime(),offers:catalogEntries});
+const maxFeedBytes=2_000_000;
+
+async function partnerCatalog(url:URL, publicKey:string) {
+  const key=createPublicKey({key:Buffer.from(publicKey,"base64"),format:"der",type:"spki"});
+  if(key.asymmetricKeyType!=="ed25519") return null;
+  const response=await fetch(url,{redirect:"error",signal:AbortSignal.timeout(4000),headers:{accept:"application/json"},cache:"no-store"});
+  const signature=response.headers.get("x-budgethq-catalog-signature")??"";
+  if(!response.ok || !response.body || !/^[A-Za-z0-9_-]{86}$/.test(signature)) {
+    await response.body?.cancel();return null;
+  }
+  const reader=response.body.getReader(), parts:Uint8Array[]=[];
+  let size=0;
+  try {
+    for(;;) {
+      const part=await reader.read();
+      if(part.done) break;
+      size+=part.value.byteLength;
+      if(size>maxFeedBytes) {await reader.cancel();return null;}
+      parts.push(part.value);
+    }
+  } finally {reader.releaseLock();}
+  const content=Buffer.concat(parts,size);
+  if(!verify(null,content,key,Buffer.from(signature,"base64url"))) return null;
+  const feed=partnerFeed.parse(JSON.parse(content.toString("utf8")));
+  const published=Date.parse(feed.publishedAt),now=Date.now();
+  if(published>now+60_000 || published<now-86_400_000) return null;
+  return {offers:feed.offers,validThrough:published+86_400_000};
+}
 
 function serviceCatalog() {
   const raw=process.env.BUDGETCENTS_SERVICE_CATALOG;
   if(!raw) return null;
   try {
-    const entries=z.array(catalogEntry).max(300).parse(JSON.parse(raw));
-    return new Set(entries.map((entry)=>entry.id)).size===entries.length ? entries : null;
+    return catalogEntries.parse(JSON.parse(raw));
   } catch { return null; }
 }
 
 type Contact = { id: string; case_id: string; household_id: string; space_id: string; owner_user_id: string; provider: string;
   intent: ServiceSavings["intent"]; currency: string; message: string; account_reference: string; sent_at: string; expires_at: string;
   canceled_at: string | null; answered_at: string | null; response_json: string | null; status: string; member_role: string | null;
-  recipient: string; offer_request_id: string | null };
+  recipient: string; offer_request_id: string | null; sealed_service_address:string|null;staff_review:boolean };
 
 const standard = {
   cancel: "Please cancel the service associated with this request. Confirm the effective date and provide a confirmation reference.",
@@ -61,7 +96,29 @@ function appOrigin() {
   return null;
 }
 
+function negotiationDesk() {
+  const email=z.string().trim().email().max(250).safeParse(process.env.BUDGETCENTS_NEGOTIATION_DESK_EMAIL);
+  return email.success ? email.data : null;
+}
+
 export function mountServiceContacts(app: Hono, db: Database, actor: (c: Context) => Promise<Actor>, limit: (key: string, max: number) => void) {
+  let feedCache:{config:string;refreshAt:number;pending:ReturnType<typeof partnerCatalog>}|undefined;
+  async function remoteCatalog() {
+    const address=process.env.BUDGETCENTS_SERVICE_CATALOG_URL, key=process.env.BUDGETCENTS_SERVICE_CATALOG_PUBLIC_KEY;
+    if(!address||!key||!serviceContactUrl(address)) return null;
+    const url=new URL(address);
+    if(url.port||url.search||url.hash||url.hostname.split(".").length<2||isIP(url.hostname)) return null;
+    const config=JSON.stringify([address,key]);
+    if(feedCache?.config!==config || feedCache.refreshAt<=Date.now()) {
+      const entry={config,refreshAt:Date.now()+30_000,pending:partnerCatalog(url,key).catch(()=>null)};
+      feedCache=entry;
+      void entry.pending.then((feed)=>{
+        if(feed) entry.refreshAt=Math.min(Date.now()+15*60_000,feed.validThrough);
+      });
+    }
+    const feed=await feedCache.pending;
+    return feed && feed.validThrough>Date.now() ? feed.offers : null;
+  }
   const discovery = "/api/households/:hid/service-catalog";
   app.post(discovery, bodyLimit({maxSize:512}), async (c) => {
     const me=await actor(c);
@@ -70,11 +127,13 @@ export function mountServiceContacts(app: Hono, db: Database, actor: (c: Context
     limit(`service-catalog:${me.id}`,30);
     c.header("Cache-Control","no-store");
     const input=z.object({zip:z.string().trim().regex(/^\d{5}$/),service:z.enum(serviceTypes)}).parse(await c.req.json());
-    const catalog=serviceCatalog();
+    const fromPartner=loaded.member.currency==="USD"?await remoteCatalog():null;
+    const catalog=fromPartner??serviceCatalog();
     const today=localDate(loaded.member.timeZone);
     const offers=(catalog??[]).filter((item)=>item.service===input.service && item.currency===loaded.member.currency &&
       item.expires>=today && item.checkedOn<=today && item.checkedOn>=addDays(today,-30) && item.zipCodes.includes(input.zip));
-    return c.json({configured: catalog!==null && loaded.member.currency==="USD", offers:offers.map(({id,provider,link,monthlyMinor,
+    return c.json({configured: catalog!==null && loaded.member.currency==="USD",catalogSource:fromPartner?"partner":catalog?"configured":null,
+      offers:offers.map(({id,provider,link,monthlyMinor,
       introductoryMinor,introductoryMonths,upfrontMinor,expires,checkedOn,terms})=>({key:id,provider,link,monthlyMinor,
       introductoryMinor,introductoryMonths,upfrontMinor,exitMinor:0,expires,checkedOn,terms}))});
   });
@@ -95,10 +154,13 @@ export function mountServiceContacts(app: Hono, db: Database, actor: (c: Context
   app.get(own, async (c) => {
     const { row } = await owned(c);
     const history = await db.query<{ id: string; provider: string; recipient: string; sent_at: string; expires_at: string; canceled_at: string | null;
-      answered_at: string | null; response_json: string | null; transport_status: string; offer_request_id: string | null }>(`SELECT s.id,s.provider,s.recipient,s.sent_at,s.expires_at,
-      s.canceled_at,s.answered_at,s.response_json,s.offer_request_id,o.transport_status FROM service_contact_requests s JOIN outbox o ON o.id=s.mail_id
+      answered_at: string | null; response_json: string | null; transport_status: string; offer_request_id: string | null; address_check:boolean;staff_review:boolean }>(`SELECT s.id,s.provider,s.recipient,s.sent_at,s.expires_at,
+      s.canceled_at,s.answered_at,s.response_json,s.offer_request_id,o.transport_status,s.staff_review,(s.sealed_service_address IS NOT NULL) AS address_check
+      FROM service_contact_requests s JOIN outbox o ON o.id=s.mail_id
       WHERE s.case_id=$1 ORDER BY sent_at DESC LIMIT 50`, [row.id]);
-    return c.json({ configured: Boolean(appOrigin()) && mailConfigured(), history: history.map(({ response_json, ...item }) =>
+    return c.json({ configured: Boolean(appOrigin()) && mailConfigured(), addressChecks:/^[a-f0-9]{64}$/i.test(process.env.BUDGETCENTS_PROVIDER_KEY??""),
+      negotiationDesk:negotiationDesk(),
+      history: history.map(({ response_json, ...item }) =>
       ({ ...item, response: response_json ? feedback.parse(JSON.parse(response_json)) : null })) });
   });
 
@@ -106,10 +168,13 @@ export function mountServiceContacts(app: Hono, db: Database, actor: (c: Context
     const input = z.discriminatedUnion("action", [
       z.object({ action: z.literal("send"), opId: z.string().uuid(), version: z.number().int().positive(), recipient: z.string().trim().email().max(250),
         provider: z.string().trim().min(1).max(150), accountReference: z.string().trim().max(80),
-        note: z.string().trim().max(700), consent: z.literal(true) }),
+        note: z.string().trim().max(700), consent: z.literal(true),
+        eligibility:z.object({address:serviceAddress,shareAddress:z.literal(true)}).optional() }),
       z.object({ action: z.literal("withdraw"), requestId: z.string().uuid() }),
       z.object({ action: z.literal("accept-offer"), opId: z.string().uuid(), version: z.number().int().positive(),
         requestId: z.string().uuid(), consent: z.literal(true) }),
+      z.object({ action:z.literal("staff-review"),opId:z.string().uuid(),version:z.number().int().positive(),
+        recipient:z.string().trim().email().max(250),note:z.string().trim().max(500),consent:z.literal(true) }),
     ]).parse(await c.req.json());
     const me = await actor(c), hid = c.req.param("hid")!;
     limit(`service-contacts:${me.id}`, 16);
@@ -135,6 +200,8 @@ export function mountServiceContacts(app: Hono, db: Database, actor: (c: Context
       if (input.action === "send" && value.intent !== "switch" && (!value.supportEmail || value.supportEmail.toLowerCase() !== input.recipient.toLowerCase() || value.provider !== input.provider)) {
         throw new ApiError(400, "Use the saved provider name and official support email in this case.");
       }
+      const eligibility=input.action==="send"?input.eligibility:undefined;
+      if(eligibility && (value.intent!=="switch"||value.currency!=="USD")) throw new ApiError(400,"Address checks are available for U.S. service switching cases.");
       let delivery: {recipient:string;provider:string;accountReference:string;message:string;offerRequestId:string|null};
       if(input.action==="accept-offer") {
         const [original]=await db.query<Contact>(`SELECT * FROM service_contact_requests WHERE id=$1 AND case_id=$2`,[input.requestId,row.id]);
@@ -142,7 +209,7 @@ export function mountServiceContacts(app: Hono, db: Database, actor: (c: Context
         const selected=value.offers.find((item)=>item.key===value.selectedOffer);
         const today=localDate(loaded.member.timeZone);
         if(!original || original.intent!==value.intent || original.currency!==value.currency || original.canceled_at ||
-          response?.outcome!=="offer" || response.quote.expires<today || selected?.key!==original.id ||
+          response?.outcome!=="offer" || (original.sealed_service_address&&!response.addressVerified) || response.quote.expires<today || selected?.key!==original.id ||
           Object.entries(response.quote).some(([key,field])=>key!=="available" && selected[key as keyof typeof selected]!==field)) {
           throw new ApiError(409,"Save and select the original provider offer with its exact terms before accepting.");
         }
@@ -156,6 +223,15 @@ export function mountServiceContacts(app: Hono, db: Database, actor: (c: Context
         const promotion=terms.introductoryMonths ? `${price(terms.introductoryMinor)} per month for ${terms.introductoryMonths} months. ` : "";
         delivery={recipient:original.recipient,provider:original.provider,accountReference:original.account_reference,offerRequestId:original.id,
           message:`The customer authorizes applying the offer for ${terms.provider} by ${terms.expires} under the exact quoted terms. ${promotion}Regular rate ${price(terms.monthlyMinor)} per month. Upfront fees ${price(terms.upfrontMinor)}. Quoted exit costs ${price(terms.exitMinor)}. Terms: ${response.evidence}\n\nConfirm the effective date and reference after applying the offer, or report that it could not be applied.`};
+      } else if(input.action==="staff-review") {
+        const desk=negotiationDesk();
+        if(value.intent!=="negotiate"||!value.provider||!desk||input.recipient!==desk) throw new ApiError(409,"This negotiation desk is unavailable. Reload the case.");
+        const [open]=await db.query("SELECT 1 FROM service_contact_requests WHERE case_id=$1 AND staff_review=true AND answered_at IS NULL AND canceled_at IS NULL AND expires_at>$2",[row.id,nowIso()]);
+        if(open) throw new ApiError(409,"A negotiation desk request is already awaiting a response.");
+        const formatter=new Intl.NumberFormat("en-US",{style:"currency",currency:value.currency,currencyDisplay:"code"});
+        const price=formatter.format(value.currentMonthlyMinor/(10**(formatter.resolvedOptions().maximumFractionDigits??2)));
+        delivery={recipient:desk,provider:value.provider,accountReference:"",offerRequestId:null,
+          message:[`The customer requests staff assistance reviewing a ${value.provider} bill of ${price} per month. Reply with next steps and any supporting reference. The customer will consider the plan before authorizing a provider change.`,input.note].filter(Boolean).join("\n\n")};
       } else {
         delivery={recipient:input.recipient,provider:input.provider,accountReference:input.accountReference,offerRequestId:null,
           message:[standard[value.intent],input.note].filter(Boolean).join("\n\n")};
@@ -170,13 +246,15 @@ export function mountServiceContacts(app: Hono, db: Database, actor: (c: Context
       if (count.count >= 12) throw new ApiError(429, "This account has reached its daily provider email limit.");
       const accessToken = randomBytes(32).toString("base64url"), requestId = id();
       const {recipient,provider,message,accountReference,offerRequestId}=delivery;
+      const sealed=eligibility?sealProviderSecret(JSON.stringify(eligibility.address),addressContext(requestId)):null;
       const body = [`Request for ${provider}`, message, accountReference ? `Account reference supplied by customer: ${accountReference}` : "",
+        eligibility?"The customer supplied a service address. Open the private link to view it and confirm address eligibility before quoting.":"",
         "Use this private link to respond within 14 days.", `${origin}/service-reply#${accessToken}`].filter(Boolean).join("\n\n");
       const mail = await queueAccountMail(db, me.id, recipient, "Budget HQ Pro service request", body, sentAt);
-      await db.query(`INSERT INTO service_contact_requests(id,case_id,operation_id,operation_hash,token_hash,recipient,provider,intent,currency,message,account_reference,mail_id,sent_at,expires_at,offer_request_id)
-        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)`,
+      await db.query(`INSERT INTO service_contact_requests(id,case_id,operation_id,operation_hash,token_hash,recipient,provider,intent,currency,message,account_reference,mail_id,sent_at,expires_at,offer_request_id,sealed_service_address,staff_review)
+        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)`,
       [requestId, row.id, input.opId, operationHash, sha256(accessToken), recipient, provider, value.intent, value.currency,
-        message, accountReference, mail, sentAt, new Date(Date.parse(sentAt) + 14 * 86400000).toISOString(),offerRequestId]);
+        message, accountReference, mail, sentAt, new Date(Date.parse(sentAt) + 14 * 86400000).toISOString(),offerRequestId,sealed,input.action==="staff-review"]);
       return { queued: true, requestId, duplicate: false };
     }));
   });
@@ -198,15 +276,19 @@ export function mountServiceContacts(app: Hono, db: Database, actor: (c: Context
     c.header("Cache-Control", "no-store");
     const item = await requestByHash(hash);
     if (!body.response) return c.json({ provider: item.provider, intent: item.intent, currency: item.currency,
-      request: item.message, reference: item.account_reference, answered: Boolean(item.answered_at), acceptance:Boolean(item.offer_request_id) });
+      request: item.message, reference: item.account_reference, answered: Boolean(item.answered_at), acceptance:Boolean(item.offer_request_id),staffReview:item.staff_review,
+      address:item.sealed_service_address&&!item.answered_at?serviceAddress.parse(JSON.parse(openProviderSecret(item.sealed_service_address,addressContext(item.id)))):null });
     return c.json(await db.tx(async () => {
       await lockHousehold(db, item.household_id);
       const current = await requestByHash(hash);
       if (current.answered_at) throw new ApiError(409, "A response was already recorded.");
       const response = body.response!;
-      const expected=current.offer_request_id ? "applied" : current.intent==="cancel" ? "canceled" : "offer";
+      const expected=current.staff_review?"staff-plan":current.offer_request_id ? "applied" : current.intent==="cancel" ? "canceled" : "offer";
       if (response.outcome!=="cannot-help" && response.outcome!==expected) {
         throw new ApiError(400, "Choose an outcome for this request type.");
+      }
+      if(response.outcome==="offer"&&Boolean(current.sealed_service_address)!==Boolean(response.addressVerified)) {
+        throw new ApiError(400,"Confirm service availability at the supplied address before sending an offer.");
       }
       const today = localDate("America/Chicago");
       if (response.outcome === "offer" && (response.quote.expires < today || response.quote.expires > addDays(today, 366))) {

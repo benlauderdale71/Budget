@@ -3,7 +3,8 @@ import { parseAmount, todayISO } from "../format.js";
 import { Field, ErrorNote, Notice } from "../ui.js";
 
 type Request = { provider: string; currency: string; intent: "cancel" | "negotiate" | "switch";
-  reference: string; request: string; answered: boolean; acceptance: boolean };
+  reference: string; request: string; answered: boolean; acceptance: boolean;staffReview:boolean;
+  address:{street:string;city:string;region:string;zip:string}|null };
 
 async function post(token: string, response?: object) {
   const result = await fetch("/api/public/service-reply", { method: "POST", credentials: "omit", cache: "no-store",
@@ -24,7 +25,7 @@ export function ServiceReply() {
     setBusy(true); setError("");
     try {
       const result = await post(token, response);
-      if (response) setRequest((old) => old && { ...old, answered: true });
+      if (response) setRequest((old) => old && { ...old, answered: true, address:null });
       else setRequest(result as Request);
     } catch (caught) { setError(caught instanceof Error ? caught.message : "Could not open the request."); }
     finally { setBusy(false); }
@@ -39,6 +40,7 @@ export function ServiceReply() {
       <h2>{request.provider}</h2>
       <p className="prewrap">{request.request}</p>
       {request.reference && <p>Customer-provided reference {request.reference}</p>}
+      {request.address&&<p>Service address {request.address.street}, {request.address.city}, {request.address.region} {request.address.zip}</p>}
       <form onSubmit={(event) => {
         event.preventDefault();
         const data = new FormData(event.currentTarget);
@@ -47,16 +49,17 @@ export function ServiceReply() {
           if (decision === "canceled" || decision === "applied") void send({ outcome: decision, evidence, effectiveDate: data.get("effective") });
           if (decision === "offer") {
             const amount = (name: string) => parseAmount(String(data.get(name) || "0"), request.currency);
-            void send({ outcome: decision, evidence, quote: { provider: data.get("plan"), link: data.get("link") || "", available: data.get("available") === "on",
+            void send({ outcome: decision, evidence, addressVerified:request.address?(data.get("addressVerified")==="on"):undefined,
+              quote: { provider: data.get("plan"), link: data.get("link") || "", available: data.get("available") === "on",
               monthlyMinor: amount("monthly"), introductoryMinor: amount("intro"), introductoryMonths: Number(data.get("months")),
               upfrontMinor: amount("upfront"), exitMinor: amount("exit"), expires: data.get("expiry") } });
           }
-          if (decision === "cannot-help") void send({ outcome: decision, evidence });
+          if (decision === "cannot-help" || decision === "staff-plan") void send({ outcome: decision, evidence });
         } catch (caught) { setError(caught instanceof Error ? caught.message : "Review the offer amounts."); }
       }}>
         <Field label="Response"><select value={decision} onChange={(event) => setDecision(event.target.value)} required>
           <option value="">Choose a response</option>
-          {request.acceptance ? <option value="applied">Offer applied as quoted</option> : request.intent === "cancel"
+          {request.staffReview?<option value="staff-plan">Provide a negotiation plan</option>:request.acceptance ? <option value="applied">Offer applied as quoted</option> : request.intent === "cancel"
             ? <option value="canceled">Cancellation confirmed</option> : <option value="offer">Make an available offer</option>}
           <option value="cannot-help">Unable to fulfill the request</option>
         </select></Field>
@@ -71,6 +74,7 @@ export function ServiceReply() {
           <Field label="Offer expiry"><input name="expiry" type="date" min={todayISO()} required /></Field>
           <Field label="Official plan URL"><input name="link" type="url" maxLength={1500} /></Field>
           <label><input name="available" type="checkbox" required /> This offer is available to the customer under the stated terms.</label>
+          {request.address&&<label><input name="addressVerified" type="checkbox" required /> I checked availability at the supplied address.</label>}
         </div>}
         {decision && <Field label="Confirmation reference or terms"><textarea name="evidence" maxLength={400} required /></Field>}
         <button type="submit" className="btn" disabled={!decision || busy}>Send response to customer</button>
