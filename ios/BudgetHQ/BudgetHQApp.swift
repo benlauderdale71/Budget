@@ -8,6 +8,7 @@ import WidgetKit
 @main
 struct BudgetHQApp: App {
     @StateObject private var model = AppModel()
+    @Environment(\.scenePhase) private var phase
 
     var body: some Scene {
         WindowGroup {
@@ -34,7 +35,7 @@ struct BudgetHQApp: App {
                             }
                         }
                         Section("Tools") {
-                            NavigationLink("Apple Wallet") { WalletReview() }
+                            NavigationLink("Apple Wallet") { WalletReview().environmentObject(model).id(model.household) }
                             Link("Open the full web app", destination: AppModel.origin)
                             Toggle("Hide private details", isOn: $model.privacy)
                             Button("Sign out", role: .destructive) { Task { await model.signOut() } }
@@ -48,6 +49,11 @@ struct BudgetHQApp: App {
                 .task { if model.signedIn { await model.refreshHouseholds() } }
                 .task(id: model.household) { await model.refreshDashboard() }
                 .refreshable { await model.refreshDashboard() }
+                .onChange(of: phase) { _, current in
+                    if current == .active {
+                        Task { await model.refreshDashboard() }
+                    }
+                }
                 .onChange(of: model.privacy) { _, _ in model.updateWidget() }
             }
         }
@@ -57,10 +63,38 @@ struct BudgetHQApp: App {
 struct Home: Decodable, Identifiable { let id: String; let name: String }
 struct Dashboard: Decodable {
     struct Activity: Decodable, Identifiable { let id: String; let payee: String; let date: String }
-    struct Account: Decodable { let id: String }
+    struct Account: Decodable, Identifiable {
+        let id: String
+        let name: String
+        let spaceId: String
+        let currency: String
+        let archived: Bool
+    }
+    let spaceId: String
     let accounts: [Account]
     let recent: [Activity]
     let reviewCount: Int
+}
+
+struct WalletImportPreview: Decodable {
+    struct Row: Decodable, Identifiable {
+        var id: Int { rowNumber }
+        let rowNumber: Int
+        let payee: String?
+        let date: String?
+        let amountMinor: Int?
+        let currency: String?
+        let errors: [String]
+        let duplicate: Bool
+        let possibleMatch: Bool
+    }
+    struct Group: Decodable {
+        let rowNumbers: [Int]
+        let requiresTransferReview: Bool?
+    }
+    let batchId: String
+    let rows: [Row]
+    let groups: [Group]
 }
 
 private enum Keychain {
@@ -108,7 +142,14 @@ private final class FixedOrigin: NSObject, URLSessionTaskDelegate {
 @MainActor
 final class AppModel: NSObject, ObservableObject, ASWebAuthenticationPresentationContextProviding {
     static let origin = URL(string: "https://budgethqpro.com")!
-    @Published var household = ""
+    @Published var household = "" {
+        didSet {
+            if oldValue != household {
+                dashboard = nil
+                updateWidget()
+            }
+        }
+    }
     @Published var privacy = true
     @Published private(set) var households: [Home] = []
     @Published private(set) var dashboard: Dashboard?
@@ -116,6 +157,7 @@ final class AppModel: NSObject, ObservableObject, ASWebAuthenticationPresentatio
     @Published private(set) var connecting = false
     @Published private(set) var error: String?
     private var auth: ASWebAuthenticationSession?
+    private var dashboardRequest = UUID()
     private var token = Keychain.read()
     private let api = URLSession(configuration:.ephemeral,delegate:FixedOrigin(),delegateQueue:nil)
 
@@ -173,26 +215,47 @@ final class AppModel: NSObject, ObservableObject, ASWebAuthenticationPresentatio
     func refreshDashboard() async {
         guard let active = token, let home = UUID(uuidString:household) else { dashboard = nil; updateWidget(); return }
         let selected = household
-        dashboard = nil
-        updateWidget()
+        let requestId = UUID()
+        dashboardRequest = requestId
         do {
             let response: Dashboard = try await request("api/households/\(home.uuidString.lowercased())/dashboard", token:active)
-            guard token == active && household == selected else { return }
+            guard token == active && household == selected && dashboardRequest == requestId && !Task.isCancelled else { return }
+            error = nil
             dashboard = response
             updateWidget()
-        } catch { if !Task.isCancelled { report(error) } }
+        } catch {
+            if token == active && household == selected && dashboardRequest == requestId && !Task.isCancelled { report(error) }
+        }
     }
     func updateWidget() {
         let value = privacy ? nil : dashboard.map { WidgetSnapshot(date:.now,accountCount:$0.accounts.count,reviews:$0.reviewCount) }
         WidgetSnapshot.save(value)
         WidgetCenter.shared.reloadTimelines(ofKind:"BudgetOverview")
     }
+    func previewWallet(_ csv: String, accountId: String, householdId: String) async throws -> WalletImportPreview {
+        guard let active = token, let uuid = UUID(uuidString: householdId), household == householdId,
+              let dashboard, dashboard.accounts.contains(where: { $0.id == accountId && $0.spaceId == dashboard.spaceId && !$0.archived })
+        else { throw AppError.unavailable }
+        return try await request("api/households/\(uuid.uuidString.lowercased())/import/preview", json: [
+            "spaceId": dashboard.spaceId, "accountId": accountId, "format": "csv", "text": csv,
+        ], token: active)
+    }
+    func confirmWallet(_ batchId: String, accountId: String, householdId: String, rowNumbers: [Int]) async throws -> String {
+        guard let active = token, household == householdId, let home = UUID(uuidString: householdId),
+              let batch = UUID(uuidString: batchId) else { throw AppError.unavailable }
+        struct Selection: Encodable { let accountId: String; let rowNumbers: [Int] }
+        struct Result: Decodable { let note: String }
+        let result: Result = try await request("api/households/\(home.uuidString.lowercased())/import/\(batch.uuidString.lowercased())/commit",
+            json: Selection(accountId: accountId, rowNumbers: rowNumbers), token: active)
+        if token == active && household == householdId { await refreshDashboard() }
+        return result.note
+    }
     func signOut() async {
         let active = token
         clear()
         if let active {
             struct Reply: Decodable { let ok: Bool }
-            let _: Reply? = try? await request("api/auth/logout",json:[:],token:active)
+            let _: Reply? = try? await request("api/auth/logout",json:[String:String](),token:active)
         }
     }
     private func clear() {
@@ -204,7 +267,7 @@ final class AppModel: NSObject, ObservableObject, ASWebAuthenticationPresentatio
         if (failure as? AppError) == .expired { clear() }
         error = failure.localizedDescription
     }
-    private func request<T: Decodable>(_ path: String, json: [String:String]? = nil, token: String? = nil) async throws -> T {
+    private func request<T: Decodable>(_ path: String, json: (any Encodable)? = nil, token: String? = nil) async throws -> T {
         var request = URLRequest(url:Self.origin.appendingPathComponent(path))
         request.timeoutInterval = 20
         request.setValue("application/json",forHTTPHeaderField:"Accept")

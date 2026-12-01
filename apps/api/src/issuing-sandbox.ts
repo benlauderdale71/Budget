@@ -6,10 +6,24 @@ import type { Database } from "./db.js";
 import { ApiError,canWrite,loadSpace,lockHousehold,type Actor } from "./finance.js";
 import { validStripeSignature } from "./invoice-stripe.js";
 
-const authorization = z.object({id:z.string().regex(/^iauth_[A-Za-z0-9]{1,100}$/),object:z.literal("issuing_authorization"),
-  card:z.object({id:z.string().regex(/^ic_[A-Za-z0-9]{1,100}$/)}),
+const authorizationId = z.string().regex(/^iauth_[A-Za-z0-9]{1,100}$/);
+const cardId = z.string().regex(/^ic_[A-Za-z0-9]{1,100}$/);
+const authorization = z.object({id:authorizationId,object:z.literal("issuing_authorization"),
+  card:z.object({id:cardId}),
   pending_request:z.object({amount:z.number().int().positive().max(1e9),currency:z.literal("usd"),merchant_currency:z.literal("usd")})});
-const rule = z.object({card:z.string().regex(/^ic_[A-Za-z0-9]{1,100}$/),label:z.string().min(1).max(80),household:z.string().uuid(),
+const issuerCard = z.union([cardId,z.object({id:cardId}).transform((card)=>card.id)]);
+const lifecycle = z.discriminatedUnion("type", [
+  z.object({type:z.enum(["issuing_authorization.created","issuing_authorization.updated"]),data:z.object({object:z.object({
+    id:authorizationId,object:z.literal("issuing_authorization"),card:issuerCard,currency:z.literal("usd"),
+    status:z.enum(["pending","closed","reversed","expired"]),approved:z.boolean(),amount:z.number().int().min(0).max(1e9),
+  })})}),
+  z.object({type:z.literal("issuing_transaction.created"),data:z.object({object:z.object({
+    id:z.string().regex(/^ipi_[A-Za-z0-9]{1,100}$/),object:z.literal("issuing.transaction"),card:issuerCard,currency:z.literal("usd"),
+    authorization:authorizationId,type:z.enum(["capture","refund"]),amount:z.number().int().min(-1e9).max(1e9),
+  })})}),
+]);
+const testEvent = z.object({livemode:z.literal(false),created:z.number().int().positive().max(4102444800)});
+const rule = z.object({card:cardId,label:z.string().min(1).max(80),household:z.string().uuid(),
   space:z.string().uuid(),owner:z.string().uuid(),bucket:z.string().uuid(),maxMinor:z.number().int().positive().max(1e6)});
 function settings() {
   const secret=process.env.BUDGETCENTS_STRIPE_ISSUING_TEST_SECRET;
@@ -21,6 +35,41 @@ function settings() {
   } catch { return null; }
 }
 
+const amounts = `LEFT JOIN issuer_authorization_states s ON s.authorization_id=r.authorization_id
+  LEFT JOIN LATERAL (SELECT sum(amount_minor) FILTER (WHERE kind='capture') AS captured,
+    sum(amount_minor) FILTER (WHERE kind='refund') AS refunded
+    FROM issuer_test_transactions WHERE authorization_id=r.authorization_id) t ON true`;
+const netCaptured = `GREATEST(COALESCE(t.captured,0)-COALESCE(t.refunded,0),0)`;
+
+async function applyLifecycle(db:Database, rules:z.infer<typeof rule>[], event:unknown) {
+  const envelope=testEvent.safeParse(event), parsed=lifecycle.safeParse(event);
+  if(!envelope.success || !parsed.success) return;
+  const object=parsed.data.data.object;
+  const policy=rules.find((item)=>item.card===object.card);
+  if(!policy) return;
+  await db.tx(async()=>{
+    await lockHousehold(db,policy.household);
+    const id=object.object==="issuing.transaction" ? object.authorization : object.id;
+    const [review]=await db.query(`SELECT authorization_id FROM issuer_authorization_reviews
+      WHERE authorization_id=$1 AND card_key=$2 AND household_id=$3 AND space_id=$4 AND user_id=$5 AND bucket_id=$6`,
+    [id,policy.card,policy.household,policy.space,policy.owner,policy.bucket]);
+    if(!review) return;
+    if(object.object==="issuing.transaction") {
+      if(object.type==="capture" ? object.amount>=0 : object.amount<=0) return;
+      await db.query(`INSERT INTO issuer_test_transactions(transaction_id,authorization_id,kind,amount_minor)
+        VALUES($1,$2,$3,$4) ON CONFLICT(transaction_id) DO NOTHING`,[object.id,id,object.type,Math.abs(object.amount)]);
+      return;
+    }
+    await db.query(`INSERT INTO issuer_authorization_states(authorization_id,status,provider_approved,remaining_minor,event_time)
+      VALUES($1,$2,$3,$4,$5) ON CONFLICT(authorization_id) DO UPDATE SET status=excluded.status,
+      provider_approved=excluded.provider_approved,remaining_minor=excluded.remaining_minor,event_time=excluded.event_time
+      WHERE (issuer_authorization_states.status='pending' OR excluded.status<>'pending') AND
+        (excluded.event_time>issuer_authorization_states.event_time OR (excluded.event_time=issuer_authorization_states.event_time
+          AND issuer_authorization_states.status='pending' AND excluded.status<>'pending'))`,
+    [id,object.status,object.approved,object.amount,envelope.data.created]);
+  });
+}
+
 export function mountIssuingSandbox(app:Hono,db:Database,actor:(c:Context)=>Promise<Actor>) {
   const hook="/api/webhooks/issuing-sandbox";
   app.post(hook,bodyLimit({maxSize:50000}),async(c)=>{
@@ -29,6 +78,10 @@ export function mountIssuingSandbox(app:Hono,db:Database,actor:(c:Context)=>Prom
     c.header("Stripe-Version","2025-03-31.basil");
     let event: unknown;
     try { event=JSON.parse(raw); } catch { return c.json({approved:false}); }
+    if(lifecycle.safeParse(event).success) {
+      await applyLifecycle(db,cfg.rules,event);
+      return c.json({received:true});
+    }
     const parsed=z.object({type:z.literal("issuing_authorization.request"),livemode:z.literal(false),data:z.object({object:authorization})}).safeParse(event);
     if(!parsed.success) return c.json({approved:false});
     const auth=parsed.data.data.object, policy=cfg.rules.find((item)=>item.card===auth.card.id);
@@ -53,8 +106,13 @@ export function mountIssuingSandbox(app:Hono,db:Database,actor:(c:Context)=>Prom
         } catch (error) {if(!(error instanceof ApiError)) throw error;}
       }
       const cutoff=new Date(Date.now()-24*3600000).toISOString();
-      const [holds]=await db.query<{held_minor:number}>(`SELECT COALESCE(sum(amount_minor),0) AS held_minor FROM issuer_authorization_reviews
-        WHERE household_id=$1 AND space_id=$2 AND bucket_id=$3 AND approved=true AND created_at>=$4`,[policy.household,policy.space,policy.bucket,cutoff]);
+      const [holds]=await db.query<{held_minor:number}>(`SELECT COALESCE(sum(
+        ${netCaptured} + CASE
+          WHEN s.status='pending' AND s.provider_approved THEN s.remaining_minor
+          WHEN s.status='closed' AND s.provider_approved AND t.captured IS NULL THEN r.amount_minor
+          WHEN s.status IS NULL AND r.approved AND r.created_at>=$4 THEN GREATEST(r.amount_minor-COALESCE(t.captured,0),0)
+          ELSE 0 END),0) AS held_minor FROM issuer_authorization_reviews r ${amounts}
+        WHERE r.household_id=$1 AND r.space_id=$2 AND r.bucket_id=$3`,[policy.household,policy.space,policy.bucket,cutoff]);
       const amount=auth.pending_request.amount;
       const within=Date.now()-start<1400;
       const approved=within && amount<=policy.maxMinor && amount<=available-(holds?.held_minor ?? 0);
@@ -71,8 +129,10 @@ export function mountIssuingSandbox(app:Hono,db:Database,actor:(c:Context)=>Prom
     c.header("Cache-Control","no-store");
     const cfg=settings();
     const cards=cfg?.rules.filter((item)=>item.owner===me.id&&item.household===hid&&item.space===state.spaceId) ?? [];
-    const decisions=await db.query(`SELECT authorization_id,amount_minor,approved,reason,created_at FROM issuer_authorization_reviews
-      WHERE household_id=$1 AND space_id=$2 AND user_id=$3 ORDER BY created_at DESC LIMIT 75`,[hid,state.spaceId,me.id]);
+    const decisions=await db.query(`SELECT r.authorization_id,r.amount_minor,r.approved,r.reason,r.created_at,
+      s.status AS network_status,s.provider_approved,COALESCE(t.captured,0) AS captured_minor,COALESCE(t.refunded,0) AS refunded_minor
+      FROM issuer_authorization_reviews r ${amounts}
+      WHERE r.household_id=$1 AND r.space_id=$2 AND r.user_id=$3 ORDER BY r.created_at DESC LIMIT 75`,[hid,state.spaceId,me.id]);
     return c.json({cards:cards.map(({label,maxMinor})=>({label,maxMinor})),decisions});
   });
 }

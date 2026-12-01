@@ -1367,6 +1367,9 @@ CREATE TABLE IF NOT EXISTS service_contact_requests (
   response_json text,
   UNIQUE(case_id,operation_id)
 );
+ALTER TABLE service_contact_requests ADD COLUMN IF NOT EXISTS offer_request_id text;
+CREATE UNIQUE INDEX IF NOT EXISTS service_contact_offer_acceptance ON service_contact_requests(offer_request_id)
+  WHERE offer_request_id IS NOT NULL AND canceled_at IS NULL;
 CREATE TABLE IF NOT EXISTS legal_document_cases (
   id text PRIMARY KEY,
   household_id text NOT NULL REFERENCES households(id) ON DELETE CASCADE,
@@ -1384,6 +1387,7 @@ CREATE TABLE IF NOT EXISTS legal_document_cases (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS legal_one_return_per_authority ON legal_document_cases(household_id,space_id,owner_user_id,jurisdiction,tax_year)
   WHERE kind='tax';
+ALTER TABLE legal_document_cases ADD COLUMN IF NOT EXISTS sealed_checklist text;
 CREATE TABLE IF NOT EXISTS legal_document_revisions (
   case_id text NOT NULL REFERENCES legal_document_cases(id) ON DELETE CASCADE,
   revision integer NOT NULL,
@@ -1468,6 +1472,29 @@ CREATE TABLE IF NOT EXISTS issuer_authorization_reviews (
   created_at text NOT NULL
 );
 CREATE INDEX IF NOT EXISTS issuer_authorization_envelope ON issuer_authorization_reviews(household_id,space_id,bucket_id,created_at);
+CREATE TABLE IF NOT EXISTS issuer_authorization_states (
+  authorization_id text PRIMARY KEY REFERENCES issuer_authorization_reviews(authorization_id) ON DELETE CASCADE,
+  status text NOT NULL,
+  provider_approved boolean NOT NULL,
+  remaining_minor bigint NOT NULL,
+  event_time bigint NOT NULL
+);
+CREATE TABLE IF NOT EXISTS issuer_test_transactions (
+  transaction_id text PRIMARY KEY,
+  authorization_id text NOT NULL REFERENCES issuer_authorization_reviews(authorization_id) ON DELETE CASCADE,
+  kind text NOT NULL CHECK(kind IN ('capture','refund')),
+  amount_minor bigint NOT NULL
+);
+CREATE INDEX IF NOT EXISTS issuer_test_transactions_authorization ON issuer_test_transactions(authorization_id);
+CREATE TABLE IF NOT EXISTS credit_review_schedules (
+  user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  household_id text NOT NULL REFERENCES households(id) ON DELETE CASCADE,
+  space_id text NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+  bureau text NOT NULL,
+  first_due text NOT NULL,
+  interval_days integer NOT NULL CHECK(interval_days BETWEEN 7 AND 366),
+  PRIMARY KEY(user_id,household_id,space_id,bureau)
+);
 CREATE TABLE IF NOT EXISTS external_bank_payment_events (
   id text PRIMARY KEY,
   payment_id text NOT NULL REFERENCES external_bank_payments(id) ON DELETE CASCADE,

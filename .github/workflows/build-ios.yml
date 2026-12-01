@@ -1,0 +1,40 @@
+name: Build iOS and widgets
+
+on:
+  pull_request:
+    paths:
+      - 'ios/**'
+      - '.github/workflows/build-ios.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - scheme: BudgetHQ
+            configuration: Release
+          - scheme: BudgetHQ-FinanceKit
+            configuration: FinanceKit
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Generate the Xcode project
+        working-directory: ios
+        run: |
+          brew install xcodegen
+          xcodegen generate
+      - name: Build the app and widget without signing
+        env:
+          SCHEME: ${{ matrix.scheme }}
+          CONFIGURATION: ${{ matrix.configuration }}
+        run: |
+          xcodebuild -project ios/BudgetHQ.xcodeproj -scheme "$SCHEME" -configuration "$CONFIGURATION" \
+            -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO build

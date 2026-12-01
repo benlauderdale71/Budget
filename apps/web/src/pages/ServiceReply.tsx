@@ -3,7 +3,7 @@ import { parseAmount, todayISO } from "../format.js";
 import { Field, ErrorNote, Notice } from "../ui.js";
 
 type Request = { provider: string; currency: string; intent: "cancel" | "negotiate" | "switch";
-  reference: string; request: string; answered: boolean };
+  reference: string; request: string; answered: boolean; acceptance: boolean };
 
 async function post(token: string, response?: object) {
   const result = await fetch("/api/public/service-reply", { method: "POST", credentials: "omit", cache: "no-store",
@@ -44,7 +44,7 @@ export function ServiceReply() {
         const data = new FormData(event.currentTarget);
         const evidence = String(data.get("evidence") ?? "");
         try {
-          if (decision === "canceled") void send({ outcome: decision, evidence, effectiveDate: data.get("effective") });
+          if (decision === "canceled" || decision === "applied") void send({ outcome: decision, evidence, effectiveDate: data.get("effective") });
           if (decision === "offer") {
             const amount = (name: string) => parseAmount(String(data.get(name) || "0"), request.currency);
             void send({ outcome: decision, evidence, quote: { provider: data.get("plan"), link: data.get("link") || "", available: data.get("available") === "on",
@@ -56,10 +56,11 @@ export function ServiceReply() {
       }}>
         <Field label="Response"><select value={decision} onChange={(event) => setDecision(event.target.value)} required>
           <option value="">Choose a response</option>
-          {request.intent === "cancel" ? <option value="canceled">Cancellation confirmed</option> : <option value="offer">Make an available offer</option>}
+          {request.acceptance ? <option value="applied">Offer applied as quoted</option> : request.intent === "cancel"
+            ? <option value="canceled">Cancellation confirmed</option> : <option value="offer">Make an available offer</option>}
           <option value="cannot-help">Unable to fulfill the request</option>
         </select></Field>
-        {decision === "canceled" && <Field label="Effective date"><input name="effective" type="date" required /></Field>}
+        {(decision === "canceled" || decision === "applied") && <Field label="Effective date"><input name="effective" type="date" required /></Field>}
         {decision === "offer" && <div className="workspace-grid">
           <Field label="Provider and plan"><input name="plan" maxLength={150} required /></Field>
           <Field label={"Regular monthly price (" + request.currency + ")"}><input name="monthly" inputMode="decimal" required /></Field>

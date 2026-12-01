@@ -1617,6 +1617,7 @@ export function createApp(db: Database) {
   }
   app.get("/api/households/:hid/backup",async c=>{
     const me=await actor(c),member=await requireMember(db,me.id,c.req.param("hid"));
+    c.header("Cache-Control","no-store");
     const rows=await db.tx(()=>backupFor(me,member));
     return c.json({version:3,exportedAt:nowIso(),householdId:member.householdId,currency:member.currency,...rows,
       note:"Includes statement evidence, catch-up terms, merchant corrections and visible inventory with accessible files and values. Private records you cannot access are omitted."});
@@ -1626,6 +1627,7 @@ export function createApp(db: Database) {
     const me = await actor(c);
     const member = await requireMember(db, me.id, c.req.param("hid"));
     assertAdmin(member);
+    c.header("Cache-Control","no-store");
     const body = z.object({ mode: z.enum(["preview", "add-missing"]), backup: z.unknown() }).parse(await c.req.json());
     return await db.tx(async()=>{
     if(body.mode==="add-missing")await lockHousehold(db,member.householdId);

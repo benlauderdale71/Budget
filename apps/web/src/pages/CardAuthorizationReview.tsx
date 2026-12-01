@@ -8,18 +8,22 @@ export function CardAuthorizationReview() {
   const hidden=Boolean(s.offline||s.user?.privacyMode);
   const path=scoped(s.householdId,"/issuing-sandbox",s.spaceId);
   const state=useLoad(()=>hidden?Promise.resolve(undefined):api<{cards:{label:string;maxMinor:number}[];
-    decisions:{authorization_id:string;amount_minor:number;approved:boolean;reason:string;created_at:string}[]}>(path,{cache:"no-store"}),[path,tick,hidden]);
+    decisions:{authorization_id:string;amount_minor:number;approved:boolean;reason:string;created_at:string;
+      network_status:string|null;provider_approved:boolean|null;captured_minor:number;refunded_minor:number}[]}>(path,{cache:"no-store"}),[path,tick,hidden]);
   return <Page title="Envelope card testing" lede="Review test authorization decisions against assigned budget envelopes.">
     {hidden&&<Notice>Go online and show amounts to review test card activity.</Notice>}
     {state.error&&<ErrorNote message={state.error}/>}
     {!hidden&&state.data&&<section className="card">
-      <p>Stripe Issuing sandbox. Authorization decisions apply to enrolled test cards in USD.</p>
+      <p>Stripe Issuing sandbox. See authorization decisions, issuer updates, captures and refunds for enrolled USD test cards.</p>
       {state.data.cards.map((card,index)=><p key={index}>{card.label} · per-authorization cap <Money currency="USD" minor={card.maxMinor}/></p>)}
       {!state.data.cards.length&&<Notice>An enrolled Stripe Issuing test card is required.</Notice>}
       <button type="button" className="btn-secondary" onClick={()=>refresh((n)=>n+1)}>Refresh test authorizations</button>
       <ul className="workspace-list">{state.data.decisions.map((row)=><li key={row.authorization_id}>
         <strong>{row.approved?"Approved":"Declined"} · <Money currency="USD" minor={row.amount_minor}/></strong>
         <span>{new Date(row.created_at).toLocaleString()} · {row.reason}</span>
+        {row.network_status&&<span>Issuer status {row.network_status}{row.provider_approved===false?" (declined)":""}</span>}
+        {Number(row.captured_minor)>0&&<span>Captured <Money currency="USD" minor={Number(row.captured_minor)}/></span>}
+        {Number(row.refunded_minor)>0&&<span>Refunded <Money currency="USD" minor={Number(row.refunded_minor)}/></span>}
       </li>)}</ul>
     </section>}
   </Page>;

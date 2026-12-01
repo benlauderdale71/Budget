@@ -22,11 +22,30 @@ const feedback = z.discriminatedUnion("outcome", [
   z.object({ outcome: z.literal("cannot-help"), evidence: z.string().trim().min(1).max(400) }),
   z.object({ outcome: z.literal("canceled"), effectiveDate: date, evidence: z.string().trim().min(1).max(400) }),
   z.object({ outcome: z.literal("offer"), quote, evidence: z.string().trim().min(1).max(400) }),
+  z.object({ outcome: z.literal("applied"), effectiveDate: date, evidence: z.string().trim().min(1).max(400) }),
 ]);
+
+const serviceTypes = ["internet", "mobile", "tv", "home-security"] as const;
+const catalogEntry = quote.omit({available:true,exitMinor:true}).extend({
+  id: z.string().uuid(), link: z.string().min(1).max(1500).refine(serviceContactUrl),
+  service: z.enum(serviceTypes), currency: z.literal("USD"), checkedOn: date,
+  zipCodes: z.array(z.string().regex(/^\d{5}$/)).min(1).max(500),
+  terms: z.string().trim().min(1).max(500),
+});
+
+function serviceCatalog() {
+  const raw=process.env.BUDGETCENTS_SERVICE_CATALOG;
+  if(!raw) return null;
+  try {
+    const entries=z.array(catalogEntry).max(300).parse(JSON.parse(raw));
+    return new Set(entries.map((entry)=>entry.id)).size===entries.length ? entries : null;
+  } catch { return null; }
+}
 
 type Contact = { id: string; case_id: string; household_id: string; space_id: string; owner_user_id: string; provider: string;
   intent: ServiceSavings["intent"]; currency: string; message: string; account_reference: string; sent_at: string; expires_at: string;
-  canceled_at: string | null; answered_at: string | null; response_json: string | null; status: string; member_role: string | null };
+  canceled_at: string | null; answered_at: string | null; response_json: string | null; status: string; member_role: string | null;
+  recipient: string; offer_request_id: string | null };
 
 const standard = {
   cancel: "Please cancel the service associated with this request. Confirm the effective date and provide a confirmation reference.",
@@ -43,6 +62,22 @@ function appOrigin() {
 }
 
 export function mountServiceContacts(app: Hono, db: Database, actor: (c: Context) => Promise<Actor>, limit: (key: string, max: number) => void) {
+  const discovery = "/api/households/:hid/service-catalog";
+  app.post(discovery, bodyLimit({maxSize:512}), async (c) => {
+    const me=await actor(c);
+    if(me.privacyMode) throw new ApiError(403,"Show amounts to search provider offers.");
+    const loaded=await loadSpace(db,me,c.req.param("hid"),c.req.query("spaceId"));
+    limit(`service-catalog:${me.id}`,30);
+    c.header("Cache-Control","no-store");
+    const input=z.object({zip:z.string().trim().regex(/^\d{5}$/),service:z.enum(serviceTypes)}).parse(await c.req.json());
+    const catalog=serviceCatalog();
+    const today=localDate(loaded.member.timeZone);
+    const offers=(catalog??[]).filter((item)=>item.service===input.service && item.currency===loaded.member.currency &&
+      item.expires>=today && item.checkedOn<=today && item.checkedOn>=addDays(today,-30) && item.zipCodes.includes(input.zip));
+    return c.json({configured: catalog!==null && loaded.member.currency==="USD", offers:offers.map(({id,provider,link,monthlyMinor,
+      introductoryMinor,introductoryMonths,upfrontMinor,expires,checkedOn,terms})=>({key:id,provider,link,monthlyMinor,
+      introductoryMinor,introductoryMonths,upfrontMinor,exitMinor:0,expires,checkedOn,terms}))});
+  });
   app.use(own, bodyLimit({ maxSize: 5500 }));
   app.use(publicPath, bodyLimit({ maxSize: 5500 }));
   async function owned(c: Context) {
@@ -60,8 +95,8 @@ export function mountServiceContacts(app: Hono, db: Database, actor: (c: Context
   app.get(own, async (c) => {
     const { row } = await owned(c);
     const history = await db.query<{ id: string; provider: string; recipient: string; sent_at: string; expires_at: string; canceled_at: string | null;
-      answered_at: string | null; response_json: string | null; transport_status: string }>(`SELECT s.id,s.provider,s.recipient,s.sent_at,s.expires_at,
-      s.canceled_at,s.answered_at,s.response_json,o.transport_status FROM service_contact_requests s JOIN outbox o ON o.id=s.mail_id
+      answered_at: string | null; response_json: string | null; transport_status: string; offer_request_id: string | null }>(`SELECT s.id,s.provider,s.recipient,s.sent_at,s.expires_at,
+      s.canceled_at,s.answered_at,s.response_json,s.offer_request_id,o.transport_status FROM service_contact_requests s JOIN outbox o ON o.id=s.mail_id
       WHERE s.case_id=$1 ORDER BY sent_at DESC LIMIT 50`, [row.id]);
     return c.json({ configured: Boolean(appOrigin()) && mailConfigured(), history: history.map(({ response_json, ...item }) =>
       ({ ...item, response: response_json ? feedback.parse(JSON.parse(response_json)) : null })) });
@@ -73,6 +108,8 @@ export function mountServiceContacts(app: Hono, db: Database, actor: (c: Context
         provider: z.string().trim().min(1).max(150), accountReference: z.string().trim().max(80),
         note: z.string().trim().max(700), consent: z.literal(true) }),
       z.object({ action: z.literal("withdraw"), requestId: z.string().uuid() }),
+      z.object({ action: z.literal("accept-offer"), opId: z.string().uuid(), version: z.number().int().positive(),
+        requestId: z.string().uuid(), consent: z.literal(true) }),
     ]).parse(await c.req.json());
     const me = await actor(c), hid = c.req.param("hid")!;
     limit(`service-contacts:${me.id}`, 16);
@@ -95,8 +132,33 @@ export function mountServiceContacts(app: Hono, db: Database, actor: (c: Context
       }
       if (row.version !== input.version) throw new ApiError(409, "Save and reload the case before sending.");
       if (["confirmed", "declined"].includes(value.activity.at(-1)?.status ?? "")) throw new ApiError(409, "Open a new case for a finished request.");
-      if (value.intent !== "switch" && (!value.supportEmail || value.supportEmail.toLowerCase() !== input.recipient.toLowerCase() || value.provider !== input.provider)) {
+      if (input.action === "send" && value.intent !== "switch" && (!value.supportEmail || value.supportEmail.toLowerCase() !== input.recipient.toLowerCase() || value.provider !== input.provider)) {
         throw new ApiError(400, "Use the saved provider name and official support email in this case.");
+      }
+      let delivery: {recipient:string;provider:string;accountReference:string;message:string;offerRequestId:string|null};
+      if(input.action==="accept-offer") {
+        const [original]=await db.query<Contact>(`SELECT * FROM service_contact_requests WHERE id=$1 AND case_id=$2`,[input.requestId,row.id]);
+        const response=original?.response_json ? feedback.parse(JSON.parse(original.response_json)) : null;
+        const selected=value.offers.find((item)=>item.key===value.selectedOffer);
+        const today=localDate(loaded.member.timeZone);
+        if(!original || original.intent!==value.intent || original.currency!==value.currency || original.canceled_at ||
+          response?.outcome!=="offer" || response.quote.expires<today || selected?.key!==original.id ||
+          Object.entries(response.quote).some(([key,field])=>key!=="available" && selected[key as keyof typeof selected]!==field)) {
+          throw new ApiError(409,"Save and select the original provider offer with its exact terms before accepting.");
+        }
+        if((await db.query("SELECT 1 FROM service_contact_requests WHERE offer_request_id=$1 AND canceled_at IS NULL",[original.id])).length) {
+          throw new ApiError(409,"This offer already has an acceptance request.");
+        }
+        const terms=response.quote;
+        const formatter=new Intl.NumberFormat("en-US",{style:"currency",currency:value.currency,currencyDisplay:"code"});
+        const scale=10**(formatter.resolvedOptions().maximumFractionDigits ?? 2);
+        const price=(amount:number)=>formatter.format(amount/scale);
+        const promotion=terms.introductoryMonths ? `${price(terms.introductoryMinor)} per month for ${terms.introductoryMonths} months. ` : "";
+        delivery={recipient:original.recipient,provider:original.provider,accountReference:original.account_reference,offerRequestId:original.id,
+          message:`The customer authorizes applying the offer for ${terms.provider} by ${terms.expires} under the exact quoted terms. ${promotion}Regular rate ${price(terms.monthlyMinor)} per month. Upfront fees ${price(terms.upfrontMinor)}. Quoted exit costs ${price(terms.exitMinor)}. Terms: ${response.evidence}\n\nConfirm the effective date and reference after applying the offer, or report that it could not be applied.`};
+      } else {
+        delivery={recipient:input.recipient,provider:input.provider,accountReference:input.accountReference,offerRequestId:null,
+          message:[standard[value.intent],input.note].filter(Boolean).join("\n\n")};
       }
       const [verified] = await db.query("SELECT 1 FROM users WHERE id=$1 AND email_verified_at IS NOT NULL AND deleted_at IS NULL", [me.id]);
       if (!verified) throw new ApiError(403, "Verify your own email before contacting a provider.");
@@ -107,14 +169,14 @@ export function mountServiceContacts(app: Hono, db: Database, actor: (c: Context
         WHERE w.owner_user_id=$1 AND s.sent_at>=$2`, [me.id, new Date(Date.parse(sentAt) - 86400000).toISOString()]);
       if (count.count >= 12) throw new ApiError(429, "This account has reached its daily provider email limit.");
       const accessToken = randomBytes(32).toString("base64url"), requestId = id();
-      const message = [standard[value.intent], input.note].filter(Boolean).join("\n\n");
-      const body = [`Request for ${input.provider}`, message, input.accountReference ? `Account reference supplied by customer: ${input.accountReference}` : "",
+      const {recipient,provider,message,accountReference,offerRequestId}=delivery;
+      const body = [`Request for ${provider}`, message, accountReference ? `Account reference supplied by customer: ${accountReference}` : "",
         "Use this private link to respond within 14 days.", `${origin}/service-reply#${accessToken}`].filter(Boolean).join("\n\n");
-      const mail = await queueAccountMail(db, me.id, input.recipient, "Budget HQ Pro service request", body, sentAt);
-      await db.query(`INSERT INTO service_contact_requests(id,case_id,operation_id,operation_hash,token_hash,recipient,provider,intent,currency,message,account_reference,mail_id,sent_at,expires_at)
-        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`,
-      [requestId, row.id, input.opId, operationHash, sha256(accessToken), input.recipient, input.provider, value.intent, value.currency,
-        message, input.accountReference, mail, sentAt, new Date(Date.parse(sentAt) + 14 * 86400000).toISOString()]);
+      const mail = await queueAccountMail(db, me.id, recipient, "Budget HQ Pro service request", body, sentAt);
+      await db.query(`INSERT INTO service_contact_requests(id,case_id,operation_id,operation_hash,token_hash,recipient,provider,intent,currency,message,account_reference,mail_id,sent_at,expires_at,offer_request_id)
+        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)`,
+      [requestId, row.id, input.opId, operationHash, sha256(accessToken), recipient, provider, value.intent, value.currency,
+        message, accountReference, mail, sentAt, new Date(Date.parse(sentAt) + 14 * 86400000).toISOString(),offerRequestId]);
       return { queued: true, requestId, duplicate: false };
     }));
   });
@@ -136,20 +198,21 @@ export function mountServiceContacts(app: Hono, db: Database, actor: (c: Context
     c.header("Cache-Control", "no-store");
     const item = await requestByHash(hash);
     if (!body.response) return c.json({ provider: item.provider, intent: item.intent, currency: item.currency,
-      request: item.message, reference: item.account_reference, answered: Boolean(item.answered_at) });
+      request: item.message, reference: item.account_reference, answered: Boolean(item.answered_at), acceptance:Boolean(item.offer_request_id) });
     return c.json(await db.tx(async () => {
       await lockHousehold(db, item.household_id);
       const current = await requestByHash(hash);
       if (current.answered_at) throw new ApiError(409, "A response was already recorded.");
       const response = body.response!;
-      if ((current.intent === "cancel" && response.outcome === "offer") || (current.intent !== "cancel" && response.outcome === "canceled")) {
+      const expected=current.offer_request_id ? "applied" : current.intent==="cancel" ? "canceled" : "offer";
+      if (response.outcome!=="cannot-help" && response.outcome!==expected) {
         throw new ApiError(400, "Choose an outcome for this request type.");
       }
       const today = localDate("America/Chicago");
       if (response.outcome === "offer" && (response.quote.expires < today || response.quote.expires > addDays(today, 366))) {
         throw new ApiError(400, "Enter an offer expiry between today and one year from today.");
       }
-      if (response.outcome === "canceled" && (response.effectiveDate < current.sent_at.slice(0, 10) ||
+      if ((response.outcome === "canceled" || response.outcome === "applied") && (response.effectiveDate < current.sent_at.slice(0, 10) ||
         response.effectiveDate > addDays(today, 366))) throw new ApiError(400, "Enter a valid effective date for this request.");
       await db.query("UPDATE service_contact_requests SET response_json=$1,answered_at=$2 WHERE id=$3", [JSON.stringify(response), nowIso(), current.id]);
       return { answered: true };

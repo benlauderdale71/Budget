@@ -53,6 +53,8 @@ function ServiceCase({ value, change, record, dirty }: { value: ServiceSavings; 
     </section>
     {record && !session.offline && !session.user?.privacyMode && <ContactRequests key={record.id} record={record} value={value} change={change}
       dirty={dirty} finished={Boolean(finished)} />}
+    {value.intent === "switch" && value.currency === "USD" && !finished && !session.offline && !session.user?.privacyMode &&
+      <CatalogSearch value={value} change={change} />}
     {value.intent !== "cancel" && <section className="card"><h2>Compare service offers</h2>
       <Field label="Months to compare"><input type="number" min="1" max="60" value={value.horizonMonths} onChange={(event) => change({ ...value, horizonMonths: Math.min(60, Math.max(1, Number(event.target.value))) })} /></Field>
       <p>Current cost over this period <Money minor={base} {...amount} />.</p>
@@ -107,16 +109,52 @@ function ServiceCase({ value, change, record, dirty }: { value: ServiceSavings; 
   </>;
 }
 
-type ServiceResponse = { outcome: "canceled"; effectiveDate: string; evidence: string }
+function CatalogSearch({value,change}: {value:ServiceSavings;change:(next:ServiceSavings)=>void}) {
+  const session=useSession(), access=useAccess(), form=useFormError();
+  const path=scoped(session.householdId,"/service-catalog",session.spaceId);
+  const [busy,setBusy]=useState(false);
+  const [response,setResponse]=useState<{configured:boolean;offers:(ServiceOffer & {checkedOn:string;terms:string})[]}>();
+  const ranked=[...(response?.offers??[])].sort((a,b)=>serviceOfferCost(a,value.horizonMonths)-serviceOfferCost(b,value.horizonMonths));
+  return <section className="card"><h2>Find plans by ZIP code</h2>
+    <p>Search participating providers’ listed service areas. Confirm availability for your address and any plan requirements with the provider.</p>
+    {form.error&&<ErrorNote message={form.error}/>}
+    <form onSubmit={(event)=>form.run(event,async()=>{
+      const fields=new FormData(event.currentTarget);
+      setBusy(true);setResponse(undefined);
+      try {setResponse(await api(path,{method:"POST",cache:"no-store",body:JSON.stringify({zip:fields.get("zip"),service:fields.get("service")})},{queue:false}));}
+      finally {setBusy(false);}
+    })}>
+      <div className="workspace-grid">
+        <Field label="ZIP code"><input name="zip" required inputMode="numeric" autoComplete="postal-code" maxLength={5} pattern="[0-9]{5}" onChange={()=>setResponse(undefined)} disabled={busy} /></Field>
+        <Field label="Service"><select name="service" onChange={()=>setResponse(undefined)} disabled={busy}>
+          <option value="internet">Internet</option><option value="mobile">Mobile</option><option value="tv">TV</option><option value="home-security">Home security</option>
+        </select></Field>
+      </div>
+      <button className="btn-secondary" disabled={busy}>Search plans</button>
+    </form>
+    {response&&!response.offers.length&&<Notice>{response.configured?"No current plans were listed for that ZIP code and service.":"The provider catalog is unavailable."}</Notice>}
+    <ul className="workspace-list">{ranked.map(({checkedOn,terms,...offer})=><li key={offer.key}>
+      <strong>{offer.provider}</strong>
+      <span>{value.horizonMonths} month cost <Money minor={serviceOfferCost(offer,value.horizonMonths)} currency="USD" /> before any current provider exit fee</span>
+      <p>{terms} Last checked {checkedOn}. Offer expires {offer.expires}.</p>
+      <a href={offer.link} target="_blank" rel="noreferrer">Review with the provider</a>
+      {access.canWrite&&<button type="button" className="btn-secondary" disabled={value.offers.length>=20||value.offers.some((item)=>item.key===offer.key)}
+        onClick={()=>change({...value,offers:[...value.offers,offer]})}>Add to comparison</button>}
+    </li>)}</ul>
+  </section>;
+}
+
+type ServiceResponse = { outcome: "canceled" | "applied"; effectiveDate: string; evidence: string }
   | { outcome: "offer"; quote: Omit<ServiceOffer, "key">; evidence: string }
   | { outcome: "cannot-help"; evidence: string };
 type Delivery = { id: string; provider: string; recipient: string; sent_at: string; expires_at: string; canceled_at: string | null;
-  answered_at: string | null; response: ServiceResponse | null; transport_status: string };
+  answered_at: string | null; response: ServiceResponse | null; transport_status: string; offer_request_id: string | null };
 
 function ContactRequests({ record, value, change, dirty, finished }: { record: SavedWorkspace; value: ServiceSavings;
   change: (next: ServiceSavings) => void; dirty: boolean; finished: boolean }) {
   const session = useSession(), access = useAccess(), form = useFormError();
   const [busy, setBusy] = useState(false), [note, setNote] = useState("");
+  const [reviewing,setReviewing]=useState("");
   const operation = useRef<{ fingerprint: string; id: string }>(undefined);
   const path = scoped(session.householdId, `/service-contacts/${record.id}`, session.spaceId);
   const state = useLoad(() => api<{ configured: boolean; history: Delivery[] }>(path, { cache: "no-store" }), [path, session.tick]);
@@ -158,19 +196,39 @@ function ContactRequests({ record, value, change, dirty, finished }: { record: S
       const response = row.response;
       const expired = row.expires_at < new Date().toISOString();
       const inserted = value.offers.some((offer) => offer.key === row.id) || value.activity.some((entry) => entry.key === row.id);
+      const alreadyAccepted=state.data?.history.some((item)=>item.offer_request_id===row.id && !item.canceled_at);
+      const original=state.data?.history.find((item)=>item.id===row.offer_request_id)?.response;
+      const acceptanceAllowed=response?.outcome==="offer" && state.data?.configured && access.canWrite && !finished &&
+        !alreadyAccepted && value.selectedOffer===row.id && response.quote.expires>=todayISO();
       return <li key={row.id}>
         <strong>{row.provider} · {row.recipient}</strong>
+        {row.offer_request_id&&<span>Authorized offer acceptance</span>}
         <span>{row.sent_at.slice(0, 10)} · {row.canceled_at ? "Withdrawn" : response ? "Response received" :
           expired ? "Reply link expired" : row.transport_status === "accepted" ? "Accepted by mail provider" : row.transport_status}</span>
         {response && <p>{response.evidence}</p>}
         {response?.outcome === "offer" && <p>{response.quote.provider} · regular monthly price <Money minor={response.quote.monthlyMinor} currency={value.currency} /> · expires {response.quote.expires}</p>}
         {response?.outcome === "canceled" && <p>Provider reported cancellation effective {response.effectiveDate}.</p>}
+        {response?.outcome === "applied" && <p>Provider reported the quoted offer was applied effective {response.effectiveDate}.</p>}
         {!response && !row.canceled_at && !expired && access.canWrite && <button type="button" className="btn-quiet" disabled={busy}
           onClick={() => void mutate({ action: "withdraw", requestId: row.id }, () => setNote("Reply link withdrawn."))}>Withdraw private reply link</button>}
         {response?.outcome === "offer" && !inserted && !finished && access.canWrite && <button type="button" className="btn-secondary"
           disabled={value.offers.length >= 20 || response.quote.expires < todayISO()} onClick={() =>
             change({ ...value, offers: [...value.offers, { ...response.quote, key: row.id }] })}>Add offer to comparison</button>}
-        {response?.outcome === "canceled" && value.intent === "cancel" && !inserted && !finished && access.canWrite && <button
+        {acceptanceAllowed&&response?.outcome==="offer"&&(reviewing===row.id?<form onSubmit={(event)=>form.run(event,async()=>{
+          const input={action:"accept-offer",version:record.version,requestId:row.id,consent:new FormData(event.currentTarget).get("consent")==="on"};
+          const fingerprint=JSON.stringify(input);
+          if(operation.current?.fingerprint!==fingerprint) operation.current={fingerprint,id:crypto.randomUUID()};
+          await mutate({...input,opId:operation.current.id},()=>{operation.current=undefined;setReviewing("");setNote("Acceptance queued. The provider must confirm the effective date.");});
+        })}>
+          <p>Regular monthly price <Money minor={response.quote.monthlyMinor} currency={value.currency} />. Upfront fees <Money minor={response.quote.upfrontMinor} currency={value.currency} />. Quoted exit costs <Money minor={response.quote.exitMinor} currency={value.currency} />.</p>
+          {response.quote.introductoryMonths>0&&<p>Introductory price <Money minor={response.quote.introductoryMinor} currency={value.currency} /> per month for {response.quote.introductoryMonths} months.</p>}
+          <label><input name="consent" type="checkbox" required /> I authorize {row.provider} to apply this offer under the quoted terms.</label>
+          <p><button className="btn-secondary" disabled={busy||dirty}>Send authorized acceptance</button>{" "}
+          <button type="button" className="btn-quiet" onClick={()=>setReviewing("")} disabled={busy}>Cancel</button></p>
+        </form>:<button type="button" className="btn-secondary" disabled={busy||dirty} onClick={()=>setReviewing(row.id)}>Review and accept offer</button>)}
+        {((response?.outcome === "canceled" && value.intent === "cancel") ||
+          (response?.outcome === "applied" && original?.outcome === "offer" && value.selectedOffer===row.offer_request_id)) &&
+          !inserted && !finished && access.canWrite && <button
           type="button" className="btn-secondary" disabled={value.activity.length >= 49} onClick={() => {
             const requestDate = row.sent_at.slice(0, 10);
             const responseDate = row.answered_at?.slice(0, 10) ?? requestDate;
@@ -183,10 +241,10 @@ function ContactRequests({ record, value, change, dirty, finished }: { record: S
             const activity: ServiceSavings["activity"] = value.activity.length ? value.activity : [
               { key: crypto.randomUUID(), date: requestDate, status: "requested", evidence: `Request emailed to ${row.recipient}.` },
             ];
-            change({ ...value, effectiveDate: response.effectiveDate, confirmedMonthlyMinor: 0, activity: [...activity,
+            change({ ...value, effectiveDate: response.effectiveDate, confirmedMonthlyMinor: response.outcome==="canceled" ? 0 : original?.outcome==="offer" ? original.quote.monthlyMinor : null, activity: [...activity,
               { key: row.id, date, status: "confirmed", evidence: response.evidence },
             ] });
-          }}>Record cancellation in this case</button>}
+          }}>{response.outcome==="canceled"?"Record cancellation in this case":"Record applied offer in this case"}</button>}
       </li>;
     })}</ul>
   </section>;

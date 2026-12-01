@@ -6,14 +6,22 @@ import { scoped, useAccess, useSession } from "../session.js";
 import { ErrorNote, Field, Notice, Page, useFormError, useLoad } from "../ui.js";
 
 type Kind = "tax" | "estate";
-type Case = { id: string; title: string; kind: Kind; jurisdiction: string; taxYear: number | null; status: string; documentType: string; version: number };
+type Case = { id: string; title: string; kind: Kind; jurisdiction: string; taxYear: number | null; status: string; documentType: string; version: number; revision:number };
 type Revision = { revision: number; purpose: string; filename: string };
-type Detail = { case: Case; documents: Revision[]; history: { version: number; status: string; document_revision: number | null; date: string; detail: string }[] };
+type Detail = { case: Case; documents: Revision[]; history: { version: number; status: string; document_revision: number | null; date: string; detail: string }[];
+  checklist:{dueOn:string|null;completed:string[];revision:number}|null };
 const states = "AL AK AZ AR CA CO CT DE DC FL GA HI ID IL IN IA KS KY LA ME MD MA MI MN MS MO MT NE NV NH NJ NM NY NC ND OH OK OR PA RI SC SD TN TX UT VT VA WA WV WI WY".split(" ");
 const terms: Record<string, string> = { draft: "Draft", prepared: "Ready to file", submitted: "Submitted outside Budget HQ", accepted: "Acceptance recorded",
   rejected: "Rejection recorded", executed: "Signed copy recorded", superseded: "Superseded", revoked: "Revocation recorded",
   signed: "Signed copy", "submitted-return": "Submitted return", acknowledgment: "Filing acknowledgment" };
 const next: Record<string, string[]> = { draft: ["prepared"], prepared: ["submitted"], submitted: ["accepted", "rejected"], rejected: ["submitted"] };
+const checklist = {
+  tax: [["income","Collected and checked income statements"],["deductions","Reviewed deduction and credit records"],
+    ["payments","Checked withholding and estimated payments"],["review","Reviewed the final return with the filing provider"],
+    ["acknowledgment","Checked the authority’s acknowledgment or rejection instructions"]],
+  estate: [["form","Reviewed the form and instructions for the governing state"],["final-review","Reviewed the final revision and designated contacts"],
+    ["signing","Checked the signed copy for required witnesses or notarization"],["storage","Recorded where to find the signed original"]],
+} as const;
 
 function readFile(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -86,6 +94,7 @@ function Guidance({ item }: { item: Case }) {
     <h2>File with the authority</h2>
     <p>Use your filing provider to prepare, sign and transmit the return. Bring its status acknowledgment back to this workspace. Keep tax IDs, filing PINs and login details in the official provider's portal.</p>
     {item.jurisdiction === "US" ? <p><a href="https://www.irs.gov/filing/irs-free-file-do-your-taxes-for-free" target="_blank" rel="noreferrer">IRS filing options</a>{" · "}
+      <a href="https://www.irs.gov/faqs/electronic-filing-e-file" target="_blank" rel="noreferrer">IRS e-file acceptance and rejection guidance</a>{" · "}
       <a href="https://www.irs.gov/refunds" target="_blank" rel="noreferrer">IRS refund status</a></p> : item.jurisdiction === "AL" ?
       <p><a href="https://www.revenue.alabama.gov/individual-corporate/individual-income-tax-electronic-filing-options/" target="_blank" rel="noreferrer">Alabama filing options</a></p> :
       <p><a href="https://www.irs.gov/filing/state-government-websites" target="_blank" rel="noreferrer">Find your state's official tax agency</a></p>}
@@ -111,7 +120,7 @@ function DocumentCase({ path, id, encryption, updated, deleted }: { path: (suffi
   const state = useLoad(() => api<Detail>(endpoint(), { cache: "no-store" }), [id, tick]);
   const data = state.data;
   const item = data?.case;
-  async function submit(method: "POST" | "DELETE", suffix: string, body: object, after?: () => void) {
+  async function submit(method: "POST" | "PUT" | "DELETE", suffix: string, body: object, after?: () => void) {
     setBusy(true);
     try {
       await api(endpoint(suffix), { method, body: JSON.stringify(body) }, { queue: false });
@@ -128,6 +137,20 @@ function DocumentCase({ path, id, encryption, updated, deleted }: { path: (suffi
     {(form.error || state.error) && <ErrorNote message={form.error || state.error || ""} />}
     {uploadNote && <Notice>{uploadNote}</Notice>}
     <Guidance item={item} />
+    <form key={item.version} className="card" onSubmit={(event)=>form.run(event,async()=>{
+      const fields=new FormData(event.currentTarget);
+      await submit("PUT","/checklist",{version:item.version,revision:item.revision,dueOn:fields.get("dueOn")||null,completed:fields.getAll("completed")});
+    })}>
+      <h3>{item.kind==="tax"?"Filing readiness and follow-up":"Signing and storage checklist"}</h3>
+      {item.kind==="estate"&&<p>Check the items for the current revision. Replacing the document starts a fresh checklist.</p>}
+      {data.checklist?.dueOn && <p>{data.checklist.dueOn<todayISO()?"Follow-up date passed":"Follow-up date"} {data.checklist.dueOn}</p>}
+      <fieldset disabled={!access.canWrite||!encryption||busy}>
+        <Field label="Your follow-up date"><input name="dueOn" type="date" defaultValue={data.checklist?.dueOn??""}/></Field>
+        {checklist[item.kind].map(([key,label])=><p key={key}><label><input type="checkbox" name="completed" value={key}
+          defaultChecked={data.checklist?.completed.includes(key)} /> {label}</label></p>)}
+        <button className="btn-secondary">Save checklist</button>
+      </fieldset>
+    </form>
     {access.canWrite && encryption && !["superseded", "revoked"].includes(item.status) && <form onSubmit={(event) => form.run(event, async () => {
       const element = event.currentTarget, values = new FormData(element), file = values.get("pdf");
       if (!(file instanceof File) || file.size < 1 || file.size > 4_000_000) throw new Error("Choose a PDF under 4 MB.");

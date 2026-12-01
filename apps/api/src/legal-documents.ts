@@ -19,6 +19,11 @@ const declaration = z.discriminatedUnion("kind", [
 ]);
 const docPurpose = z.enum(["draft", "signed", "submitted-return", "acknowledgment"]);
 const actions = z.enum(["prepared", "submitted", "accepted", "rejected", "executed", "superseded", "revoked"]);
+const checklistItems = {
+  tax: ["income", "deductions", "payments", "review", "acknowledgment"],
+  estate: ["form", "final-review", "signing", "storage"],
+} as const;
+const checklist = z.object({dueOn:z.string().refine(isIsoDate).nullable(),completed:z.array(z.string().max(30)).max(5),revision:z.number().int().nonnegative()});
 const transitions: Record<string, readonly string[]> = {
   draft: ["prepared", "executed"],
   prepared: ["submitted", "executed"],
@@ -30,12 +35,14 @@ const transitions: Record<string, readonly string[]> = {
   revoked: [],
 };
 type RecordRow = { id: string; owner_user_id: string; household_id: string; space_id: string; title: string; kind: "tax" | "estate";
-  jurisdiction: string; tax_year: number | null; document_type: string; status: string; revision: number; version: number; updated_at: string };
+  jurisdiction: string; tax_year: number | null; document_type: string; status: string; revision: number; version: number; updated_at: string;
+  sealed_checklist: string | null };
 
 const metadata = "revision,purpose,filename,media_type,sha256,byte_count,created_at";
 const summary = (row: RecordRow) => ({ id: row.id, title: row.title, kind: row.kind, jurisdiction: row.jurisdiction, taxYear: row.tax_year,
   documentType: row.document_type, status: row.status, revision: row.revision, version: row.version, updatedAt: row.updated_at });
 const aad = (row: RecordRow, rev: number) => `legal-doc:${row.household_id}:${row.owner_user_id}:${row.id}:${rev}`;
+const checklistContext = (row:RecordRow)=>`legal-checklist:${row.household_id}:${row.owner_user_id}:${row.id}`;
 
 export function mountLegalDocumentCases(app: Hono, db: Database, actor: (c: Context) => Promise<Actor>, limit: (key: string, max: number) => void) {
   async function access(c: Context) {
@@ -82,7 +89,26 @@ export function mountLegalDocumentCases(app: Hono, db: Database, actor: (c: Cont
     const { row } = await read(c);
     const documents = await db.query(`SELECT ${metadata} FROM legal_document_revisions WHERE case_id=$1 ORDER BY revision DESC`, [row.id]);
     const history = await db.query(`SELECT version,status,document_revision,date,detail,created_at FROM legal_document_events WHERE case_id=$1 ORDER BY version DESC`, [row.id]);
-    return c.json({ case: summary(row), documents, history });
+    const saved=row.sealed_checklist?checklist.parse(JSON.parse(openProviderSecret(row.sealed_checklist,checklistContext(row)))):null;
+    const current=saved && row.kind==="estate" && saved.revision!==row.revision ? {...saved,completed:[]} : saved;
+    return c.json({ case: summary(row), documents, history, checklist:current });
+  });
+  app.put(`${base}/:id/checklist`,bodyLimit({maxSize:2048}),async(c)=>{
+    const input=checklist.extend({version}).parse(await c.req.json());
+    const {hid}=await access(c);
+    return c.json(await db.tx(async()=>{
+      await lockHousehold(db,hid);
+      const {row,loaded}=await read(c);
+      assertWrite(loaded.member);
+      if(input.version!==row.version || input.revision!==row.revision) throw new ApiError(409,"Reload the current document case before saving the checklist.");
+      const allowed=new Set<string>(checklistItems[row.kind]);
+      if(input.completed.some((item)=>!allowed.has(item)) || new Set(input.completed).size!==input.completed.length) {
+        throw new ApiError(400,"Choose checklist items that belong to this case.");
+      }
+      const sealed=sealProviderSecret(JSON.stringify(checklist.parse(input)),checklistContext(row));
+      await db.query(`UPDATE legal_document_cases SET sealed_checklist=$1,version=version+1,updated_at=$2 WHERE id=$3`,[sealed,nowIso(),row.id]);
+      return {ok:true};
+    }));
   });
   app.delete(`${base}/:id`, bodyLimit({ maxSize: 1500 }), async (c) => {
     const input = z.object({ version, confirmation: z.literal("DELETE") }).parse(await c.req.json());

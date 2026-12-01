@@ -33,3 +33,38 @@ export async function openVault(envelope: VaultEnvelope, owner: string, space: s
     return new TextDecoder("utf-8",{fatal:true}).decode(plain);
   } catch { throw new Error("Could not unlock the vault. Check its recovery key and encrypted file."); }
 }
+
+export const backupMaxBytes = 150_000_000;
+const backupHeader = codec.encode("BHQBACKUP1");
+const textBackupPrefix="BHQBACKUP-TEXT-1\n";
+
+export async function sealBackup(backup: unknown, recovery: string) {
+  const plain=codec.encode(JSON.stringify(backup));
+  if(plain.length>backupMaxBytes) throw new Error("The backup exceeds the 150 MB encrypted download limit.");
+  const iv=crypto.getRandomValues(new Uint8Array(12));
+  const ciphertext=await crypto.subtle.encrypt({name:"AES-GCM",iv,additionalData:backupHeader},await key(recovery),plain);
+  return new Blob([backupHeader,iv,ciphertext],{type:"application/octet-stream"});
+}
+
+export async function openBackup(file: Blob, recovery: string): Promise<unknown> {
+  const prefix=backupHeader.length+12;
+  if(file.size<prefix+16 || file.size>prefix+16+backupMaxBytes) throw new Error("The encrypted backup file is the wrong size.");
+  const textHeader=await file.slice(0,textBackupPrefix.length).text();
+  let bytes=new Uint8Array(await file.arrayBuffer());
+  if(textHeader===textBackupPrefix) {
+    if(file.size>150_000) throw new Error("The device backup file is the wrong size.");
+    try {bytes=decode(new TextDecoder().decode(bytes).slice(textBackupPrefix.length));}
+    catch {throw new Error("The encrypted backup file is damaged.");}
+  }
+  if(!backupHeader.every((byte,index)=>bytes[index]===byte)) throw new Error("Choose a Budget HQ Pro encrypted backup file.");
+  try {
+    const plain=await crypto.subtle.decrypt({name:"AES-GCM",iv:bytes.subarray(backupHeader.length,prefix),additionalData:backupHeader},
+      await key(recovery),bytes.subarray(prefix));
+    return JSON.parse(new TextDecoder("utf-8",{fatal:true}).decode(plain)) as unknown;
+  } catch {throw new Error("Could not unlock this backup. Check its recovery key and file.");}
+}
+
+export async function backupForDevice(backup:Blob) {
+  if(backup.size>110_000) throw new Error("This backup is too large for the in-app file picker. Download it from Budget HQ Pro in a browser.");
+  return textBackupPrefix+encode(new Uint8Array(await backup.arrayBuffer()));
+}

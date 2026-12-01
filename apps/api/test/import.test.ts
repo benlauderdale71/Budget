@@ -43,6 +43,25 @@ const csv = [
 ].join("\n");
 
 describe("guided import", () => {
+  it("imports selected posted Apple Wallet rows and identifies the same rows on the next review",async()=>{
+    const api=await app(), home=await household(api,"apple-wallet-import@example.com");
+    const post=async (path:string,body:object)=>json(await api.request(`/api/households/${home.hid}${path}`,{
+      method:"POST",headers:auth(home.token),body:JSON.stringify(body),
+    }));
+    const accountId=(await post("/accounts",{spaceId:home.spaceId,name:"Wallet ledger",kind:"checking",onBudget:true})).body.id;
+    const text=["Date,Payee,Debit,Credit,Currency,Transaction ID",
+      '"2026-11-12","Market, Inc.","15.00","","USD","applewallet:8903d31a-f1b4-405e-88b1-607f47435c00"',
+      '"2026-11-13","Refund","","2.00","USD","applewallet:8903d31a-f1b4-405e-88b1-607f47435c01"',
+    ].join("\n");
+    const review=()=>post("/import/preview",{spaceId:home.spaceId,accountId,format:"csv",text});
+    const preview=await review();
+    expect(preview.status).toBe(200);
+    expect(preview.body.rows).toMatchObject([{rowNumber:2,amountMinor:-1500,duplicate:false},{rowNumber:3,amountMinor:200,duplicate:false}]);
+    const path=`/import/${preview.body.batchId}/commit`;
+    expect((await post(path,{accountId,rowNumbers:[2]})).body).toMatchObject({created:1});
+    expect((await post(path,{accountId,rowNumbers:[2]})).body).toMatchObject({duplicate:true});
+    expect((await review()).body.rows).toMatchObject([{rowNumber:2,duplicate:true},{rowNumber:3,duplicate:false}]);
+  });
   it("reads an overlapping screenshot and PDF into one account with the original row identities", async () => {
     const api = await app(), home = await household(api, "statement-images@example.com");
     const post = async (path: string, body: object) => json(await api.request("/api/households/" + home.hid + path, {method:"POST", headers:auth(home.token), body:JSON.stringify(body)}));
