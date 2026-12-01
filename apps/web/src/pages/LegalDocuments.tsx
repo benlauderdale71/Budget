@@ -1,0 +1,180 @@
+import { useState } from "react";
+import { Link } from "react-router-dom";
+import { api, downloadFile } from "../api.js";
+import { todayISO } from "../format.js";
+import { scoped, useAccess, useSession } from "../session.js";
+import { ErrorNote, Field, Notice, Page, useFormError, useLoad } from "../ui.js";
+
+type Kind = "tax" | "estate";
+type Case = { id: string; title: string; kind: Kind; jurisdiction: string; taxYear: number | null; status: string; documentType: string; version: number };
+type Revision = { revision: number; purpose: string; filename: string };
+type Detail = { case: Case; documents: Revision[]; history: { version: number; status: string; document_revision: number | null; date: string; detail: string }[] };
+const states = "AL AK AZ AR CA CO CT DE DC FL GA HI ID IL IN IA KS KY LA ME MD MA MI MN MS MO MT NE NV NH NJ NM NY NC ND OH OK OR PA RI SC SD TN TX UT VT VA WA WV WI WY".split(" ");
+const terms: Record<string, string> = { draft: "Draft", prepared: "Ready to file", submitted: "Submitted outside Budget HQ", accepted: "Acceptance recorded",
+  rejected: "Rejection recorded", executed: "Signed copy recorded", superseded: "Superseded", revoked: "Revocation recorded",
+  signed: "Signed copy", "submitted-return": "Submitted return", acknowledgment: "Filing acknowledgment" };
+const next: Record<string, string[]> = { draft: ["prepared"], prepared: ["submitted"], submitted: ["accepted", "rejected"], rejected: ["submitted"] };
+
+function readFile(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error("The file could not be read."));
+    reader.onload = () => resolve(String(reader.result).split(",")[1]);
+    reader.readAsDataURL(file);
+  });
+}
+
+export function LegalDocuments({ kind }: { kind: Kind }) {
+  const session = useSession();
+  return <Page title={kind === "tax" ? "Tax filing workspace" : "Estate documents"}>
+    {session.offline || session.user?.privacyMode ? <Notice>Open an online session and show private records to view this workspace.</Notice> :
+      <DocumentCases key={`${kind}:${session.householdId}:${session.spaceId}`} kind={kind} />}
+  </Page>;
+}
+
+function DocumentCases({ kind }: { kind: Kind }) {
+  const session = useSession(), access = useAccess(), form = useFormError();
+  const [selected, select] = useState(""), [busy, setBusy] = useState(false), [tick, refresh] = useState(0);
+  const path = (suffix = "") => scoped(session.householdId, `/legal-documents${suffix}`, session.spaceId);
+  const index = useLoad(() => api<{ cases: Case[]; configured: boolean }>(path(`?kind=${kind}`), { cache: "no-store" }), [kind, tick, session.tick]);
+  async function create(event: React.FormEvent<HTMLFormElement>) {
+    await form.run(event, async () => {
+      const formElement = event.currentTarget;
+      const data = new FormData(formElement);
+      setBusy(true);
+      try {
+        const result = await api<Case>(path(), { method: "POST", body: JSON.stringify({ kind, title: data.get("title"), jurisdiction: data.get("jurisdiction"),
+          taxYear: Number(data.get("year")), documentType: data.get("type"),
+        }) }, { queue: false });
+        select(result.id); refresh((n) => n + 1); formElement.reset();
+      } finally { setBusy(false); }
+    });
+  }
+  return <>
+    <p>{kind === "tax" ? "Prepare your records, open the official filing service, and track each authority's acceptance or rejection." :
+      "Keep the official form, draft revisions, signed copy and any revocation together in a private case."}</p>
+    {kind === "tax" && <p><Link to="/tax-worksheet">Open transaction tax worksheet</Link></p>}
+    {(form.error || index.error) && <ErrorNote message={form.error || index.error || ""} />}
+    {index.data?.configured === false && <Notice>Server encryption must be configured before uploading private PDFs.</Notice>}
+    {access.canWrite && <details className="card"><summary>{kind === "tax" ? "Create a return case" : "Create an estate document case"}</summary>
+      <form onSubmit={(event) => void create(event)}>
+        <Field label="Case title"><input required name="title" maxLength={120} /></Field>
+        <Field label={kind === "tax" ? "Filing authority" : "Governing state"}><select name="jurisdiction" defaultValue={kind === "tax" ? "US" : "AL"}>
+          {kind === "tax" && <option value="US">Federal</option>}
+          {states.map((state) => <option key={state}>{state}</option>)}
+        </select></Field>
+        {kind === "tax" ? <Field label="Tax year"><input type="number" name="year" min={2000} max={Number(todayISO().slice(0, 4))}
+          required defaultValue={Number(todayISO().slice(0, 4)) - 1} /></Field> :
+          <Field label="Document"><select name="type">
+            <option value="advance-directive">Advance directive</option><option value="will">Will</option>
+            <option value="power-of-attorney">Power of attorney</option><option value="other">Other estate document</option>
+          </select></Field>}
+        <button className="btn-secondary" disabled={busy}>Create private case</button>
+      </form>
+    </details>}
+    <Field label="Saved case"><select value={selected} onChange={(event) => select(event.target.value)}>
+      <option value="">Choose a case</option>
+      {index.data?.cases.map((row) => <option key={row.id} value={row.id}>{row.title} · {row.jurisdiction}{row.taxYear ? " " + row.taxYear : ""}</option>)}
+    </select></Field>
+    {selected && <DocumentCase key={selected} path={path} id={selected} encryption={Boolean(index.data?.configured)}
+      updated={() => refresh((n) => n + 1)} deleted={() => { select(""); refresh((n) => n + 1); }} />}
+  </>;
+}
+
+function Guidance({ item }: { item: Case }) {
+  if (item.kind === "tax") return <div className="card">
+    <h2>File with the authority</h2>
+    <p>Use your filing provider to prepare, sign and transmit the return. Bring its status acknowledgment back to this workspace. Keep tax IDs, filing PINs and login details in the official provider's portal.</p>
+    {item.jurisdiction === "US" ? <p><a href="https://www.irs.gov/filing/irs-free-file-do-your-taxes-for-free" target="_blank" rel="noreferrer">IRS filing options</a>{" · "}
+      <a href="https://www.irs.gov/refunds" target="_blank" rel="noreferrer">IRS refund status</a></p> : item.jurisdiction === "AL" ?
+      <p><a href="https://www.revenue.alabama.gov/individual-corporate/individual-income-tax-electronic-filing-options/" target="_blank" rel="noreferrer">Alabama filing options</a></p> :
+      <p><a href="https://www.irs.gov/filing/state-government-websites" target="_blank" rel="noreferrer">Find your state's official tax agency</a></p>}
+  </div>;
+  return <div className="card"><h2>Prepare and sign your document</h2>
+    {item.jurisdiction === "AL" && item.documentType === "advance-directive" ?
+      <><p><a href="https://www.alabamapublichealth.gov/providerstandards/advance-directives.html" target="_blank" rel="noreferrer">Open Alabama's official advance directive instructions and forms</a></p>
+        <p>Check the witness qualifications in the form and complete both witness signature lines before recording the signed revision.</p></> :
+      item.jurisdiction === "AL" && item.documentType === "will" ?
+        <p><a href="https://alison.legislature.state.al.us/code-of-alabama?section=43-8-131" target="_blank" rel="noreferrer">Read Alabama's will execution statute</a></p> :
+        <p>Use an official form or upload a form reviewed for the governing state and your circumstances.</p>}
+    <ol><li>Keep the draft for review.</li><li>Sign the final document and complete any required witnessing or notarization using the applicable instructions.</li>
+      <li>Upload the signed PDF, then record execution against that revision and note where the original is kept.</li></ol>
+  </div>;
+}
+
+function DocumentCase({ path, id, encryption, updated, deleted }: { path: (suffix: string) => string; id: string; encryption: boolean; updated: () => void; deleted: () => void }) {
+  const access = useAccess(), form = useFormError();
+  const [tick, refresh] = useState(0), [busy, setBusy] = useState(false);
+  const [status, selectStatus] = useState("");
+  const [uploadNote, setUploadNote] = useState("");
+  const endpoint = (suffix = "") => path(`/${id}${suffix}`);
+  const state = useLoad(() => api<Detail>(endpoint(), { cache: "no-store" }), [id, tick]);
+  const data = state.data;
+  const item = data?.case;
+  async function submit(method: "POST" | "DELETE", suffix: string, body: object, after?: () => void) {
+    setBusy(true);
+    try {
+      await api(endpoint(suffix), { method, body: JSON.stringify(body) }, { queue: false });
+      if (after) after();
+      else { updated(); refresh((n) => n + 1); }
+    } finally { setBusy(false); }
+  }
+  if (!data || !item) return state.error ? <ErrorNote message={state.error} /> : <p>Opening document case.</p>;
+  const allowed = item.kind === "tax" ? next[item.status] ?? [] :
+    item.status === "draft" ? ["executed"] : item.status === "executed" ? ["superseded", "revoked"] : [];
+  const purpose = status === "executed" ? "signed" : ["accepted", "rejected"].includes(status) ? "acknowledgment" : status === "submitted" ? "submitted-return" : "";
+  return <section className="card">
+    <h2>{item.title}</h2><p role="status">{terms[item.status]}</p>
+    {(form.error || state.error) && <ErrorNote message={form.error || state.error || ""} />}
+    {uploadNote && <Notice>{uploadNote}</Notice>}
+    <Guidance item={item} />
+    {access.canWrite && encryption && !["superseded", "revoked"].includes(item.status) && <form onSubmit={(event) => form.run(event, async () => {
+      const element = event.currentTarget, values = new FormData(element), file = values.get("pdf");
+      if (!(file instanceof File) || file.size < 1 || file.size > 4_000_000) throw new Error("Choose a PDF under 4 MB.");
+      setUploadNote("");
+      await submit("POST", "/revisions", { version: item.version, purpose: values.get("purpose"), filename: file.name, data: await readFile(file) });
+      element.reset(); setUploadNote("PDF revision saved.");
+    })}>
+      <Field label="Document purpose"><select name="purpose">
+        <option value="draft">Draft</option>
+        {item.kind === "tax" ? <><option value="submitted-return">Submitted return</option><option value="acknowledgment">Filing acknowledgment</option></> :
+          <option value="signed">Signed copy</option>}
+      </select></Field>
+      <Field label="PDF file"><input type="file" name="pdf" accept=".pdf,application/pdf" required /></Field>
+      <button className="btn-secondary" disabled={busy}>Save document revision</button>
+    </form>}
+    {data.documents.length > 0 && <ul className="workspace-list">{data.documents.map((doc) => <li key={doc.revision}>
+      <span>Revision {doc.revision} · {terms[doc.purpose]} · {doc.filename}</span>{" "}
+      <button type="button" className="btn-quiet" onClick={() => void downloadFile(endpoint(`/revisions/${doc.revision}`), doc.filename).catch((caught) =>
+        form.setError(caught instanceof Error ? caught.message : "Could not download the document."))}>Download PDF</button>
+    </li>)}</ul>}
+    {access.canWrite && allowed.length > 0 && <form onSubmit={(event) => form.run(event, async () => {
+      const element = event.currentTarget, values = new FormData(element);
+      await submit("POST", "/status", { status, version: item.version, date: values.get("date"), detail: values.get("detail"), reviewed: values.get("reviewed") === "on",
+        witnessed: values.get("witnessed") === "on" ? true : undefined, documentRevision: values.get("revision") ? Number(values.get("revision")) : undefined });
+      element.reset(); selectStatus("");
+    })}>
+      <Field label="Next status"><select value={status} required onChange={(event) => selectStatus(event.target.value)}>
+        <option value="">Choose an update</option>{allowed.map((code) => <option key={code} value={code}>{terms[code]}</option>)}
+      </select></Field>
+      <Field label="Event date"><input type="date" name="date" defaultValue={todayISO()} max={todayISO()} required /></Field>
+      {purpose && <Field label="Supporting revision"><select key={purpose} name="revision" required={status !== "submitted"} defaultValue="">
+        <option value="">Choose a document revision</option>{data.documents.filter((doc) => doc.purpose === purpose).map((doc) =>
+          <option key={doc.revision} value={doc.revision}>Revision {doc.revision} · {doc.filename}</option>)}
+      </select></Field>}
+      <Field label={item.kind === "tax" ? "Filing reference or explanation" : "Original location or explanation"}><textarea name="detail" required maxLength={600} /></Field>
+      {status === "executed" && <label><input name="witnessed" type="checkbox" required /> I confirmed that the applicable signature, witness and notarization requirements were completed.</label>}
+      <p><label><input name="reviewed" type="checkbox" required /> I reviewed the evidence for this update.</label></p>
+      <button className="btn-secondary" disabled={busy || !status}>Record status</button>
+    </form>}
+    {data.history.length > 0 && <ul className="workspace-list">{data.history.map((event) => <li key={event.version}>
+      <strong>{event.date} · {terms[event.status]}</strong>
+      <span>{event.detail}{event.document_revision ? ` · PDF revision ${event.document_revision}` : ""}</span>
+    </li>)}</ul>}
+    {access.canWrite && <button type="button" className="btn-quiet" disabled={busy} onClick={() => {
+      if (window.prompt("Delete this case and all its private PDF revisions? Type DELETE to confirm.") !== "DELETE") return;
+      void submit("DELETE", "", { version: item.version, confirmation: "DELETE" }, deleted).catch((caught) =>
+        form.setError(caught instanceof Error ? caught.message : "Could not delete the case."));
+    }}>Delete case</button>}
+  </section>;
+}

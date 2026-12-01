@@ -18,6 +18,8 @@ import { mountFinancialConnector } from "./financial-connector.js";
 import { mountPortfolioCapture } from "./portfolio-capture.js";
 import { fetchFundProfile } from "./providers/fund-profile.js";
 import { serviceContactUrl } from "@budgetcents/domain/service-savings";
+import { mountServiceContacts } from "./service-contacts.js";
+import { mountLegalDocumentCases } from "./legal-documents.js";
 import { publicWallet, readWalletBalance } from "./wallet-balances.js";
 import { amazonChargeSuggestions, amazonGroupError } from "@budgetcents/domain/amazon-matching";
 import { performanceError } from "@budgetcents/domain/performance";
@@ -186,6 +188,8 @@ export function mountPlanningWorkspaces(app: Hono, db: Database, actor: (context
   mountInvoiceService(app, db, actor);
   mountFinancialConnector(app, db, actor, limit);
   mountPortfolioCapture(app, db, actor);
+  mountServiceContacts(app, db, actor, limit);
+  mountLegalDocumentCases(app, db, actor, limit);
   const benchmarkCache = new Map<BenchmarkSymbol, { until: number; points: ReturnType<typeof loadMonthlyBenchmark> }>();
   app.use(base, bodyLimit({ maxSize: 160_000 }));
   app.use(`${base}/documents`, bodyLimit({ maxSize: 8_200_000 }));

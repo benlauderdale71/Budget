@@ -27,7 +27,7 @@ type OwnedInvoice = { row: { id: string; version: number }; invoice: InvoiceReco
 const snapshot = (row: Tracking) => ({ webhookPath: `${receive}/${row.hook_id}`, checkoutUrl: row.checkout_url, live: row.live,
   ready: Boolean(row.sealed_secret), recorded: Boolean(row.payment_intent), review: row.review_reason, updatedAt: row.updated_at });
 
-function validSignature(raw: string, header: string | undefined, key: string) {
+export function validStripeSignature(raw: string, header: string | undefined, key: string) {
   if (!header || header.length > 1200) return false;
   const parts = header.split(",").map((part) => part.trim());
   const timestamps = parts.filter((part) => /^t=\d{1,12}$/.test(part));
@@ -86,7 +86,7 @@ export function mountInvoiceStripe(app: Hono, db: Database, actor: (c: Context) 
     const hook = c.req.param("hook");
     const [tracking] = await db.query<Tracking & { household_id: string }>(`SELECT t.*, w.household_id FROM invoice_stripe_tracking t
       JOIN planning_workspaces w ON w.id=t.invoice_id WHERE t.hook_id=$1`, [hook]);
-    if (!tracking?.sealed_secret || !validSignature(raw, c.req.header("stripe-signature"), openProviderSecret(tracking.sealed_secret, `invoice-stripe:${hook}`))) {
+    if (!tracking?.sealed_secret || !validStripeSignature(raw, c.req.header("stripe-signature"), openProviderSecret(tracking.sealed_secret, `invoice-stripe:${hook}`))) {
       throw new ApiError(400, "Invalid Stripe webhook signature.");
     }
     let decoded: unknown;

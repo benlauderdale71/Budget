@@ -1,4 +1,4 @@
-import { createHmac, generateKeyPairSync, verify } from "node:crypto";
+import { createHash, createHmac, generateKeyPairSync, randomUUID, verify } from "node:crypto";
 import { afterEach, expect, it, vi } from "vitest";
 import { addDays } from "@budgetcents/domain";
 import { createApp } from "../src/http.js";
@@ -39,6 +39,128 @@ async function fixture() {
   await db.query("INSERT INTO physical_asset_documents(id,household_id,owner_user_id,filename,data_base64,fingerprint,size_bytes,created_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8)", ["proof", hid, owner.id, "receipt.txt", evidence.toString("base64"), "fixture", evidence.length, new Date().toISOString()]);
   return { app, request, call, person, owner, helper, other, root, base, hid, today, spaceId, evidence };
 }
+
+it("isolates Apple sign-in proofs from Android and rejects reused codes", async () => {
+  const f = await fixture();
+  const verifier = "q".repeat(43), state = "w".repeat(43), challenge = createHash("sha256").update(verifier).digest("base64url");
+  const issued = await f.call("/api/auth/apple/authorize", f.owner.token, {state,challenge});
+  expect(issued.status).toBe(200);
+  const proof = {code:issued.data.code,verifier,state};
+  expect((await f.call("/api/auth/android/exchange","",proof)).status).toBe(401);
+  const exchanged = await f.call("/api/auth/apple/exchange","",proof);
+  expect(exchanged.status).toBe(200);
+  expect((await f.call("/api/auth/apple/exchange","",proof)).status).toBe(401);
+  expect((await f.call("/api/households",exchanged.data.token)).data.households[0].id).toBe(f.hid);
+});
+
+it("versions encrypted vault writes and keeps credit comparisons private", async () => {
+  const f=await fixture();
+  vi.stubEnv("BUDGETCENTS_PROVIDER_KEY","ac".repeat(32));
+  const remote=`${f.root}/encrypted-vault?spaceId=${f.spaceId}`;
+  const envelope={format:1,owner:f.owner.id,space:f.spaceId,iv:"A".repeat(16),ciphertext:"A".repeat(50)};
+  expect((await f.call(remote,f.owner.token,{version:0,envelope},"PUT")).data.version).toBe(1);
+  expect((await f.call(remote,f.owner.token,{version:0,envelope},"PUT")).status).toBe(409);
+  expect((await f.call(remote,f.helper.token,{version:0,envelope},"PUT")).status).toBe(400);
+  expect((await f.call(remote,f.helper.token)).data).toMatchObject({version:0,envelope:null});
+  expect((await f.call(remote,f.owner.token,{version:1,envelope:null},"PUT")).data.version).toBe(2);
+  expect((await f.call(remote,f.owner.token,{version:1,envelope},"PUT")).status).toBe(409);
+  const reports=`${f.root}/credit-reviews?spaceId=${f.spaceId}`;
+  const earlier=addDays(f.today,-30);
+  const metrics={openAccounts:4,hardInquiries:1,derogatoryItems:0,collections:0,reportedBalanceMinor:10000};
+  expect((await f.call(reports,f.owner.token,{bureau:"Equifax",date:earlier,metrics,confirmed:true})).status).toBe(201);
+  expect((await f.call(reports,f.owner.token,{bureau:"Equifax",date:f.today,metrics:{...metrics,hardInquiries:2},confirmed:true})).status).toBe(201);
+  expect((await f.call(reports,f.owner.token)).data.reports[0]).toMatchObject({previousDate:earlier,changes:{hardInquiries:1}});
+  expect((await f.call(reports,f.helper.token)).data.reports).toEqual([]);
+  expect(JSON.stringify(await db.query("SELECT sealed_snapshot FROM credit_report_reviews"))).not.toContain("hardInquiries");
+});
+
+it("sends an enrolled sandbox bank payment only after authorization and tracks the same provider transfer", async () => {
+  const f=await fixture();
+  const source=randomUUID(), destination=randomUUID(), savings=randomUUID(), customerA=randomUUID(), customerB=randomUUID(),
+    providerId=randomUUID(), savingsTransferId=randomUUID();
+  vi.stubEnv("BUDGETCENTS_DWOLLA_MODE","sandbox");
+  vi.stubEnv("BUDGETCENTS_DWOLLA_CLIENT_ID","fixture");
+  vi.stubEnv("BUDGETCENTS_DWOLLA_SECRET","fixture");
+  vi.stubEnv("BUDGETCENTS_DWOLLA_ENROLLMENTS",JSON.stringify([{householdId:f.hid,spaceId:f.spaceId,userId:f.owner.id,accounts:[
+    {key:"checking",label:"Test checking",role:"checking",fundingId:source,customerId:customerA},
+    {key:"payee",label:"Test biller",role:"payee",fundingId:destination,customerId:customerB},
+    {key:"savings",label:"Test savings",role:"savings",fundingId:savings,customerId:customerA}]}]));
+  let issued=0, tracked="";
+  const mock=vi.fn(async (input:URL|string,init?:RequestInit)=>{
+    const url=new URL(String(input));
+    expect(url.hostname).toBe("api-sandbox.dwolla.com");
+    if(url.pathname==="/token") return Response.json({access_token:"fixture"});
+    const customer=url.pathname.split("/")[2];
+    if(url.pathname.endsWith("/funding-sources")) {
+      const entries=customer===customerA?[[source,"checking"],[savings,"savings"]]:[[destination,"checking"]];
+      return Response.json({_embedded:{"funding-sources":entries.map(([id,bankAccountType])=>({
+        id,status:"verified",type:"bank",removed:false,channels:["ach"],bankAccountType}))}});
+    }
+    if(url.pathname.startsWith("/customers/")) return Response.json({id:customer,status:"verified"});
+    if(url.pathname==="/transfers") {
+      issued+=1;
+      const body=JSON.parse(String(init?.body));
+      tracked=body.correlationId;
+      expect(new Headers(init?.headers).get("Idempotency-Key")).toBe(tracked);
+      expect(body.amount).toEqual({currency:"USD",value:"47.25"});
+      const resource=body._links.destination.href.endsWith(savings)?savingsTransferId:providerId;
+      return new Response(null,{status:201,headers:{location:`https://api-sandbox.dwolla.com/transfers/${resource}`}});
+    }
+    if(url.pathname===`/transfers/${providerId}`) return Response.json({id:providerId,status:"processed",amount:{currency:"USD",value:"47.25"},correlationId:tracked});
+    throw new Error("Unexpected provider request");
+  });
+  vi.stubGlobal("fetch",mock);
+  const route=`${f.root}/external-payments`;
+  const input={kind:"bill",source:"checking",destination:"payee",opId:randomUUID(),description:"Utility",amountMinor:4725,dueDate:f.today,consent:true};
+  const prepared=await f.call(route,f.owner.token,input);
+  expect(prepared.status).toBe(201);
+  expect(prepared.data.status).toBe("authorized");
+  expect(issued).toBe(0);
+  expect((await f.call(route,f.owner.token,input)).data.id).toBe(prepared.data.id);
+  const path=`${route}/${prepared.data.id}`;
+  expect((await f.call(path,f.helper.token)).status).toBe(404);
+  expect((await f.call(path,f.owner.token,{action:"send"})).data.status).toBe("pending");
+  expect((await f.call(path,f.owner.token,{action:"send"})).data.status).toBe("pending");
+  expect(issued).toBe(1);
+  expect((await f.call(path,f.owner.token,{action:"refresh"})).data.status).toBe("processed");
+  expect((await f.call(path,f.owner.token)).data.candidates).toEqual([]);
+  const goalId=randomUUID();
+  await db.query("INSERT INTO goals(id,household_id,space_id,name,target_minor) VALUES($1,$2,$3,'Emergency savings',50000)",[goalId,f.hid,f.spaceId]);
+  const transfer={...input,kind:"goal",goalId,destination:"savings",opId:randomUUID(),description:"Goal transfer"};
+  const goal=await f.call(route,f.owner.token,transfer);
+  expect(goal).toMatchObject({status:201,data:{goalId,status:"authorized"}});
+  expect((await f.call(`${route}/${goal.data.id}`,f.owner.token,{action:"send"})).data.status).toBe("pending");
+  expect(issued).toBe(2);
+});
+
+it("reserves the sandbox envelope once and rejects live or over-budget card requests", async()=>{
+  const f=await fixture(), secret="whsec_fixtureIssuingKey000";
+  const bucket=randomUUID();
+  await db.query(`INSERT INTO buckets(id,household_id,space_id,name,group_name,kind,flex_role,envelope_style,rollover,created_at)
+    VALUES($1,$2,$3,'Card allowance','Fixtures','expense','flexible','variable','none',$4)`,[bucket,f.hid,f.spaceId,new Date().toISOString()]);
+  await db.query("INSERT INTO assignments(id,household_id,space_id,bucket_id,period_key,amount_minor) VALUES($1,$2,$3,$4,$5,5000)",
+    [randomUUID(),f.hid,f.spaceId,bucket,f.today.slice(0,7)]);
+  vi.stubEnv("BUDGETCENTS_STRIPE_ISSUING_TEST_SECRET",secret);
+  vi.stubEnv("BUDGETCENTS_STRIPE_ISSUING_TEST_CARDS",JSON.stringify([{card:"ic_fixture",label:"Envelope card fixture",
+    household:f.hid,space:f.spaceId,owner:f.owner.id,bucket,maxMinor:4000}]));
+  const now=Math.floor(Date.now()/1000);
+  async function event(live:boolean, key=secret, requestId="iauth_fixture") {
+    const body=JSON.stringify({type:"issuing_authorization.request",livemode:live,data:{object:{id:requestId,object:"issuing_authorization",
+      card:{id:"ic_fixture"},pending_request:{amount:3500,currency:"usd",merchant_currency:"usd"}}}});
+    const signature=createHmac("sha256",key).update(`${now}.${body}`).digest("hex");
+    return f.app.request("/api/webhooks/issuing-sandbox",{method:"POST",body,headers:{"stripe-signature":`t=${now},v1=${signature}`}});
+  }
+  expect((await event(false,"invalid")).status).toBe(400);
+  expect(await (await event(true)).json()).toEqual({approved:false});
+  expect(await (await event(false)).json()).toEqual({approved:true});
+  expect(await (await event(false)).json()).toEqual({approved:true});
+  expect(await (await event(false,secret,"iauth_other")).json()).toEqual({approved:false});
+  const activity=await f.call(`${f.root}/issuing-sandbox`,f.owner.token);
+  expect(activity.data.decisions).toHaveLength(2);
+  expect(activity.data.decisions).toEqual(expect.arrayContaining([expect.objectContaining({approved:true,amount_minor:3500}),
+    expect.objectContaining({approved:false,amount_minor:3500})]));
+  expect((await f.call(`${f.root}/issuing-sandbox`,f.helper.token)).data.decisions).toEqual([]);
+});
 
 it("saves a private investment comparison and rejects duplicated dates and a foreign benchmark currency", async () => {
   const f = await fixture();
@@ -297,6 +419,96 @@ it("saves provider requests privately and requires eligible offers and evidence 
   expect((await save(payload)).status).toBe(200);
   expect((await f.call(f.base, f.owner.token)).data.records[0].payload).toEqual(payload);
   expect((await f.call(f.base, f.helper.token)).data.records).toEqual([]);
+});
+
+it("queues a delegated service request once, accepts one private response and returns provider-confirmed quotes", async () => {
+  const f = await fixture(), owner = f.owner.token;
+  vi.stubEnv("BUDGETCENTS_PUBLIC_URL", "https://budgethq.example.test");
+  vi.stubEnv("BUDGETCENTS_MAIL_ENABLED", "true");
+  vi.stubEnv("RESEND_API_KEY", "fixture-mail-key");
+  vi.stubEnv("RESEND_FROM", "notices@example.test");
+  const create = async (intent: string) => {
+    const row = await f.call(f.base, owner, { title: intent, payload: { kind: "service-savings", intent, provider: "Fixture ISP",
+      currency: "USD", currentMonthlyMinor: 8000, horizonMonths: 12, supportLink: "https://isp.example.test", supportEmail: "support@isp.example.test",
+      offers: [], selectedOffer: "", activity: [], effectiveDate: "", confirmedMonthlyMinor: null,
+    } });
+    expect(row.status).toBe(200);
+    const path = `${f.root}/service-contacts/${row.data.id}`;
+    expect((await f.call(path, f.helper.token)).status).toBe(404);
+    return { path, version: row.data.version };
+  };
+  const submit = async (current: Awaited<ReturnType<typeof create>>, recipient: string) => {
+    const body = { version: current.version, action: "send", opId: crypto.randomUUID(), provider: "Fixture ISP", recipient,
+      accountReference: "Ref 42", note: "Fixture address for eligibility.", consent: true };
+    const queued = await f.call(current.path, owner, body);
+    expect(queued).toMatchObject({ status: 200, data: { duplicate: false } });
+    expect((await f.call(current.path, owner, body)).data.duplicate).toBe(true);
+    const [mail] = await db.query<{ id: string; body: string }>(`SELECT o.id,o.body FROM outbox o JOIN service_contact_requests r ON r.mail_id=o.id
+      WHERE r.id=$1`, [queued.data.requestId]);
+    const token = mail.body.match(/service-reply#([a-zA-Z0-9_-]+)/)![1];
+    expect(JSON.stringify(await f.call(current.path, owner))).not.toContain(token);
+    const reply = "/api/public/service-reply";
+    const post = (response?: object) => f.call(reply, "", { token, response });
+    expect((await post()).status).toBe(404);
+    await db.query("UPDATE outbox SET transport_status='accepted' WHERE id=$1", [mail.id]);
+    expect((await post()).data).toMatchObject({ provider: "Fixture ISP", answered: false });
+    return { id: queued.data.requestId, post };
+  };
+  const cancellation = await create("cancel");
+  const sent = await submit(cancellation, "support@isp.example.test");
+  const canceled = { outcome: "canceled", effectiveDate: addDays(f.today, 3), evidence: "CN-100" };
+  expect((await sent.post(canceled)).status).toBe(200);
+  expect((await sent.post(canceled)).status).toBe(409);
+  expect((await f.call(cancellation.path, owner)).data.history[0].response).toEqual(canceled);
+  const quote = { outcome: "offer", evidence: "Written price offer", quote: { provider: "Fiber plan", link: "https://isp.example.test/fiber", monthlyMinor: 6500,
+    introductoryMinor: 5000, introductoryMonths: 6, upfrontMinor: 1200, exitMinor: 0, expires: addDays(f.today, 14), available: true } };
+  const negotiation = await create("negotiate");
+  const negotiated = await submit(negotiation, "support@isp.example.test");
+  expect((await negotiated.post(quote)).status).toBe(200);
+  const marketplace = await create("switch");
+  const offered = await submit(marketplace, "sales@isp.example.test");
+  expect((await offered.post(quote)).status).toBe(200);
+  expect((await f.call(marketplace.path, owner)).data.history[0].response).toEqual(quote);
+  const withdrawal = await submit(marketplace, "unused@isp.example.test");
+  expect((await f.call(marketplace.path, owner, { action: "withdraw", requestId: withdrawal.id })).status).toBe(200);
+  expect((await withdrawal.post()).status).toBe(404);
+});
+
+it("keeps estate revisions and federal acknowledgments encrypted, private and tied to status history", async () => {
+  const f = await fixture(), owner = f.owner.token;
+  vi.stubEnv("BUDGETCENTS_PROVIDER_KEY", "11".repeat(32));
+  const doc = Buffer.from("%PDF-1.4\nA private signed fixture\n%%EOF\n");
+  const path = `${f.root}/legal-documents`;
+  const estate = await f.call(path, owner, { kind: "estate", title: "Care directive", jurisdiction: "AL", documentType: "advance-directive" });
+  expect(estate.status).toBe(201);
+  const e = `${path}/${estate.data.id}`;
+  const signed = await f.call(`${e}/revisions`, owner, { version: 1, purpose: "signed", filename: "signed.pdf", data: doc.toString("base64") });
+  expect(signed.status).toBe(201);
+  const run = (change: object) => f.call(`${e}/status`, owner, {
+    status: "executed", version: 2, date: f.today, detail: "Original kept with custodian", reviewed: true, ...change,
+  });
+  expect((await run({ documentRevision: 1 })).status).toBe(400);
+  expect((await run({ documentRevision: 1, witnessed: true })).data.status).toBe("executed");
+  expect((await run({ documentRevision: 1, witnessed: true })).status).toBe(409);
+  expect((await f.call(e, f.helper.token)).status).toBe(404);
+  const [stored] = await db.query<{ encrypted_payload: string }>("SELECT encrypted_payload FROM legal_document_revisions");
+  expect(stored.encrypted_payload).not.toContain(doc.toString("base64"));
+  const file = await f.request(`${e}/revisions/1`, owner);
+  expect(file.headers.get("content-disposition")).toContain("attachment");
+  expect(Buffer.from(await file.arrayBuffer())).toEqual(doc);
+  const tax = { kind: "tax", title: "My federal return", jurisdiction: "US", taxYear: Number(f.today.slice(0, 4)) - 1 };
+  const taxCreated = await f.call(path, owner, tax);
+  expect(taxCreated.status).toBe(201);
+  expect((await f.call(path, owner, tax)).status).toBe(409);
+  const t = `${path}/${taxCreated.data.id}`;
+  const status = (state: string, version: number, documentRevision?: number) => f.call(`${t}/status`, owner,
+    { status: state, version, documentRevision, date: f.today, detail: "Official acknowledgment", reviewed: true });
+  expect((await status("prepared", 1)).status).toBe(200);
+  expect((await status("submitted", 2)).status).toBe(200);
+  expect((await status("accepted", 3)).status).toBe(400);
+  expect((await f.call(`${t}/revisions`, owner, { version: 3, purpose: "acknowledgment", filename: "acceptance.pdf", data: doc.toString("base64") })).status).toBe(201);
+  expect((await status("accepted", 4, 1)).data.status).toBe("accepted");
+  expect((await f.call(t, owner)).data.history[0]).toMatchObject({ document_revision: 1, status: "accepted" });
 });
 
 it("captures private portfolio values, separates cash modes and keeps prior data when prices expire", async () => {

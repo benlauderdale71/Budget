@@ -50,6 +50,12 @@ const BrokerageImport = lazy(() => import("./pages/BrokerageImport.js").then((mo
 const WalletBalances = lazy(() => import("./pages/WalletBalances.js").then((module) => ({ default: module.WalletBalances })));
 const FundReview = lazy(() => import("./pages/FundReview.js").then((module) => ({ default: module.FundReview })));
 const InvestmentPerformance = lazy(() => import("./pages/InvestmentPerformance.js").then((module) => ({ default: module.InvestmentPerformance })));
+const ServiceReply = lazy(() => import("./pages/ServiceReply.js").then((module) => ({ default: module.ServiceReply })));
+const LegalDocuments = lazy(() => import("./pages/LegalDocuments.js").then((module) => ({ default: module.LegalDocuments })));
+const BankPayments = lazy(() => import("./pages/BankPayments.js").then((module) => ({ default: module.BankPayments })));
+const EncryptedVault = lazy(() => import("./pages/EncryptedVault.js").then((module) => ({ default: module.EncryptedVault })));
+const CreditReviews = lazy(() => import("./pages/CreditReviews.js").then((module) => ({ default: module.CreditReviews })));
+const CardAuthorizationReview = lazy(() => import("./pages/CardAuthorizationReview.js").then((module) => ({ default: module.CardAuthorizationReview })));
 
 interface InstallPrompt extends Event {
   prompt: () => Promise<void>;
@@ -176,12 +182,14 @@ export function App() {
     <Routes>
       <Route path="/login" element={<Auth />} />
       <Route path="/android/sign-in" element={<AndroidSignIn />} />
+      <Route path="/apple/sign-in" element={<AndroidSignIn />} />
       <Route path="/verify" element={<VerifyEmail />} />
       <Route path="/reset" element={<ResetPassword />} />
       <Route path="/dev/mail" element={<DevMail />} />
       <Route path="/privacy" element={<PrivacyPolicy />} />
       <Route path="/delete-account" element={<AccountDeletion />} />
       <Route path="/invite/:token" element={<Invite />} />
+      <Route path="/service-reply" element={<Suspense fallback={<Loading />}><ServiceReply /></Suspense>} />
       <Route path="*" element={<Shell><Routes>
         <Route path="/" element={<Home />} />
         <Route path="/plan" element={<Plan />} />
@@ -207,6 +215,12 @@ export function App() {
         <Route path="/invoices" element={<Suspense fallback={<Loading />}><Invoices /></Suspense>} />
         <Route path="/rentals" element={<Suspense fallback={<Loading />}><Rentals /></Suspense>} />
         <Route path="/tax-worksheet" element={<Suspense fallback={<Loading />}><TaxWorksheet /></Suspense>} />
+        <Route path="/tax-filing" element={<Suspense fallback={<Loading />}><LegalDocuments kind="tax" /></Suspense>} />
+        <Route path="/bank-payments" element={<Suspense fallback={<Loading />}><BankPayments /></Suspense>} />
+        <Route path="/encrypted-vault" element={<Suspense fallback={<Loading />}><EncryptedVault /></Suspense>} />
+        <Route path="/credit-reviews" element={<Suspense fallback={<Loading />}><CreditReviews /></Suspense>} />
+        <Route path="/card-authorization-review" element={<Suspense fallback={<Loading />}><CardAuthorizationReview /></Suspense>} />
+        <Route path="/estate-documents" element={<Suspense fallback={<Loading />}><LegalDocuments kind="estate" /></Suspense>} />
         <Route path="/statement-matching" element={<Suspense fallback={<Loading />}><StatementMatching /></Suspense>} />
         <Route path="/long-range-plan" element={<Suspense fallback={<Loading />}><LongRangePlan /></Suspense>} />
         <Route path="/currency-report" element={<Suspense fallback={<Loading />}><CurrencyReport /></Suspense>} />

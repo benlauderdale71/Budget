@@ -1,0 +1,26 @@
+import { useState } from "react";
+import { api } from "../api.js";
+import { scoped,useSession } from "../session.js";
+import { ErrorNote,Money,Notice,Page,useLoad } from "../ui.js";
+
+export function CardAuthorizationReview() {
+  const s=useSession(),[tick,refresh]=useState(0);
+  const hidden=Boolean(s.offline||s.user?.privacyMode);
+  const path=scoped(s.householdId,"/issuing-sandbox",s.spaceId);
+  const state=useLoad(()=>hidden?Promise.resolve(undefined):api<{cards:{label:string;maxMinor:number}[];
+    decisions:{authorization_id:string;amount_minor:number;approved:boolean;reason:string;created_at:string}[]}>(path,{cache:"no-store"}),[path,tick,hidden]);
+  return <Page title="Envelope card testing" lede="Review test authorization decisions against assigned budget envelopes.">
+    {hidden&&<Notice>Go online and show amounts to review test card activity.</Notice>}
+    {state.error&&<ErrorNote message={state.error}/>}
+    {!hidden&&state.data&&<section className="card">
+      <p>Stripe Issuing sandbox. Authorization decisions apply to enrolled test cards in USD.</p>
+      {state.data.cards.map((card,index)=><p key={index}>{card.label} · per-authorization cap <Money currency="USD" minor={card.maxMinor}/></p>)}
+      {!state.data.cards.length&&<Notice>An enrolled Stripe Issuing test card is required.</Notice>}
+      <button type="button" className="btn-secondary" onClick={()=>refresh((n)=>n+1)}>Refresh test authorizations</button>
+      <ul className="workspace-list">{state.data.decisions.map((row)=><li key={row.authorization_id}>
+        <strong>{row.approved?"Approved":"Declined"} · <Money currency="USD" minor={row.amount_minor}/></strong>
+        <span>{new Date(row.created_at).toLocaleString()} · {row.reason}</span>
+      </li>)}</ul>
+    </section>}
+  </Page>;
+}

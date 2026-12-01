@@ -1,0 +1,35 @@
+export type VaultEnvelope = { format: 1; owner: string; space: string; iv: string; ciphertext: string };
+const codec = new TextEncoder();
+function encode(bytes: Uint8Array) {
+  let raw = "";
+  for (let index = 0; index < bytes.length; index += 8192) raw += String.fromCharCode(...bytes.subarray(index,index+8192));
+  return btoa(raw).replaceAll("+","-").replaceAll("/","_").replace(/=+$/,"");
+}
+function decode(value: string): Uint8Array<ArrayBuffer> {
+  return Uint8Array.from(atob(value.replaceAll("-","+").replaceAll("_","/")), (char)=>char.charCodeAt(0));
+}
+const associated = (owner: string, space: string) => codec.encode(JSON.stringify(["budget-vault",1,owner,space]));
+export function createVaultKey() {
+  return encode(crypto.getRandomValues(new Uint8Array(32)));
+}
+async function key(value: string) {
+  const token = value.trim();
+  if (!/^[\w-]{43}$/.test(token)) throw new Error("Use the 43-character recovery key from the original vault.");
+  const bytes = decode(token);
+  if (bytes.length !== 32 || encode(bytes) !== token) throw new Error("The vault recovery key is invalid.");
+  return crypto.subtle.importKey("raw",bytes,"AES-GCM",false,["encrypt","decrypt"]);
+}
+export async function sealVault(owner: string, space: string, text: string, recovery: string): Promise<VaultEnvelope> {
+  const iv = crypto.getRandomValues(new Uint8Array(12)), plain = codec.encode(text);
+  if (plain.length > 600000) throw new Error("Keep the vault below 600 KB.");
+  const ciphertext = await crypto.subtle.encrypt({ name:"AES-GCM",iv,additionalData:associated(owner,space) },await key(recovery),plain);
+  return {format:1,owner,space,iv:encode(iv),ciphertext:encode(new Uint8Array(ciphertext))};
+}
+export async function openVault(envelope: VaultEnvelope, owner: string, space: string, recovery: string) {
+  if (envelope.format !== 1 || envelope.owner !== owner || envelope.space !== space) throw new Error("This file does not belong to this user and budget space.");
+  try {
+    const plain = await crypto.subtle.decrypt({name:"AES-GCM",iv:decode(envelope.iv),additionalData:associated(owner,space)},
+      await key(recovery),decode(envelope.ciphertext));
+    return new TextDecoder("utf-8",{fatal:true}).decode(plain);
+  } catch { throw new Error("Could not unlock the vault. Check its recovery key and encrypted file."); }
+}

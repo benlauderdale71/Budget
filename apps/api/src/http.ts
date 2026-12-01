@@ -17,6 +17,10 @@ import { statementDraft, statementFileType } from "./statement-pdf.js";
 import { readBillDocument } from "./bill-document-reader.js";
 import { mountHouseholdTools, coverageFor, correctFutureImport } from "./household-tools.js";
 import { mountPlanningWorkspaces } from "./planning-workspaces.js";
+import { mountExternalPayments } from "./external-payments.js";
+import { mountEncryptedVault } from "./encrypted-vault.js";
+import { mountCreditReviews } from "./credit-reviews.js";
+import { mountIssuingSandbox } from "./issuing-sandbox.js";
 import { mountCurrencyReports } from "./currency-reports.js";
 import { mountBrokerageImports } from "./brokerage-import.js";
 import { mountPhysicalAssets } from "./physical-assets.js";
@@ -299,7 +303,8 @@ export function createApp(db: Database) {
   });
 
   const mobileProof = z.string().regex(/^[A-Za-z0-9_-]{43}$/);
-  app.post("/api/auth/android/authorize", async (c) => {
+  for (const platform of ["android", "apple"] as const) {
+  app.post(`/api/auth/${platform}/authorize`, async (c) => {
     const { state, challenge } = z.object({ state: mobileProof, challenge: mobileProof }).parse(await c.req.json());
     const now = nowIso();
     const browser = await db.query(
@@ -307,37 +312,39 @@ export function createApp(db: Database) {
        WHERE s.token_hash = $1 AND s.revoked_at IS NULL AND s.expires_at > $2 AND u.deleted_at IS NULL`,
       [bearerHash(c), now],
     );
-    if (!browser.length) throw new ApiError(401, "Sign in on the website to connect the Android app.");
-    limit(`android-authorize:${browser[0].id}`, 15);
+    if (!browser.length) throw new ApiError(401, "Sign in on the website to connect the mobile app.");
+    limit(`mobile-authorize:${browser[0].id}`, 15);
     const code = randomToken();
     await db.tx(async () => {
       await db.query("DELETE FROM android_login_codes WHERE expires_at <= $1", [now]);
       await db.query(
-        `INSERT INTO android_login_codes (code_hash, browser_session_id, challenge, state, expires_at)
-         VALUES ($1,$2,$3,$4,$5)`,
-        [sha256(code), browser[0].id, challenge, state, new Date(Date.now() + 120_000).toISOString()],
+        `INSERT INTO android_login_codes (code_hash, browser_session_id, challenge, state, expires_at, platform)
+         VALUES ($1,$2,$3,$4,$5,$6)`,
+        [sha256(code), browser[0].id, challenge, state, new Date(Date.now() + 120_000).toISOString(),platform],
       );
     });
     return c.json({ code });
   });
 
-  app.post("/api/auth/android/exchange", async (c) => {
+  app.post(`/api/auth/${platform}/exchange`, async (c) => {
     const { code, verifier, state } = z.object({ code: mobileProof, verifier: mobileProof, state: mobileProof }).parse(await c.req.json());
     const challenge = createHash("sha256").update(verifier).digest("base64url");
     const result = await db.tx(async () => {
       const claimed = await db.query(
         `DELETE FROM android_login_codes c USING sessions s, users u
-         WHERE c.code_hash = $1 AND c.challenge = $2 AND c.state = $3 AND c.expires_at > $4
+         WHERE c.code_hash = $1 AND c.challenge = $2 AND c.state = $3 AND c.expires_at > $4 AND c.platform = $5
            AND s.id = c.browser_session_id AND u.id = s.user_id AND s.expires_at > $4 AND s.revoked_at IS NULL AND u.deleted_at IS NULL
          RETURNING s.user_id`,
-        [sha256(code), challenge, state, nowIso()],
+        [sha256(code), challenge, state, nowIso(),platform],
       );
       if (!claimed.length) throw new ApiError(401, "This phone sign-in link expired or was already used. Open website sign-in again.");
       const userId = String(claimed[0].user_id);
-      return { token: await startSession(userId, "Budget HQ Pro for Android"), user: await publicUser(userId) };
+      return { token: await startSession(userId, platform === "apple" ? "Budget HQ Pro for iOS" : "Budget HQ Pro for Android"), user: await publicUser(userId) };
     });
     return c.json(result);
   });
+
+  }
 
   app.post("/api/auth/demo", async (c) => {
     if (!demoLoginAllowed()) throw new ApiError(404, "Not found");
@@ -3040,6 +3047,10 @@ export function createApp(db: Database) {
   mountBillImport(app, db, { actor, assertSpace, mustAccount, createBill: (me, hid, raw) => createBill(db, me, hid, raw, incomeHooks()) });
   mountHouseholdTools(app, db, actor);
   mountPlanningWorkspaces(app, db, actor, limit);
+  mountExternalPayments(app, db, actor, limit);
+  mountEncryptedVault(app, db, actor);
+  mountCreditReviews(app, db, actor);
+  mountIssuingSandbox(app, db, actor);
   mountCurrencyReports(app, db, actor, limit);
   mountBrokerageImports(app, db, actor);
   mountPhysicalAssets(app, db, actor, limit);
