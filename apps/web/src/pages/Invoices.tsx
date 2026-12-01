@@ -1,11 +1,13 @@
+import { useRef, useState } from "react";
 import { addDays } from "@budgetcents/domain/dates";
 import { invoiceTotals, type InvoiceRecord } from "@budgetcents/domain/finance-expansion";
+import { api } from "../api.js";
 import { saveTextFile } from "../device-suite.js";
 import { formatMoney, todayISO } from "../format.js";
-import { useSession } from "../session.js";
-import { Field, Money, Page } from "../ui.js";
+import { scoped, useAccess, useSession } from "../session.js";
+import { ErrorNote, Field, Money, Notice, Page, useFormError, useLoad } from "../ui.js";
 import { AmountField } from "./PlanningWorkspace.js";
-import { WorkspaceLibrary } from "./PlanningWorkspace.js";
+import { WorkspaceLibrary, type SavedWorkspace } from "./PlanningWorkspace.js";
 
 type Line = InvoiceRecord["items"][number];
 type Payment = InvoiceRecord["payments"][number];
@@ -17,26 +19,38 @@ export function Invoices() {
   const today = todayISO();
   const empty: InvoiceRecord = { kind: "invoice", number: "", issuer: "", customer: "", issueDate: today, dueDate: addDays(today, 30), state: "draft", taxBps: 0, items: [], payments: [], notes: "" };
   return <Page title="Invoices & receivables" lede="Prepare a printable invoice and track payments you receive.">
-    <WorkspaceLibrary key={`${s.householdId}:${s.spaceId}`} kind="invoice" empty={empty} createTitle="Client invoice" render={({ value, change, record, list }) => {
-      const open = list.records.flatMap(({ payload }) => payload.kind === "invoice" && payload.state === "issued" ? [invoiceTotals(payload, today)] : []);
-      const outstanding = open.reduce((sum, invoice) => sum + invoice.balanceMinor, 0);
-      const overdue = open.filter((invoice) => invoice.status === "Overdue").reduce((sum, invoice) => sum + invoice.balanceMinor, 0);
-      return <><p>Saved invoices outstanding <Money minor={outstanding} /> · Overdue <Money minor={overdue} /></p><InvoiceForm value={value} change={change} saved={record?.payload === value} /></>;
+    <WorkspaceLibrary key={`${s.householdId}:${s.spaceId}`} kind="invoice" empty={empty} createTitle="Client invoice" render={({ value, change, record, list, dirty }) => {
+      const totals = new Map<string, { outstanding: number; overdue: number }>();
+      for (const { payload } of list.records) {
+        if (payload.kind !== "invoice" || payload.state !== "issued") continue;
+        const currency = payload.currency ?? s.currency;
+        const balance = invoiceTotals(payload, today);
+        const bucket = totals.get(currency) ?? { outstanding: 0, overdue: 0 };
+        bucket.outstanding += balance.balanceMinor;
+        if (balance.status === "Overdue") bucket.overdue += balance.balanceMinor;
+        totals.set(currency, bucket);
+      }
+      return <>
+        {[...totals].map(([currency, bucket]) => <p key={currency}>Saved invoices outstanding <Money minor={bucket.outstanding} currency={currency} /> · Overdue <Money minor={bucket.overdue} currency={currency} /></p>)}
+        <InvoiceForm value={value} change={change} saved={Boolean(record && !dirty)} />
+        {record?.owned && !dirty && value.state === "issued" && <InvoiceReceivables key={record.id} record={record} invoice={value} change={change} />}
+      </>;
     }} />
   </Page>;
 }
 
 function InvoiceForm({ value, change, saved }: { value: InvoiceRecord; change: (next: InvoiceRecord) => void; saved: boolean }) {
   const s = useSession();
+  const currency = value.currency ?? s.currency;
   const today = todayISO();
   const totals = invoiceTotals(value, today);
   const editLine = (key: string, patch: Partial<Line>) => change({ ...value, items: value.items.map((item) => item.key === key ? { ...item, ...patch } : item) });
   const editPayment = (key: string, patch: Partial<Payment>) => change({ ...value, payments: value.payments.map((item) => item.key === key ? { ...item, ...patch } : item) });
   function downloadInvoice() {
-    const money = (minor: number) => html(formatMoney(minor, s.currency));
+    const money = (minor: number) => html(formatMoney(minor, currency));
     const title = `Invoice ${html(value.number)}`;
     const rows = value.items.map((item) => `<tr><td>${html(item.description)}</td><td>${item.quantity}</td><td>${money(item.unitMinor)}</td><td>${money(item.quantity * item.unitMinor)}</td></tr>`).join("");
-    const file = `<!doctype html><html lang="en"><meta charset="utf-8"><title>${title}</title><style>body{font:16px system-ui;color:#15191f;max-width:48rem;margin:2rem auto;padding:0 1rem}table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:.45rem;border-bottom:1px solid #a0a7ad;overflow-wrap:anywhere}p{white-space:pre-wrap;overflow-wrap:anywhere}@media print{body{margin:0;max-width:none}}</style><h1>${title}</h1><p>From ${html(value.issuer)}\nBill to ${html(value.customer)}\nIssued ${html(value.issueDate)}\nDue ${html(value.dueDate)}\nCurrency ${html(s.currency)}</p><table><thead><tr><th>Description</th><th>Quantity</th><th>Unit price</th><th>Amount</th></tr></thead><tbody>${rows}</tbody></table><p>Subtotal ${money(totals.subtotalMinor)}\nTax (${value.taxBps / 100}%) ${money(totals.taxMinor)}\nTotal ${money(totals.totalMinor)}\nPaid ${money(totals.paidMinor)}\nBalance due ${money(totals.balanceMinor)}</p><p>${html(value.notes)}</p></html>`;
+    const file = `<!doctype html><html lang="en"><meta charset="utf-8"><title>${title}</title><style>body{font:16px system-ui;color:#15191f;max-width:48rem;margin:2rem auto;padding:0 1rem}table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:.45rem;border-bottom:1px solid #a0a7ad;overflow-wrap:anywhere}p{white-space:pre-wrap;overflow-wrap:anywhere}@media print{body{margin:0;max-width:none}}</style><h1>${title}</h1><p>From ${html(value.issuer)}\nBill to ${html(value.customer)}\nIssued ${html(value.issueDate)}\nDue ${html(value.dueDate)}\nCurrency ${html(currency)}</p><table><thead><tr><th>Description</th><th>Quantity</th><th>Unit price</th><th>Amount</th></tr></thead><tbody>${rows}</tbody></table><p>Subtotal ${money(totals.subtotalMinor)}\nTax (${value.taxBps / 100}%) ${money(totals.taxMinor)}\nTotal ${money(totals.totalMinor)}\nPaid ${money(totals.paidMinor)}\nBalance due ${money(totals.balanceMinor)}</p><p>${html(value.notes)}</p></html>`;
     saveTextFile(file, `invoice-${value.number.replace(/[^a-z0-9_-]/gi, "_")}.html`, "text/html");
   }
   return <section className="card"><h2>Invoice details</h2>
@@ -54,23 +68,88 @@ function InvoiceForm({ value, change, saved }: { value: InvoiceRecord; change: (
       <div className="workspace-grid">
         <Field label="Description"><input value={item.description} maxLength={150} onChange={(event) => editLine(item.key, { description: event.target.value })} /></Field>
         <Field label="Quantity"><input type="number" min={1} max={10000} step={1} value={item.quantity} onChange={(event) => editLine(item.key, { quantity: Math.trunc(Number(event.target.value)) })} /></Field>
-        <AmountField label="Unit price" value={item.unitMinor} onValue={(minor) => editLine(item.key, { unitMinor: minor ?? 0 })} />
+        <AmountField label="Unit price" currency={currency} value={item.unitMinor} onValue={(minor) => editLine(item.key, { unitMinor: minor ?? 0 })} />
       </div>
       <button className="btn-quiet" type="button" onClick={() => change({ ...value, items: value.items.filter((row) => row.key !== item.key) })}>Remove item</button>
     </fieldset>)}
     <button className="btn-secondary" type="button" disabled={value.items.length >= 50} onClick={() => change({ ...value, items: [...value.items, { key: crypto.randomUUID(), description: "", quantity: 1, unitMinor: 0 }] })}>Add item</button>
     <h3>Payments received</h3>
-    {value.payments.map((payment, index) => <fieldset key={payment.key}><legend>Payment {index + 1}</legend>
+    {value.payments.map((payment, index) => <fieldset key={payment.key}><legend>Payment {index + 1}{payment.transactionId ? " · Linked deposit" : ""}</legend>
       <div className="workspace-grid">
-        <Field label="Date received"><input type="date" min={value.issueDate} max={today} value={payment.date} onChange={(event) => editPayment(payment.key, { date: event.target.value })} /></Field>
-        <AmountField label="Amount received" value={payment.amountMinor} onValue={(minor) => editPayment(payment.key, { amountMinor: minor ?? 0 })} />
+        <Field label="Date received"><input type="date" disabled={Boolean(payment.transactionId)} min={value.issueDate} max={today} value={payment.date} onChange={(event) => editPayment(payment.key, { date: event.target.value })} /></Field>
+        {payment.transactionId ? <p>Amount received <Money minor={payment.amountMinor} currency={currency} /></p>
+          : <AmountField label="Amount received" currency={currency} value={payment.amountMinor} onValue={(minor) => editPayment(payment.key, { amountMinor: minor ?? 0 })} />}
         <Field label="Payment reference"><input value={payment.reference} maxLength={500} onChange={(event) => editPayment(payment.key, { reference: event.target.value })} /></Field>
       </div>
       <button className="btn-quiet" type="button" onClick={() => change({ ...value, payments: value.payments.filter((row) => row.key !== payment.key) })}>Remove payment</button>
     </fieldset>)}
     <button className="btn-secondary" type="button" disabled={value.state !== "issued" || value.payments.length >= 100} onClick={() => change({ ...value, payments: [...value.payments, { key: crypto.randomUUID(), date: today, amountMinor: 0, reference: "" }] })}>Record payment</button>
     <Field label="Customer notes"><textarea maxLength={6000} value={value.notes} onChange={(event) => change({ ...value, notes: event.target.value })} /></Field>
-    <p role="status"><strong>{totals.status}</strong> · Total <Money minor={totals.totalMinor} /> · Received <Money minor={totals.paidMinor} /> · Balance <Money minor={totals.balanceMinor} /></p>
+    <p role="status"><strong>{totals.status}</strong> · Total <Money minor={totals.totalMinor} currency={currency} /> · Received <Money minor={totals.paidMinor} currency={currency} /> · Balance <Money minor={totals.balanceMinor} currency={currency} /></p>
     <button className="btn-secondary" type="button" disabled={!saved || value.state !== "issued" || !!s.user?.privacyMode} onClick={downloadInvoice}>Download printable invoice</button>
   </section>;
+}
+
+type Receivables = {
+  mailConfigured: boolean;
+  matches: { id: string; date: string; amountMinor: number; payee: string; reference: boolean }[];
+  sent: { recipient: string; status: string; accepted_at: string | null; created_at: string }[];
+};
+const deliveryLabels: Record<string, string> = {
+  queued: "Queued", attempted: "Attempting delivery", accepted: "Accepted by mail provider", failed: "Acceptance unconfirmed", expired: "Expired",
+};
+
+function InvoiceReceivables({ record, invoice, change }: { record: SavedWorkspace; invoice: InvoiceRecord; change: (value: InvoiceRecord) => void }) {
+  const session = useSession();
+  const access = useAccess();
+  const form = useFormError();
+  const [busy, setBusy] = useState(false);
+  const [notice, setNotice] = useState("");
+  const pending = useRef<{ key: string; opId: string }>(undefined);
+  const hidden = Boolean(session.user?.privacyMode || session.offline);
+  const base = `/invoices/${record.id}`;
+  const url = scoped(session.householdId, `${base}/receivables`, session.spaceId);
+  const state = useLoad(() => hidden ? Promise.resolve(undefined) : api<Receivables>(url, { cache: "no-store" }),
+    [url, hidden, session.tick, session.incomingRevision]);
+  if (hidden) return null;
+  const currency = invoice.currency ?? session.currency;
+  return <>
+    <section className="card"><h2>Match a posted deposit</h2>
+      <p>Suggestions use an invoice reference or an exact balance match. Verify the payer, then add the linked payment and save the invoice.</p>
+      {state.error && <ErrorNote message={state.error} onRetry={session.bump} />}
+      {state.data && (state.data.matches.length ? <ul className="workspace-list">{state.data.matches.map((candidate) => <li key={candidate.id}>
+        <span>{candidate.date} · {candidate.payee} · <Money minor={candidate.amountMinor} currency={currency} /> · {candidate.reference ? "Invoice reference found" : "Amount match"}</span>
+        <button type="button" className="btn-secondary" disabled={!access.canWrite || invoice.payments.length >= 100} onClick={() => change({ ...invoice,
+          payments: [...invoice.payments, { key: crypto.randomUUID(), date: candidate.date, amountMinor: candidate.amountMinor, reference: invoice.number, transactionId: candidate.id }],
+        })}>Link as payment</button>
+      </li>)}</ul> : <p>No unlinked deposit suggestions.</p>)}
+    </section>
+    <section className="card"><h2>Email this invoice</h2>
+      {state.data?.mailConfigured ? <form onSubmit={(event) => form.run(event, async () => {
+        const element = event.currentTarget;
+        const fields = new FormData(element);
+        const request = { version: record.version, to: String(fields.get("recipient")).trim(), checkout: String(fields.get("checkout") ?? "").trim() || undefined, consent: fields.get("consent") === "on" };
+        const key = JSON.stringify(request);
+        if (pending.current?.key !== key) pending.current = { key, opId: crypto.randomUUID() };
+        setBusy(true); setNotice("");
+        try {
+          await api(scoped(session.householdId, `${base}/delivery`, session.spaceId), { method: "POST", body: JSON.stringify({ ...request, opId: pending.current.opId }) }, { queue: false });
+          pending.current = undefined; element.reset(); setNotice("Invoice queued. Refresh delivery status to check mail provider acceptance."); session.bump();
+        } finally { setBusy(false); }
+      })}>
+        <Field label="Customer email"><input name="recipient" type="email" maxLength={250} required /></Field>
+        {invoiceTotals(invoice, todayISO()).balanceMinor > 0 && <Field label="Optional Stripe or PayPal checkout link"><input name="checkout" type="url" maxLength={1500} /></Field>}
+        <p>Check the payment link amount and currency in your provider account before sending.</p>
+        <label><input name="consent" type="checkbox" required /> Send the saved invoice and any included checkout link to this recipient.</label>
+        {form.error && <ErrorNote message={form.error} />}
+        <p><button className="btn" disabled={busy || !access.canWrite}>Queue invoice email</button></p>
+      </form> : state.data && <Notice>Provider needed. Configure the server’s email service to send invoices.</Notice>}
+      {notice && <Notice>{notice}</Notice>}
+      {state.data?.sent.length ? <><button className="btn-quiet" type="button" onClick={session.bump}>Refresh delivery status</button>
+        <ul className="workspace-list">{state.data.sent.map((item, index) => <li key={`${item.created_at}:${item.recipient}:${index}`}>
+          {item.recipient} · {new Date(item.accepted_at ?? item.created_at).toLocaleString()} · {deliveryLabels[item.status] ?? item.status}
+        </li>)}</ul>
+      </> : null}
+    </section>
+  </>;
 }

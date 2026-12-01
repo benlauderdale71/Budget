@@ -71,6 +71,7 @@ export type GroupExpenseRecord = {
 };
 export type InvoiceRecord = {
   kind: "invoice";
+  currency?: string;
   number: string;
   issuer: string;
   customer: string;
@@ -79,7 +80,7 @@ export type InvoiceRecord = {
   state: "draft" | "issued" | "void";
   taxBps: number;
   items: Array<{ key: string; description: string; quantity: number; unitMinor: number }>;
-  payments: Array<{ key: string; date: string; amountMinor: number; reference: string }>;
+  payments: Array<{ key: string; date: string; amountMinor: number; reference: string; transactionId?: string }>;
   notes: string;
 };
 

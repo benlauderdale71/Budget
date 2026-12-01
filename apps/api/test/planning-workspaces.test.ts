@@ -133,6 +133,48 @@ it("gates emergency handoff files behind distinct approvals, the waiting period 
   expect((await f.request(download, recipient.token)).status).toBe(404);
 });
 
+it("emails a saved invoice once and links a posted deposit without writing another ledger entry", async () => {
+  const f = await fixture();
+  const owner = f.owner.token;
+  const invoice = { kind: "invoice", number: "INV-200", issuer: "Client work", customer: "Customer", issueDate: f.today,
+    dueDate: addDays(f.today, 7), state: "issued", taxBps: 0, notes: "", items: [{ key: "consult", description: "Consulting", quantity: 1, unitMinor: 15000 }], payments: [] };
+  const saved = await f.call(f.base, owner, { title: "Invoice", payload: invoice });
+  expect(saved.status).toBe(200);
+  expect(saved.data.payload.currency).toBe("USD");
+  const invoiceId = saved.data.id;
+  const path = `${f.root}/invoices/${invoiceId}`;
+  const email = { version: saved.data.version, opId: "0955759a-ccc2-4c82-a849-933d142ed2ec", to: "customer@example.com",
+    checkout: "https://buy.stripe.com/fixture", consent: true };
+  vi.stubEnv("BUDGETCENTS_MAIL_ENABLED", "false");
+  expect((await f.call(`${path}/delivery`, owner, email)).status).toBe(503);
+  vi.stubEnv("BUDGETCENTS_MAIL_ENABLED", "true");
+  vi.stubEnv("RESEND_API_KEY", "fixture-key-without-transport");
+  vi.stubEnv("RESEND_FROM", "delivery@example.test");
+  expect((await f.call(`${path}/delivery`, f.helper.token, email)).status).toBe(404);
+  expect((await f.call(`${path}/delivery`, owner, { ...email, checkout: "https://buy.stripe.com.attacker.test/fixture" })).status).toBe(400);
+  expect((await f.call(`${path}/delivery`, owner, { ...email, version: 99 })).status).toBe(409);
+  expect(await f.call(`${path}/delivery`, owner, email)).toMatchObject({ status: 202, data: { duplicate: false } });
+  expect(await f.call(`${path}/delivery`, owner, email)).toMatchObject({ status: 202, data: { duplicate: true } });
+  expect((await f.call(`${path}/delivery`, owner, { ...email, to: "other@example.com" })).status).toBe(409);
+  const sent = await db.query("SELECT body,to_email FROM outbox WHERE subject='Invoice INV-200'");
+  expect(sent).toEqual([{ body: expect.stringContaining(email.checkout), to_email: email.to }]);
+
+  const account = await f.call(`${f.root}/accounts`, owner, { name: "Client deposits", kind: "checking", spaceId: f.spaceId });
+  const txn = await f.call(`${f.root}/transactions`, owner, { date: f.today, accountId: account.data.id, spaceId: f.spaceId,
+    payee: "Deposit from customer INV-200", type: "income", amountMinor: 5000, bankStatus: "posted", splits: [] });
+  expect(txn.status).toBe(201);
+  const receivables = (await f.call(`${path}/receivables`, owner)).data;
+  expect(receivables.matches).toEqual([expect.objectContaining({ id: txn.data.id, reference: true })]);
+  expect(receivables.sent).toEqual([expect.objectContaining({ recipient: email.to, status: "queued" })]);
+  const payment = { key: "deposit", date: f.today, amountMinor: 5000, reference: invoice.number, transactionId: txn.data.id };
+  const save = (payments: unknown[]) => f.call(f.base, owner, { title: "Invoice", id: invoiceId, version: saved.data.version, payload: { ...invoice, payments } });
+  expect((await save([{ ...payment, amountMinor: 4000 }])).status).toBe(409);
+  expect((await save([payment])).status).toBe(200);
+  expect((await f.call(`${path}/receivables`, owner)).data.matches).toEqual([]);
+  expect((await f.call(f.base, owner, { title: "Another invoice", payload: { ...invoice, number: "INV-201", payments: [payment] } })).status).toBe(409);
+  expect(await db.query("SELECT id FROM transactions WHERE account_id=$1", [account.data.id])).toEqual([{ id: txn.data.id }]);
+});
+
 it("keeps a recorded mileage trip private and rejects a trip filed in the wrong year", async () => {
   const f = await fixture();
   const year = Number(f.today.slice(0, 4));

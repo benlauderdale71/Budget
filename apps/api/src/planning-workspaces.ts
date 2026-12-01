@@ -13,6 +13,7 @@ import { findRecurringCharges, groupBalances, invoiceTotals, merchantKey, refund
 import { commerceCandidates, commerceReference, isPublicWalletAddress, maskPaymentReference, rentalRecordError, taxWorksheet } from "@budgetcents/domain/operations";
 import { longPlanError } from "@budgetcents/domain/lifetime-plan";
 import { emergencyGrant, mountEmergencyHandoffs } from "./emergency-handoffs.js";
+import { mountInvoiceService, saveInvoiceDepositLinks } from "./invoice-service.js";
 import { publicWallet, readWalletBalance } from "./wallet-balances.js";
 import { amazonChargeSuggestions, amazonGroupError } from "@budgetcents/domain/amazon-matching";
 import { performanceError } from "@budgetcents/domain/performance";
@@ -95,10 +96,10 @@ const payload = z.discriminatedUnion("kind", [
     settlements: z.array(z.object({ key: identifier, date, from: identifier, to: identifier, amountMinor: money.positive() })).max(100).refine(uniqueRows),
   }),
   z.object({
-    kind: z.literal("invoice"), number: label, issuer: label, customer: label, issueDate: date, dueDate: date,
+    kind: z.literal("invoice"), currency: z.string().regex(/^[A-Z]{3}$/).optional(), number: label, issuer: label, customer: label, issueDate: date, dueDate: date,
     state: z.enum(["draft", "issued", "void"]), taxBps: z.number().int().min(0).max(10000), notes,
     items: z.array(z.object({ key: identifier, description: label, quantity: z.number().int().min(1).max(10000), unitMinor: z.number().int().min(0).max(100000000) })).max(50).refine(uniqueRows),
-    payments: z.array(z.object({ key: identifier, date, amountMinor: money.positive(), reference: small })).max(100).refine(uniqueRows),
+    payments: z.array(z.object({ key: identifier, date, amountMinor: money.positive(), reference: small, transactionId: identifier.optional() })).max(100).refine(uniqueRows),
   }),
   z.object({ kind: z.literal("mileage"), year: z.number().int().min(1900).max(2200), unit: z.enum(["mi", "km"]), rateMinor: z.number().min(0).max(100000), trips: z.array(z.object({ key: identifier, date, origin: label, destination: label, purpose: small, distanceHundredths: z.number().int().min(1).max(10000000), business: z.boolean(), parkingMinor: money, tollsMinor: money })).max(365).refine(uniqueRows), }),
   z.object({ kind: z.literal("commitment"), committedMinor: money, events: z.array(z.object({ key: identifier, date, label, type: z.enum(["call", "distribution"]), amountMinor: money.positive(), settled: z.boolean() })).max(150).refine(uniqueRows), notes }),
@@ -131,6 +132,7 @@ function view(row: Row, userId: string): WorkspaceRecord {
 export function mountPlanningWorkspaces(app: Hono, db: Database, actor: (context: Context) => Promise<Actor>, limit: (key: string, max: number) => void) {
   const base = "/api/households/:hid/planning-workspaces";
   mountEmergencyHandoffs(app, db, actor);
+  mountInvoiceService(app, db, actor);
   const benchmarkCache = new Map<BenchmarkSymbol, { until: number; points: ReturnType<typeof loadMonthlyBenchmark> }>();
   app.use(base, bodyLimit({ maxSize: 160_000 }));
   app.use(`${base}/documents`, bodyLimit({ maxSize: 8_200_000 }));
@@ -663,6 +665,10 @@ export function mountPlanningWorkspaces(app: Hono, db: Database, actor: (context
         catch (error) { throw new ApiError(400, error instanceof Error ? error.message : "Review the group expenses and settlements."); }
       }
       if (value.kind === "invoice") {
+        const [priorInvoice] = body.id ? await db.query<Row>("SELECT * FROM planning_workspaces WHERE id=$1 AND household_id=$2 AND space_id=$3 AND owner_user_id=$4 AND kind='invoice'",
+          [body.id, hid, loaded.spaceId, me.id]) : [];
+        const previous = priorInvoice ? view(priorInvoice, me.id).payload : undefined;
+        value.currency = (previous?.kind === "invoice" ? previous.currency : undefined) ?? loaded.member.currency;
         const totals = invoiceTotals(value, today);
         if (value.dueDate < value.issueDate || (value.state === "issued" && (value.issueDate > today || totals.totalMinor <= 0))) throw new ApiError(400, "Use a due date on or after the issue date and include a positive invoice total before issuing.");
         if ((value.state === "draft" && value.payments.length) || value.payments.some((payment) => payment.date < value.issueDate || payment.date > today) || totals.paidMinor > totals.totalMinor) throw new ApiError(400, "Recorded payments must be dated between issue and today and fit within the invoice total.");
@@ -706,6 +712,7 @@ export function mountPlanningWorkspaces(app: Hono, db: Database, actor: (context
           WHERE id=$6 AND household_id=$7 AND space_id=$8 AND owner_user_id=$9 AND version=$10 AND kind=$11 RETURNING *`,
         [body.title, JSON.stringify(value), recipient, expires, nowIso(), body.id, hid, loaded.spaceId, me.id, body.version ?? -1, value.kind]);
         if (!updated) throw new ApiError(409, "This record changed or is unavailable. Reload the workspace before saving.");
+        if (value.kind === "invoice") await saveInvoiceDepositLinks(db, loaded, updated.id, value);
         if (value.kind === "handoff") await audit(db, hid, me.id, "handoff.update", "Updated household handoff access", "planning_workspace", updated.id, { visibility: "private", ownerUserId: me.id });
         return view(updated, me.id);
       }
@@ -713,6 +720,7 @@ export function mountPlanningWorkspaces(app: Hono, db: Database, actor: (context
       if (Number(count.total) >= 100) throw new ApiError(400, "Remove an old record before saving more than 100 planning records.");
       const [created] = await db.query<Row>(`INSERT INTO planning_workspaces(id,household_id,space_id,owner_user_id,recipient_user_id,expires_on,kind,title,payload_json,updated_at)
         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING *`, [id(), hid, loaded.spaceId, me.id, recipient, expires, value.kind, body.title, JSON.stringify(value), nowIso()]);
+      if (value.kind === "invoice") await saveInvoiceDepositLinks(db, loaded, created.id, value);
       if (value.kind === "handoff") await audit(db, hid, me.id, "handoff.create", "Saved household handoff", "planning_workspace", created.id, { visibility: "private", ownerUserId: me.id });
       return view(created, me.id);
     }));
