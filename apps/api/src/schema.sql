@@ -1210,6 +1210,22 @@ CREATE TABLE IF NOT EXISTS planning_workspaces (
 );
 CREATE INDEX IF NOT EXISTS planning_workspaces_owner ON planning_workspaces(household_id,space_id,owner_user_id);
 CREATE INDEX IF NOT EXISTS planning_workspaces_recipient ON planning_workspaces(household_id,recipient_user_id,expires_on);
+CREATE TABLE IF NOT EXISTS emergency_handoffs (
+  record_id text PRIMARY KEY REFERENCES planning_workspaces(id) ON DELETE CASCADE,
+  workspace_version integer NOT NULL,
+  generation text NOT NULL,
+  recipient_id text NOT NULL,
+  approver_a text NOT NULL,
+  approver_b text NOT NULL,
+  delay_hours integer NOT NULL,
+  access_days integer NOT NULL,
+  approved_a_at text,
+  approved_b_at text,
+  release_at text,
+  expires_at text,
+  received_at text,
+  cancelled_at text
+);
 CREATE TABLE IF NOT EXISTS group_expense_access (
   record_id text NOT NULL REFERENCES planning_workspaces(id) ON DELETE CASCADE,
   household_id text NOT NULL,

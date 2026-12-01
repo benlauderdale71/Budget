@@ -12,6 +12,7 @@ import { evidenceZip } from "./evidence-zip.js";
 import { findRecurringCharges, groupBalances, invoiceTotals, merchantKey, refundProgress } from "@budgetcents/domain/finance-expansion";
 import { commerceCandidates, commerceReference, isPublicWalletAddress, maskPaymentReference, rentalRecordError, taxWorksheet } from "@budgetcents/domain/operations";
 import { longPlanError } from "@budgetcents/domain/lifetime-plan";
+import { emergencyGrant, mountEmergencyHandoffs } from "./emergency-handoffs.js";
 import { publicWallet, readWalletBalance } from "./wallet-balances.js";
 import { amazonChargeSuggestions, amazonGroupError } from "@budgetcents/domain/amazon-matching";
 import { performanceError } from "@budgetcents/domain/performance";
@@ -129,6 +130,7 @@ function view(row: Row, userId: string): WorkspaceRecord {
 
 export function mountPlanningWorkspaces(app: Hono, db: Database, actor: (context: Context) => Promise<Actor>, limit: (key: string, max: number) => void) {
   const base = "/api/households/:hid/planning-workspaces";
+  mountEmergencyHandoffs(app, db, actor);
   const benchmarkCache = new Map<BenchmarkSymbol, { until: number; points: ReturnType<typeof loadMonthlyBenchmark> }>();
   app.use(base, bodyLimit({ maxSize: 160_000 }));
   app.use(`${base}/documents`, bodyLimit({ maxSize: 8_200_000 }));
@@ -154,10 +156,11 @@ export function mountPlanningWorkspaces(app: Hono, db: Database, actor: (context
     return c.json({ configured: true, name: symbol, points: (await item.points).filter((point) => point.date <= today) });
   });
   async function readRow(hid: string, userId: string, today: string, recordId: string) {
-    const [row] = await db.query<Row>(`SELECT w.* FROM planning_workspaces w WHERE w.household_id=$1 AND w.id=$2 AND (
+    const [row] = await db.query<Row>(`SELECT w.* FROM planning_workspaces w LEFT JOIN emergency_handoffs e ON e.record_id=w.id WHERE w.household_id=$1 AND w.id=$2 AND (
       w.owner_user_id=$3 OR (w.kind='handoff' AND w.recipient_user_id=$3 AND w.expires_on>=$4
         AND EXISTS (SELECT 1 FROM memberships m WHERE m.household_id=w.household_id AND m.user_id=w.owner_user_id)
-        AND EXISTS (SELECT 1 FROM users u WHERE u.id=$3 AND u.email_verified_at IS NOT NULL AND u.deleted_at IS NULL)))`, [hid, recordId, userId, today]);
+        AND EXISTS (SELECT 1 FROM users u WHERE u.id=$3 AND u.email_verified_at IS NOT NULL AND u.deleted_at IS NULL))
+        OR (w.kind='handoff' AND ${emergencyGrant("$3", "$5")}))`, [hid, recordId, userId, today, nowIso()]);
     if (!row) throw new ApiError(404, "Planning record unavailable.");
     return row;
   }
@@ -471,17 +474,21 @@ export function mountPlanningWorkspaces(app: Hono, db: Database, actor: (context
   app.get(base, async (c) => {
     const { me, hid, today } = await context(c);
     const loaded = await loadSpace(db, me, hid, c.req.query("spaceId"));
-    const rows = await db.query<Row & { group_permission?: "view" | "edit" }>(`SELECT w.*,g.permission AS group_permission FROM planning_workspaces w
+    const release = emergencyGrant("$2", "$5");
+    const rows = await db.query<Row & { group_permission?: "view" | "edit"; emergency_expires_at: string | null }>(`SELECT w.*,g.permission AS group_permission,
+      CASE WHEN ${release} THEN e.expires_at END AS emergency_expires_at FROM planning_workspaces w
+      LEFT JOIN emergency_handoffs e ON e.record_id=w.id
       LEFT JOIN (${groupGrants}) AS g ON g.id=w.id WHERE w.household_id=$1 AND (
       (w.owner_user_id=$2 AND w.space_id=$3) OR (w.kind='handoff' AND w.recipient_user_id=$2 AND w.expires_on>=$4
       AND EXISTS (SELECT 1 FROM memberships m WHERE m.household_id=w.household_id AND m.user_id=w.owner_user_id)
       AND EXISTS (SELECT 1 FROM users u WHERE u.id=$2 AND u.email_verified_at IS NOT NULL AND u.deleted_at IS NULL))
-      OR (w.kind='group-expenses' AND g.id IS NOT NULL)) ORDER BY updated_at DESC,id`, [hid, me.id, loaded.spaceId, today]);
+      OR (w.kind='handoff' AND ${release})
+      OR (w.kind='group-expenses' AND g.id IS NOT NULL)) ORDER BY w.updated_at DESC,w.id`, [hid, me.id, loaded.spaceId, today, nowIso()]);
     const recipients = await db.query<{ id: string; name: string }>(`SELECT u.id,u.display_name AS name FROM memberships m JOIN users u ON u.id=m.user_id
       WHERE m.household_id=$1 AND u.id<>$2 AND u.email_verified_at IS NOT NULL AND u.deleted_at IS NULL ORDER BY u.display_name,u.id`, [hid, me.id]);
     c.header("Cache-Control", "no-store");
     const records = await Promise.all(rows.map(async (row) => {
-      const record = view(row, me.id);
+      const record = { ...view(row, me.id), ...(row.emergency_expires_at ? { emergencyExpiresAt: row.emergency_expires_at } : {}) };
       if (record.payload.kind === "group-expenses" && !record.owned) return { ...record, canEdit: row.group_permission === "edit" && canWrite(loaded.member.role) };
       if (record.payload.kind !== "handoff" || !record.payload.documentIds.length) return record;
       const documents = await db.query<{ id: string; filename: string }>("SELECT id,filename FROM physical_asset_documents WHERE household_id=$1 AND owner_user_id=$2 AND id=ANY($3::text[])", [hid, row.owner_user_id, record.payload.documentIds]);
@@ -714,7 +721,11 @@ export function mountPlanningWorkspaces(app: Hono, db: Database, actor: (context
   app.delete(`${base}/:recordId`, async (c) => {
     const { me, hid } = await context(c);
     const version = z.coerce.number().int().positive().parse(c.req.query("version"));
-    const removed = await db.query("DELETE FROM planning_workspaces WHERE id=$1 AND household_id=$2 AND owner_user_id=$3 AND version=$4 RETURNING id", [c.req.param("recordId"), hid, me.id, version]);
+    const removed = await db.tx(async () => {
+      await lockHousehold(db, hid);
+      await requireMember(db, me.id, hid);
+      return db.query("DELETE FROM planning_workspaces WHERE id=$1 AND household_id=$2 AND owner_user_id=$3 AND version=$4 RETURNING id", [c.req.param("recordId"), hid, me.id, version]);
+    });
     if (!removed.length) throw new ApiError(409, "The record changed or is unavailable.");
     return c.json({ ok: true });
   });

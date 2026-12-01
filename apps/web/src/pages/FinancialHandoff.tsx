@@ -8,6 +8,7 @@ import { scoped, useSession } from "../session.js";
 import { ErrorNote, Field, Money, Notice, Page, useLoad } from "../ui.js";
 import { WorkspaceTasks } from "./HouseholdPlanning.js";
 import { WorkspaceLibrary, type SavedWorkspace, type WorkspaceList } from "./PlanningWorkspace.js";
+import { EmergencyHandoffInbox, EmergencyHandoffSetup } from "./EmergencyHandoff.js";
 
 type Handoff = Extract<WorkspacePayload, { kind: "handoff" }>;
 type Bill = { id: string; kind: string; status: string; name: string; date: string; amountMinor: number };
@@ -17,11 +18,12 @@ export function FinancialHandoff() {
   const s = useSession();
   return <Page title="Household financial handoff" lede="Prepare the bills, contacts and files a trusted household member would need if you were away."
     actions={<Link className="btn-secondary" to="/household">Manage household members</Link>}>
-    <WorkspaceLibrary key={`${s.householdId}:${s.spaceId}`} kind="handoff" empty={empty} createTitle="Household handoff" render={({ value, change, record, list }) => <HandoffPlan value={value} change={change} record={record} list={list} />} />
+    <EmergencyHandoffInbox key={s.householdId} />
+    <WorkspaceLibrary key={`${s.householdId}:${s.spaceId}`} kind="handoff" empty={empty} createTitle="Household handoff" render={({ value, change, record, list, dirty }) => <HandoffPlan value={value} change={change} record={record} list={list} dirty={dirty} />} />
   </Page>;
 }
 
-function HandoffPlan({ value, change, record, list }: { value: Handoff; change: (value: Handoff) => void; record?: SavedWorkspace; list: WorkspaceList }) {
+function HandoffPlan({ value, change, record, list, dirty }: { value: Handoff; change: (value: Handoff) => void; record?: SavedWorkspace; list: WorkspaceList; dirty: boolean }) {
   const s = useSession();
   const [practice, setPractice] = useState(false);
   const [completed, setCompleted] = useState<string[]>([]);
@@ -56,7 +58,7 @@ function HandoffPlan({ value, change, record, list }: { value: Handoff; change: 
   </section>;
 
   if (received) return <>
-    <Notice>Shared with this sign-in through {value.expires}. The checklist reflects what the owner saved.</Notice>
+    <Notice>{record?.emergencyExpiresAt ? `Emergency access expires ${new Date(record.emergencyExpiresAt).toLocaleString()}.` : `Shared with this sign-in through ${value.expires}.`} The checklist reflects what the owner saved.</Notice>
     <section className="card"><h2>Bills and responsibilities</h2><WorkspaceTasks tasks={value.tasks} readOnly onChange={() => undefined} /></section>
     <section className="card"><h2>Contacts and instructions</h2><h3>Contacts</h3><p className="workspace-preline">{value.contacts || "No contacts shared."}</p><h3>Instructions</h3><p className="workspace-preline">{value.instructions || "No instructions shared."}</p>
       <h3>Shared documents</h3>{record?.documents?.length ? <ul className="workspace-list">{record.documents.map((doc) => <li key={doc.id}><button className="btn-secondary" type="button" disabled={!canDownload} onClick={() => download(doc)}>{doc.filename}</button></li>)}</ul> : <p>No documents available.</p>}
@@ -74,6 +76,8 @@ function HandoffPlan({ value, change, record, list }: { value: Handoff; change: 
       {value.recipientId && <Field label="Access expires after this date"><input type="date" min={today} max={addDays(today, 90)} value={value.expires} onChange={(event) => change({ ...value, expires: event.target.value })} /></Field>}</div>
       <p className="muted">Save to grant or revoke access. The recipient must sign in as a verified member and sees the selected handoff under All tools. Avoid entering passwords, recovery codes or full account numbers.</p>
     </section>
+    {record?.owned && record.payload.kind === "handoff" && !record.payload.recipientId && !value.recipientId && !dirty &&
+      <EmergencyHandoffSetup key={`${record.id}:${record.version}`} record={record} recipients={list.recipients} />}
     <section className="card"><h2>Bills and responsibilities</h2>
       <details><summary>Add from the next 30 days of scheduled bills</summary>
         {calendar.error && <ErrorNote message={calendar.error} />}

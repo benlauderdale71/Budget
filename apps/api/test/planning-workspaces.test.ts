@@ -34,7 +34,7 @@ async function fixture() {
   const today = snapshot.asOf as string, spaceId = dashboard.spaceId as string;
   const evidence = Buffer.from("Fixture's private proof of purchase.");
   await db.query("INSERT INTO physical_asset_documents(id,household_id,owner_user_id,filename,data_base64,fingerprint,size_bytes,created_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8)", ["proof", hid, owner.id, "receipt.txt", evidence.toString("base64"), "fixture", evidence.length, new Date().toISOString()]);
-  return { app, request, call, owner, helper, other, root, base, hid, today, spaceId, evidence };
+  return { app, request, call, person, owner, helper, other, root, base, hid, today, spaceId, evidence };
 }
 
 it("saves a private investment comparison and rejects duplicated dates and a foreign benchmark currency", async () => {
@@ -71,6 +71,66 @@ it("round-trips a private historical stress scenario and validates range, curren
   expect((await save({ ...payload, currency: "EUR" })).status).toBe(400);
   expect((await save({ ...payload, historicalMix: { ...payload.historicalMix, first: 2000 } })).status).toBe(400);
   expect((await save({ ...payload, historicalMix: { ...payload.historicalMix, weights: { ...payload.historicalMix.weights, i: 1 } } })).status).toBe(400);
+});
+
+it("gates emergency handoff files behind distinct approvals, the waiting period and revocable access", async () => {
+  const f = await fixture();
+  const recipient = await f.person("Recipient");
+  vi.stubEnv("BUDGETCENTS_MAIL_ENABLED", "true");
+  vi.stubEnv("RESEND_API_KEY", "fixture-key-without-transport");
+  vi.stubEnv("RESEND_FROM", "delivery@example.test");
+  await db.query("INSERT INTO memberships(household_id,user_id,role,created_at) VALUES($1,$2,'readonly',$3)", [f.hid, recipient.id, new Date().toISOString()]);
+  const payload = { kind: "handoff", recipientId: "", expires: "", tasks: [], contacts: "Private emergency contact", instructions: "", documentIds: ["proof"] };
+  const saved = await f.call(f.base, f.owner.token, { title: "Private handoff", payload });
+  expect(saved.status).toBe(200);
+  const recordId = saved.data.id;
+  const route = `${f.root}/emergency-handoffs`;
+  const arm = { version: saved.data.version, recipient: recipient.id, approvers: [f.helper.id, f.other.id], delayHours: 24, accessDays: 3, consent: true };
+  expect((await f.call(`${route}/${recordId}/arm`, f.owner.token, { ...arm, recipient: f.helper.id })).status).toBe(400);
+  expect((await f.call(`${route}/${recordId}/arm`, f.owner.token, arm)).status).toBe(201);
+  const inbox = async (token: string) => (await f.call(route, token)).data.policies[0];
+  const entry = await inbox(f.helper.token);
+  expect(entry).toMatchObject({ approvals: 0, state: "armed", role: "approver" });
+  expect(JSON.stringify(entry)).not.toContain(payload.contacts);
+  const decide = (token: string, action: string) => f.call(`${route}/${recordId}/decision`, token, { generation: entry.generation, action });
+  const download = `${f.base}/${recordId}/document/proof`;
+  expect((await f.call(download, recipient.token)).status).toBe(404);
+  expect((await decide(recipient.token, "approve")).status).toBe(403);
+  expect((await decide(f.helper.token, "approve")).status).toBe(200);
+  expect((await decide(f.helper.token, "approve")).status).toBe(200);
+  expect(await inbox(f.owner.token)).toMatchObject({ approvals: 1, state: "armed" });
+  expect((await decide(f.other.token, "approve")).status).toBe(200);
+  expect(await inbox(f.owner.token)).toMatchObject({ approvals: 2, state: "waiting", receivedAt: null });
+  const notices = await db.query("SELECT user_id,body FROM outbox WHERE subject='Budget HQ Pro emergency handoff update'");
+  expect(notices).toHaveLength(5);
+  expect(notices.filter((notice) => notice.user_id === f.owner.id)).toHaveLength(2);
+  expect(notices.filter((notice) => notice.user_id === recipient.id)).toHaveLength(1);
+  expect(JSON.stringify(notices)).not.toContain(payload.contacts);
+  expect((await f.call(download, recipient.token)).status).toBe(404);
+  expect((await decide(recipient.token, "received")).status).toBe(404);
+  const now = Date.now();
+  await db.query("UPDATE emergency_handoffs SET release_at=$1,expires_at=$2 WHERE record_id=$3",
+    [new Date(now - 60_000).toISOString(), new Date(now + 60_000).toISOString(), recordId]);
+  expect(await inbox(recipient.token)).toMatchObject({ state: "released" });
+  const listed = await f.call(f.base, recipient.token);
+  expect(listed.data.records).toEqual([expect.objectContaining({ id: recordId, emergencyExpiresAt: expect.any(String), payload })]);
+  expect((await f.request(download, f.helper.token)).status).toBe(404);
+  expect(await (await f.request(download, recipient.token)).text()).toBe(f.evidence.toString());
+  expect((await decide(recipient.token, "received")).status).toBe(200);
+  expect(await inbox(f.owner.token)).toMatchObject({ receivedAt: expect.any(String) });
+  expect((await decide(f.owner.token, "revoke")).status).toBe(200);
+  expect((await f.call(f.base, recipient.token)).data.records).toEqual([]);
+  expect((await f.request(download, recipient.token)).status).toBe(404);
+  expect((await f.call(`${route}/${recordId}/arm`, f.owner.token, arm)).status).toBe(201);
+  expect((await decide(f.helper.token, "approve")).status).toBe(404);
+  const updated = await f.call(f.base, f.owner.token, { id: recordId, version: saved.data.version, title: "New handoff version", payload });
+  expect(updated.status).toBe(200);
+  expect(await inbox(f.owner.token)).toMatchObject({ state: "inactive" });
+  expect((await f.call(`${route}/${recordId}/arm`, f.owner.token, { ...arm, version: updated.data.version })).status).toBe(201);
+  expect((await f.request(`${f.root}/members/${f.helper.id}`, f.owner.token, undefined, "DELETE")).status).toBe(200);
+  await db.query("INSERT INTO memberships(household_id,user_id,role,created_at) VALUES($1,$2,'readonly',$3)", [f.hid, f.helper.id, new Date().toISOString()]);
+  expect(await inbox(f.owner.token)).toMatchObject({ state: "inactive" });
+  expect((await f.request(download, recipient.token)).status).toBe(404);
 });
 
 it("keeps a recorded mileage trip private and rejects a trip filed in the wrong year", async () => {

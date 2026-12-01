@@ -5,7 +5,7 @@ import { minorToInput, parseAmount } from "../format.js";
 import { scoped, useSession } from "../session.js";
 import { ErrorNote, Field, Loading, Notice, useLoad } from "../ui.js";
 
-export type SavedWorkspace = WorkspaceRecord & { documents?: Array<{ id: string; filename: string }> };
+export type SavedWorkspace = WorkspaceRecord & { documents?: Array<{ id: string; filename: string }>; emergencyExpiresAt?: string };
 export type WorkspaceList = { records: SavedWorkspace[]; recipients: Array<{ id: string; name: string }> };
 
 export function AmountField({ label, value, onValue, signed = false, currency }: { label: string; value: number | null; onValue: (value: number | null) => void; signed?: boolean; currency?: string }) {
@@ -43,7 +43,7 @@ export function useWorkspaces(refreshShared = false) {
 
 export function WorkspaceLibrary<T extends WorkspacePayload>({ kind, empty, createTitle, render }: {
   kind: T["kind"]; empty: T; createTitle: string;
-  render: (options: { value: T; change: (value: T) => void; record?: SavedWorkspace; list: WorkspaceList; busy: boolean }) => ReactNode;
+  render: (options: { value: T; change: (value: T) => void; record?: SavedWorkspace; list: WorkspaceList; busy: boolean; dirty: boolean }) => ReactNode;
 }) {
   const session = useSession();
   const workspace = useWorkspaces(kind === "handoff" || kind === "group-expenses");
@@ -101,7 +101,7 @@ export function WorkspaceLibrary<T extends WorkspacePayload>({ kind, empty, crea
     </div>
     {groupChanged && canEdit && !receivedMissing && <Notice>There is a newer saved version of this group. <button className="btn-quiet" type="button" disabled={busy} onClick={() => select(selection)}>Load latest group</button></Notice>}
     {receivedMissing ? <Notice kind="bad">This shared record is unavailable. Reconnect or ask the owner to verify access.</Notice> : <fieldset className="workspace-editor" disabled={busy || (kind === "group-expenses" && !canEdit)}>
-      {render({ value: received && !canEdit ? displayRecord.payload as T : value, change: (next) => { setValue(next); setDirty(true); setFeedback(""); }, record: displayRecord, list: workspace.list, busy })}
+      {render({ value: received && !canEdit ? displayRecord.payload as T : value, change: (next) => { setValue(next); setDirty(true); setFeedback(""); }, record: displayRecord, list: workspace.list, busy, dirty })}
     </fieldset>}
     {canEdit && !receivedMissing ? <div className="row workspace-save">
       <button className="btn" type="button" disabled={busy || groupChanged || session.offline || !title.trim() || !dirty} onClick={save}>{kind === "handoff" && "recipientId" in value && value.recipientId ? "Save and share handoff" : "Save record"}</button>
