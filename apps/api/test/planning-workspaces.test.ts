@@ -156,6 +156,44 @@ it("posts approved bank matches once, leaves ambiguous rows for review, and stop
   expect((await f.call(connections, owner)).data.rules).toEqual([]);
 });
 
+it("previews brokerage trades, retains FIFO gains, and rejects stale and overlapping imports", async () => {
+  const f = await fixture();
+  const owner = f.owner.token;
+  const account = await f.call(`${f.root}/accounts`, owner, { name: "Brokerage statement", kind: "brokerage", visibility: "private", spaceId: f.spaceId });
+  expect(account.status).toBe(201);
+  const url = `${f.root}/brokerage-import/trades?spaceId=${f.spaceId}`;
+  const body = {
+    accountId: account.data.id, currency: "USD",
+    trades: [
+      { reference: "a", date: addDays(f.today, -20), symbol: "TEST", side: "buy", quantityMicro: 2_000_000, netMinor: 2000 },
+      { reference: "b", date: addDays(f.today, -20), symbol: "TEST", side: "buy", quantityMicro: 1_000_000, netMinor: 3000 },
+      { reference: "c", date: addDays(f.today, -10), symbol: "TEST", side: "sell", quantityMicro: 1_000_000, netMinor: 1500 },
+    ],
+  };
+  const initial = await f.call(url, owner, body);
+  expect(initial).toMatchObject({ status: 200, data: { imported: 0, trades: [expect.anything(), expect.anything(), { gainMinor: 500 }], preview: expect.any(String) } });
+  expect(await db.query("SELECT id FROM holdings WHERE account_id=$1", [body.accountId])).toEqual([]);
+  expect((await f.call(url, f.helper.token, body)).status).toBe(403);
+  expect((await f.call(url, owner, { ...body, trades: [{ ...body.trades[0], netMinor: 2100 }, ...body.trades.slice(1)], preview: initial.data.preview })).status).toBe(409);
+  const tooLarge = { ...body, trades: [...body.trades.slice(0, 2), { ...body.trades[2], quantityMicro: 4_000_000 }] };
+  expect((await f.call(url, owner, tooLarge)).status).toBe(409);
+  const saved = await f.call(url, owner, { ...body, preview: initial.data.preview });
+  expect(saved).toMatchObject({ status: 200, data: { imported: 3, duplicates: 0 } });
+  expect((await f.call(url, owner, { ...body, preview: initial.data.preview })).data).toMatchObject({ imported: 0, duplicates: 3 });
+  const [position] = await db.query("SELECT quantity,cost_basis_minor,lot_revision FROM holdings WHERE account_id=$1", [body.accountId]);
+  expect(position).toEqual({ quantity: "2.000000", cost_basis_minor: 4000, lot_revision: 3 });
+  const lots = await f.call(`${f.root}/lots`, owner);
+  expect(lots.data.sales).toEqual([expect.objectContaining({ symbol: "TEST", basisMinor: 1000, gainMinor: 500 })]);
+  const history = `${url}&accountId=${account.data.id}`;
+  expect((await f.call(history, owner)).data.trades[0]).toMatchObject({ reference: "c", gainMinor: 500 });
+  expect((await f.call(history, f.helper.token)).status).toBe(404);
+  const corrected = { ...body, trades: [{ ...body.trades[0], netMinor: 2100 }] };
+  expect((await f.call(url, owner, corrected)).status).toBe(409);
+  const overlapping = { ...body, trades: [{ ...body.trades[0], reference: "new-old-trade" }] };
+  expect((await f.call(url, owner, overlapping)).status).toBe(409);
+  expect(await db.query("SELECT id FROM transactions WHERE account_id=$1", [body.accountId])).toEqual([]);
+});
+
 it("exports an owner-only tax worksheet and preserves draft rental ownership", async () => {
   const f = await fixture();
   const account = await f.call(`${f.root}/accounts`, f.owner.token, { name: "Private tax account", kind: "checking", visibility: "private", spaceId: f.spaceId, openingBalanceMinor: 10000, openingDate: addDays(f.today, -100) });

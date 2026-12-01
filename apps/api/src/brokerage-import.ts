@@ -5,6 +5,7 @@ import { isIsoDate } from "@budgetcents/domain";
 import { id, sha256 } from "./crypto.js";
 import type { Database } from "./db.js";
 import { ApiError, assertWrite, audit, loadSpace, lockHousehold, type Actor } from "./finance.js";
+import { mountBrokerageTrades } from "./brokerage-trades.js";
 
 const money = z.number().int().min(0).max(1e13);
 const iso = z.string().refine(isIsoDate);
@@ -24,6 +25,7 @@ const input = z.object({
 
 export function mountBrokerageImports(app: Hono, db: Database, actor: (c: Context) => Promise<Actor>) {
   const route = "/api/households/:hid/brokerage-import";
+  mountBrokerageTrades(app, db, actor);
   function investmentAccount(kind: string) { return ["brokerage", "retirement", "education", "crypto"].includes(kind); }
   app.get(route, async (c) => {
     const me = await actor(c);
@@ -68,6 +70,8 @@ export function mountBrokerageImports(app: Hono, db: Database, actor: (c: Contex
       }
       const summary = { holdings: body.positions.length, lots, duplicate: false };
       await db.query("INSERT INTO brokerage_imports(household_id,user_id,op_id,fingerprint,result_json) VALUES($1,$2,$3,$4,$5)", [hid, me.id, body.opId, fingerprint, JSON.stringify(summary)]);
+      await db.query(`INSERT INTO brokerage_position_dates(account_id,statement_date) VALUES($1,$2)
+        ON CONFLICT(account_id) DO UPDATE SET statement_date=greatest(brokerage_position_dates.statement_date,EXCLUDED.statement_date)`, [account.id, body.statementDate]);
       await audit(db, hid, me.id, "holding.import", "Imported positions from a brokerage statement.", "account", account.id);
       return summary;
     });

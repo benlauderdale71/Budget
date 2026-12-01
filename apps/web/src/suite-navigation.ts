@@ -8,7 +8,7 @@ export const suiteGroups = [
     ["/portfolio-review","Portfolio fees & risk","Estimate fees, symbol concentration and the impact of price shocks"],
     ["/investment-performance","Investment performance","Compare returns after cash flows with an adjusted benchmark"],
     ["/wallet-balances","Crypto wallet balances","Check native Bitcoin and Solana balances from public addresses"],
-    ["/brokerage-import","Import brokerage positions","Preview statement holdings, share quantities and optional single lots"],
+    ["/brokerage-import","Import brokerage records","Preview positions or import buys and sales from a brokerage CSV"],
     ["/rentals","Rental operations","Manage leases, rent, deposits and property maintenance"],
     ["/private-commitments","Investment commitments","Schedule capital calls and track remaining commitments"],
     ["/employee-equity","Employee equity","Track grants, vesting dates and option exercise costs"],

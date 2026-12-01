@@ -402,6 +402,18 @@ CREATE TABLE IF NOT EXISTS brokerage_imports (
   result_json text NOT NULL,
   PRIMARY KEY(household_id,user_id,op_id)
 );
+CREATE TABLE IF NOT EXISTS brokerage_trades (
+  account_id text NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+  reference text NOT NULL,
+  trade_date text NOT NULL,
+  fingerprint text NOT NULL,
+  result_json text NOT NULL,
+  PRIMARY KEY(account_id,reference)
+);
+CREATE TABLE IF NOT EXISTS brokerage_position_dates (
+  account_id text PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+  statement_date text NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS provider_rate_limits (
   provider text PRIMARY KEY,
