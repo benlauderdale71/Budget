@@ -34,6 +34,7 @@ export async function migrate(db: Database): Promise<void> {
   await db.exec(`ALTER TABLE households ADD COLUMN IF NOT EXISTS member_limit integer`);
   await db.exec(`ALTER TABLE households ADD COLUMN IF NOT EXISTS plan_revision integer NOT NULL DEFAULT 0`);
   await db.exec(`ALTER TABLE lots ALTER COLUMN cost_basis_minor DROP NOT NULL`);
+  await db.exec(`ALTER TABLE lots ADD COLUMN IF NOT EXISTS tax_period_start text`);
   await db.exec(`ALTER TABLE holdings ADD COLUMN IF NOT EXISTS lot_revision integer NOT NULL DEFAULT 0`);
   await db.exec(`ALTER TABLE quotes ADD COLUMN IF NOT EXISTS saved_sequence bigserial`);
   await db.exec(`ALTER TABLE outbox ADD COLUMN IF NOT EXISTS transport_status text NOT NULL DEFAULT 'local'`);

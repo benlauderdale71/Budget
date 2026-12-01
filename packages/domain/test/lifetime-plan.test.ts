@@ -47,6 +47,47 @@ it("uses exact published years and an annual incremental Roth tax cap", () => {
   expect(result.rows[2].convertedMinor).toBe(0);
 });
 
+it("projects Marketplace credits, state overrides and Medicare lookback costs by year", () => {
+  const plan: LongPlan = { ...example, startYear: 2026, years: 3, retirementYear: 2040, federalFiling: "single",
+    workingIncomeMinor: 3_130_000, healthMinor: 0, stateTaxBps: 0, overrides: [
+      { key: "market", year: 2026, stateRateBps: 500, stateDeductionMinor: 1_000_000, marketplace: { size: 1,
+        eligible: true, months: 12, benchmarkMonthlyMinor: 60000, planMonthlyMinor: 50000 } },
+      { key: "medicare", year: 2028, medicare: { months: 12, beneficiaries: 1, partD: true } },
+    ] };
+  const baseline = projectLongPlan(plan);
+  expect(baseline.rows[0]).toMatchObject({ magiMinor: 3_130_000, marketplaceCreditMinor: 513420, healthMinor: 86580, taxMinor: 264100 });
+  expect(baseline.rows[2]).toMatchObject({ healthMinor: 251280, medicareSurchargeMinor: 0 });
+  const adjusted = projectLongPlan({ ...plan, overrides: [{ ...plan.overrides[0], magiAdjustmentMinor: 10_000_000 }, plan.overrides[1]] });
+  expect(adjusted.rows[0].marketplaceCreditMinor).toBe(0);
+  expect(adjusted.rows[2].medicareSurchargeMinor).toBe(118920);
+});
+
+it("satisfies the IRA distribution first and apportions nondeductible basis for conversions", () => {
+  const plan: LongPlan = { ...example, startYear: 2026, years: 2, ira: { birthYear: 1953, requiredAge: 73, basisMinor: 265000 },
+    traditionalMinor: 2_650_000, workingIncomeMinor: 0, overrides: [{ key: "conv", year: 2026, conversionMinor: 300000 }] };
+  const projection = projectLongPlan(plan);
+  expect(projection.rows[0]).toMatchObject({ requiredDrawMinor: 100000, withdrawalMinor: 100000, convertedMinor: 300000,
+    remainingIraBasisMinor: 225000, traditionalMinor: 2_250_000, magiMinor: 360000 });
+  expect(projection.rows[1].requiredDrawMinor).toBe(88236);
+});
+
+it("limits conversions at a modeled future Medicare threshold and preserves Marketplace credits", () => {
+  const plan: LongPlan = { ...example, startYear: 2026, years: 3, retirementYear: 2040, traditionalMinor: 5_000_000,
+    federalFiling: "single", workingIncomeMinor: 11_000_000, stateTaxBps: 0,
+    overrides: [{ key: "medicare", year: 2028, medicare: { months: 12, beneficiaries: 1, partD: true } }],
+    rothBudget: { first: 2026, last: 2026, extraTaxMinor: 5_000_000, protectHealthBenefits: true } };
+  const protectedResult = projectLongPlan(plan, { conversionTaxBudget: true });
+  expect(protectedResult.rows[0].convertedMinor).toBe(200000);
+  expect(protectedResult.rows[2].medicareSurchargeMinor).toBe(0);
+  const withoutProtection = projectLongPlan({ ...plan, rothBudget: { ...plan.rothBudget!, protectHealthBenefits: false } }, { conversionTaxBudget: true });
+  expect(withoutProtection.rows[0].convertedMinor).toBe(5_000_000);
+  expect(withoutProtection.rows[2].medicareSurchargeMinor).toBeGreaterThan(0);
+  const market: LongPlan = { ...plan, workingIncomeMinor: 3_130_000, overrides: [{ key: "market", year: 2026, marketplace: {
+    size: 1, eligible: true, months: 12, benchmarkMonthlyMinor: 60000, planMonthlyMinor: 50000,
+  } }] };
+  expect(projectLongPlan(market, { conversionTaxBudget: true }).rows[0].convertedMinor).toBeLessThan(100);
+});
+
 it("replays sourced stock and bond returns, with distinct annual rebalancing and drift", () => {
   const mix: HistoricalMix = { series: "tsp-cpi-u-2025", first: 2008, last: 2009, rebalance: "annual", weights: { g: 0, f: 4000, c: 6000, s: 0, i: 0 } };
   const [first, second] = replayHistoricalMix(mix);

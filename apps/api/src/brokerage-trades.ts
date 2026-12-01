@@ -1,7 +1,7 @@
 import type { Context, Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { z } from "zod";
-import { isIsoDate, type TaxLot } from "@budgetcents/domain";
+import { addDays, isIsoDate, type TaxLot } from "@budgetcents/domain";
 import { lotHoldingPeriod, realizeFifo } from "@budgetcents/domain/lots";
 import { nowIso, sha256 } from "./crypto.js";
 import type { Database } from "./db.js";
@@ -54,9 +54,55 @@ export function mountBrokerageTrades(app: Hono, db: Database, actor: (c: Context
     return c.json(await db.tx(async () => {
       await lockHousehold(db, hid);
       const account = investmentAccount(await loadSpace(db, me, hid, c.req.query("spaceId")), accountId);
-      const rows = await db.query<{ result_json: string }>(`SELECT result_json FROM brokerage_trades WHERE account_id=$1
-        ORDER BY trade_date DESC,reference DESC LIMIT 51 OFFSET $2`, [account.id, offset]);
-      return { trades: rows.slice(0, 50).map((row) => JSON.parse(row.result_json)), hasNext: rows.length > 50 };
+      const rows = await db.query<{ result_json: string; transaction_id: string | null }>(`SELECT t.result_json,c.transaction_id FROM brokerage_trades t
+        LEFT JOIN brokerage_trade_cash c USING(account_id,reference) WHERE t.account_id=$1
+        ORDER BY t.trade_date DESC,t.reference DESC LIMIT 51 OFFSET $2`, [account.id, offset]);
+      return { trades: rows.slice(0, 50).map((row) => ({ ...JSON.parse(row.result_json), cashId: row.transaction_id })), hasNext: rows.length > 50 };
+    }));
+  });
+  const cashInput = z.object({ accountId: z.string().min(1).max(180), reference: trade.shape.reference,
+    action: z.enum(["preview", "link", "unlink"]), transactionId: z.string().min(1).max(180).optional() });
+  app.post(`${route}/cash`, async (c) => {
+    const me = await actor(c), hid = c.req.param("hid");
+    const body = cashInput.parse(await c.req.json());
+    c.header("Cache-Control", "no-store");
+    return c.json(await db.tx(async () => {
+      await lockHousehold(db, hid);
+      const loaded = await loadSpace(db, me, hid, c.req.query("spaceId"));
+      if (body.action !== "preview") assertWrite(loaded.member);
+      const account = investmentAccount(loaded, body.accountId);
+      const [record] = await db.query<{ result_json: string }>("SELECT result_json FROM brokerage_trades WHERE account_id=$1 AND reference=$2", [account.id, body.reference]);
+      if (!record) throw new ApiError(404, "Trade unavailable.");
+      const saved = trade.parse(JSON.parse(record.result_json));
+      const [current] = await db.query<{ transaction_id: string }>("SELECT transaction_id FROM brokerage_trade_cash WHERE account_id=$1 AND reference=$2", [account.id, body.reference]);
+      const minimumDate = addDays(saved.date, -1), maximumDate = addDays(saved.date, 7);
+      const compatible = loaded.input.transactions.filter((row) => row.accountId === account.id && !row.deleted && row.bankStatus === "posted" &&
+        !row.counterAccountId && !row.refundOfId && row.date >= minimumDate && row.date <= maximumDate && row.currency === account.currency &&
+        row.type === (saved.side === "buy" ? "expense" : "income") && row.amountMinor === (saved.side === "buy" ? -saved.netMinor : saved.netMinor));
+      const used = await db.query<{ transaction_id: string }>(`SELECT transaction_id FROM brokerage_trade_cash WHERE transaction_id=ANY($1::text[])
+        UNION SELECT cash_transaction_id AS transaction_id FROM corporate_actions WHERE reversed_at IS NULL AND cash_transaction_id=ANY($1::text[])`,
+        [compatible.map((row) => row.id)]);
+      const claimed = new Set(used.map((row) => row.transaction_id));
+      const candidates = compatible.filter((row) => row.id === current?.transaction_id || !claimed.has(row.id));
+      if (body.action === "preview") return { linked: current?.transaction_id ?? null, valid: compatible.some((row) => row.id === current?.transaction_id),
+        candidates: candidates.map(({ id, date, payee, amountMinor }) => ({ id, date, payee, amountMinor })) };
+      if (body.action === "unlink") {
+        if (current && current.transaction_id !== body.transactionId) throw new ApiError(409, "The cash match changed. Reload before removing it.");
+        if (current) {
+          await db.query("DELETE FROM brokerage_trade_cash WHERE account_id=$1 AND reference=$2", [account.id, body.reference]);
+          await audit(db, hid, me.id, "brokerage.cash.unlink", "Removed a brokerage trade cash match.", "account", account.id);
+        }
+        return { linked: null };
+      }
+      if (!body.transactionId || !candidates.some((row) => row.id === body.transactionId)) throw new ApiError(409, "Choose an unused posted entry that matches the trade.");
+      if (current) {
+        if (current.transaction_id !== body.transactionId) throw new ApiError(409, "Remove the existing cash match before choosing another entry.");
+        return { linked: current.transaction_id };
+      }
+      await db.query("INSERT INTO brokerage_trade_cash(account_id,reference,transaction_id,linked_at) VALUES($1,$2,$3,$4)",
+        [account.id, body.reference, body.transactionId, nowIso()]);
+      await audit(db, hid, me.id, "brokerage.cash.link", "Linked existing cash to a brokerage trade.", "account", account.id);
+      return { linked: body.transactionId };
     }));
   });
   app.post(route, bodyLimit({ maxSize: 120_000 }), async (c) => {
@@ -94,8 +140,9 @@ export function mountBrokerageTrades(app: Hono, db: Database, actor: (c: Context
       if (checkpoint.date && newRows[0].date <= checkpoint.date) throw new ApiError(409, `New trades must follow the recorded history through ${checkpoint.date}. Include each trading day in one batch.`);
 
       const holdings = await db.query<Holding>("SELECT id,symbol,quantity,currency,cost_basis_minor,lot_revision FROM holdings WHERE account_id=$1 AND upper(symbol)=ANY($2::text[]) ORDER BY id", [accountId, newRows.map((row) => row.symbol)]);
-      const savedLots = await db.query<{ id: string; holding_id: string; quantity: string; cost_basis_minor: number | null; acquired: string }>(
-        "SELECT id,holding_id,quantity,cost_basis_minor,acquired FROM lots WHERE holding_id=ANY($1::text[]) ORDER BY id", [holdings.map((row) => row.id)]);
+      const savedLots = await db.query<{ id: string; holding_id: string; quantity: string; cost_basis_minor: number | null; acquired: string; tax_period_start: string | null }>(
+        "SELECT id,holding_id,quantity,cost_basis_minor,acquired,tax_period_start FROM lots WHERE holding_id=ANY($1::text[]) ORDER BY id", [holdings.map((row) => row.id)]);
+      const taxStarts = new Map(savedLots.map((row) => [row.id, row.tax_period_start ?? undefined]));
       const signature = sha256(JSON.stringify([hid, loaded.spaceId, accountId, currency, trades, holdings, savedLots, checkpoint.date]));
       if (preview && preview !== signature) throw new ApiError(409, "The holdings or trade history changed. Preview the file again.");
       const positions = new Map<string, Position>();
@@ -129,7 +176,8 @@ export function mountBrokerageTrades(app: Hono, db: Database, actor: (c: Context
           const result = realizeFifo(eligible, row.quantityMicro, row.netMinor);
           const sales = result.sales.map((line) => {
             const acquired = eligible.find((lot) => line.lotId === lot.id)!.acquired;
-            return { ...line, acquired, holdingPeriod: lotHoldingPeriod(acquired, row.date) };
+            const taxPeriodStart = taxStarts.get(line.lotId);
+            return { ...line, acquired, taxPeriodStart, holdingPeriod: lotHoldingPeriod(taxPeriodStart ?? acquired, row.date) };
           });
           const basisMinor = sales.reduce((sum, line) => sum + line.basisMinor, 0);
           position.shares -= row.quantityMicro;

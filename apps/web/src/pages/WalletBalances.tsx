@@ -4,6 +4,7 @@ import { api } from "../api.js";
 import { scoped, useSession } from "../session.js";
 import { ErrorNote, Field, Page } from "../ui.js";
 import { WorkspaceLibrary } from "./PlanningWorkspace.js";
+import { CoinbaseWallets } from "./CoinbaseWallets.js";
 
 type Wallet = WalletBook["wallets"][number];
 type Balance = { unit: string; decimals: number; smallestUnits: string; pendingDelta: string | null; observedAt: string; source: string; slot?: number; block?: string };
@@ -12,13 +13,13 @@ const empty: WalletBook = { kind: "wallet-book", wallets: [] };
 export function WalletBalances() {
   const s = useSession();
   return <Page title="Crypto wallet balances" lede="Check Bitcoin, Solana, and Ethereum balances and watch specific ERC-20 or SPL tokens.">
-    <WorkspaceLibrary key={`${s.householdId}:${s.spaceId}`} kind="wallet-book" empty={empty} createTitle="Wallet watchlist" render={({ value, change }) => <section className="card">
+    <WorkspaceLibrary key={`${s.householdId}:${s.spaceId}`} kind="wallet-book" empty={empty} createTitle="Wallet watchlist" render={({ value, change, record, dirty }) => <><section className="card">
       <h2>Public addresses</h2>
       <p>Enter public receiving addresses and token identifiers only. Refreshing sends them to the selected public network provider.</p>
       {value.wallets.map((wallet) => <WalletEntry key={wallet.key} wallet={wallet} edit={(patch) => change({ ...value, wallets: value.wallets.map((row) => row.key === wallet.key ? { ...row, ...patch } : row) })}
         remove={() => change({ ...value, wallets: value.wallets.filter((row) => row.key !== wallet.key) })} />)}
       <button type="button" className="btn-secondary" disabled={value.wallets.length >= 25} onClick={() => change({ ...value, wallets: [...value.wallets, { key: crypto.randomUUID(), label: "", chain: "bitcoin", address: "" }] })}>Add address</button>
-    </section>} />
+    </section><CoinbaseWallets key={record?.id ?? "new"} bookId={dirty ? undefined : record?.id} wallets={value.wallets} /></>} />
   </Page>;
 }
 

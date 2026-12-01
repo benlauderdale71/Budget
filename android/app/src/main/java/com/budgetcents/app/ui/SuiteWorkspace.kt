@@ -25,11 +25,13 @@ import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.budgetcents.app.MainActivity
+import com.budgetcents.app.MileageService
 import com.budgetcents.app.Store
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import org.json.JSONArray
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
@@ -138,6 +140,26 @@ internal fun SuiteWorkspace(
         hostPort[0]?.postMessage(WebMessage(currentAppearance.toString()))
     }
     fun message(text:String) = Toast.makeText(activity,text,Toast.LENGTH_LONG).show()
+    fun reportMileage(error: String? = null) {
+        val household = store.householdId ?: return
+        if (store.userId != owner || suite[0]?.isMileagePage(origin) != true) return
+        val status = JSONObject().put("kind", "budget-device-mileage")
+            .put("running", MileageService.runningScope == (owner to household))
+            .put("trips", store.mileageDrafts(owner, household))
+            .put("error", error ?: MileageService.error ?: "")
+        hostPort[0]?.postMessage(WebMessage(status.toString()))
+    }
+    fun startBackgroundMileage() {
+        val household = store.householdId ?: return
+        if (store.userId != owner || suite[0]?.isMileagePage(origin) != true) return
+        val intent = Intent(activity, MileageService::class.java).putExtra("owner", owner).putExtra("household", household)
+        runCatching { activity.startForegroundService(intent) }
+            .onFailure { reportMileage("Open Mileage on your phone before starting trip detection.") }
+    }
+    val backgroundMileagePermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { grants ->
+        if (grants[Manifest.permission.ACCESS_FINE_LOCATION] == true) startBackgroundMileage()
+        else reportMileage("Allow precise Android location to detect trips.")
+    }
     val locationPrompt = remember { arrayOfNulls<Pair<String, GeolocationPermissions.Callback>>(1) }
     val locationPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { grants ->
         val pending = locationPrompt[0]
@@ -252,8 +274,14 @@ internal fun SuiteWorkspace(
                                     if(port!==hostPort[0] || store.userId!=owner)return
                                     val data=runCatching{JSONObject(event.data.orEmpty())}.getOrNull()?:return
                                     when(data.optString("action")){
-                                        "signOut"->{CookieManager.getInstance().removeAllCookies(null);signedOut()}
-                                        "household"->data.optString("id").takeIf{it.isNotBlank() && it!=store.householdId}?.let(chooseHouse)
+                                        "signOut"->{
+                                            activity.stopService(Intent(activity, MileageService::class.java))
+                                            CookieManager.getInstance().removeAllCookies(null);signedOut()
+                                        }
+                                        "household"->data.optString("id").takeIf{it.isNotBlank() && it!=store.householdId}?.let {
+                                            activity.stopService(Intent(activity, MileageService::class.java))
+                                            chooseHouse(it)
+                                        }
                                         "deviceTools"->showTools()
                                         "markets"->{val dest=Uri.parse(origin.toString()+data.optString("path"));if(dest.sameOrigin(origin)&&dest.isMarket())market=dest.toString()}
                                         "receiptPdf" -> {
@@ -263,12 +291,32 @@ internal fun SuiteWorkspace(
                                         "print"->{val printer=activity.getSystemService(Context.PRINT_SERVICE) as android.print.PrintManager;printer.print("Budget HQ Pro",v.createPrintDocumentAdapter("Budget HQ Pro"),null)}
                                         "download","saveText"->export(data)
                                         "appearance" -> changeAppearance(data.optString("mode"))
+                                        "mileageStatus" -> reportMileage()
+                                        "mileageStart" -> if (v.isMileagePage(origin) && data.optBoolean("consent")) {
+                                            if (activity.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED) {
+                                                startBackgroundMileage()
+                                            } else backgroundMileagePermission.launch(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION))
+                                        }
+                                        "mileageStop" -> if (v.isMileagePage(origin)) {
+                                            activity.stopService(Intent(activity, MileageService::class.java))
+                                        }
+                                        "mileageDiscard" -> if (v.isMileagePage(origin)) {
+                                            val household = store.householdId
+                                            val draftId = data.optString("id")
+                                            if (household != null && Regex("[a-f0-9-]{36}").matches(draftId)) {
+                                                val drafts = store.mileageDrafts(owner, household)
+                                                val retained = JSONArray()
+                                                for (i in 0 until drafts.length()) if (drafts.getJSONObject(i).optString("id") != draftId) retained.put(drafts.getJSONObject(i))
+                                                store.saveMileageDrafts(owner, household, retained)
+                                                reportMileage()
+                                            }
+                                        }
                                     }
                                 }
                             })
                             val active=store.token?:return
                             val session=JSONObject().put("kind","budget-device-session").put("token",active).put("user",owner).put("household",store.householdId)
-                                .put("appearance", currentAppearance)
+                                .put("appearance", currentAppearance).put("backgroundMileage", true)
                             v.postWebMessage(WebMessage(session.toString(),arrayOf(ports[1])),origin)
                         }
                         override fun onReceivedError(v:WebView,r:WebResourceRequest,e:WebResourceError) { if(r.isForMainFrame)issue="The mobile workspace could not open." }

@@ -8,7 +8,7 @@ import { scoped, useSession } from "../session.js";
 import { ErrorNote, Field, Money, Notice, Page, useLoad } from "../ui.js";
 import { AmountField } from "./PlanningWorkspace.js";
 import { WorkspaceLibrary } from "./PlanningWorkspace.js";
-import { MileageCapture } from "./MileageCapture.js";
+import { AutoMileage, MileageCapture } from "./MileageCapture.js";
 
 type Transaction = { id: string; payee: string; date: string; amountMinor: number };
 type ReturnData = { today: string; purchases: Transaction[]; refunds: Transaction[]; saved: Array<{ id: string; unavailable: boolean; refunds?: Transaction[] }> };
@@ -68,11 +68,12 @@ export function MileageTracker() {
   const year = Number(todayISO().slice(0, 4));
   const empty: MileageRecord = { kind: "mileage", year, unit: "mi", rateMinor: 0, trips: [] };
   return <Page title="Business mileage" lede="Keep dated trip records and export business mileage with the rate you enter.">
-    <WorkspaceLibrary key={`${s.householdId}:${s.spaceId}`} kind="mileage" empty={empty} createTitle={`${year} mileage`} render={({ value, change, record }) => <MileageForm key={record?.id ?? "new"} value={value} change={change} />} />
+    <WorkspaceLibrary key={`${s.householdId}:${s.spaceId}`} kind="mileage" empty={empty} createTitle={`${year} mileage`} render={({ value, change, record, dirty }) =>
+      <MileageForm key={record?.id ?? "new"} value={value} change={change} saved={!dirty && record ? value.trips.map((trip) => trip.key) : []} />} />
   </Page>;
 }
 
-function MileageForm({ value, change }: { value: MileageRecord; change: (next: MileageRecord) => void }) {
+function MileageForm({ value, change, saved }: { value: MileageRecord; change: (next: MileageRecord) => void; saved: string[] }) {
   const s = useSession();
   const currencyFactor = 10 ** exponent(s.currency);
   const totals = mileageTotals(value);
@@ -83,15 +84,20 @@ function MileageForm({ value, change }: { value: MileageRecord; change: (next: M
   }
   const today = todayISO();
   const hasRoom = value.trips.length < 365;
+  const addCaptured = (date: string, distanceHundredths: number, key: string = crypto.randomUUID()) => {
+    if (!hasRoom || value.trips.some((trip) => trip.key === key)) return;
+    change({ ...value, trips: [...value.trips, { key, date, origin: "", destination: "", purpose: "", distanceHundredths,
+      business: false, parkingMinor: 0, tollsMinor: 0 }] });
+  };
   return <section className="card"><h2>Mileage log</h2>
     <div className="workspace-grid">
       <Field label="Year"><input type="number" min={1900} max={2200} value={value.year} disabled={!!value.trips.length} onChange={(event) => { const year = Number(event.target.value); change({ ...value, year }); }} /></Field>
       <Field label="Distance unit"><select value={value.unit} disabled={!!value.trips.length} onChange={(event) => change({ ...value, unit: event.target.value as MileageRecord["unit"] })}><option value="mi">Miles</option><option value="km">Kilometers</option></select></Field>
       {!s.user?.privacyMode && <Field label={`Rate per ${value.unit === "mi" ? "mile" : "kilometer"} (${s.currency})`}><input type="number" min={0} step={1 / (10 * currencyFactor)} value={value.rateMinor / currencyFactor} onChange={(event) => change({ ...value, rateMinor: Math.round(Number(event.target.value) * currencyFactor * 10) / 10 })} /></Field>}
     </div>
-    <MileageCapture unit={value.unit} year={value.year} available={hasRoom} add={(date, distanceHundredths) => {
-      change({ ...value, trips: [...value.trips, { key: crypto.randomUUID(), date, origin: "", destination: "", purpose: "", distanceHundredths, business: false, parkingMinor: 0, tollsMinor: 0 }] });
-    }} />
+    <MileageCapture unit={value.unit} year={value.year} available={hasRoom} add={addCaptured} />
+    {!s.user?.privacyMode && <AutoMileage unit={value.unit} year={value.year} available={hasRoom} saved={saved}
+      added={value.trips.map((trip) => trip.key)} add={addCaptured} />}
     <p>Business distance {(totals.businessHundredths / 100).toFixed(2)} {value.unit} · Personal distance {(totals.personalHundredths / 100).toFixed(2)} {value.unit} · Total at entered rate including business parking and tolls <Money minor={totals.estimateMinor} />.</p>
     {value.trips.map((trip, index) => <fieldset key={trip.key}><legend>Trip {index + 1}{trip.origin ? ` · ${trip.origin} to ${trip.destination}` : ""}</legend>
       <div className="workspace-grid"><Field label="Date"><input required type="date" min={`${value.year}-01-01`} max={`${value.year}-12-31`} value={trip.date} onChange={(event) => edit(trip.key, { date: event.target.value })} /></Field>

@@ -1,6 +1,6 @@
 import type { Context, Hono } from "hono";
 import { z } from "zod";
-import { toCsv, type TaxLot } from "@budgetcents/domain";
+import { addDays, daysBetween, toCsv, type TaxLot } from "@budgetcents/domain";
 import { lotHoldingPeriod, realizeLots, type LotMethod, type LotSale } from "@budgetcents/domain/lots";
 import type { Database } from "./db.js";
 import { num, str } from "./db.js";
@@ -46,12 +46,12 @@ export function mountInvestmentLots(app: Hono, db: Database, actor: (c: Context)
     const rows = saved.flatMap((row) => {
       const h = ids.get(String(row.holding_id));
       if (!h) return [];
-      const result = JSON.parse(String(row.result_json)) as { currency?: string; method?: LotMethod; sales?: Array<LotSale & { acquired?: string }> };
+      const result = JSON.parse(String(row.result_json)) as { currency?: string; method?: LotMethod; sales?: Array<LotSale & { acquired?: string; taxPeriodStart?: string }> };
       return (result.sales ?? []).map((item) => {
         const adjustment = tax.find((line) => line.sale_id === row.id && line.lot_id === item.lotId);
         return {
         Symbol: String(h.symbol), "Sale ID": String(row.id), "Lot ID": item.lotId, Acquired: item.acquired ?? "", Sold: String(row.sold_on),
-        Method: result.method ?? "fifo", "Holding period": lotHoldingPeriod(item.acquired ?? "", String(row.sold_on)), "Quantity in millionths": item.quantityMicro,
+        Method: result.method ?? "fifo", "Holding period": lotHoldingPeriod(item.taxPeriodStart ?? item.acquired ?? "", String(row.sold_on)), "Quantity in millionths": item.quantityMicro,
         Currency: result.currency ?? String(h.currency), "Proceeds in minor units": item.proceedsMinor, "Basis in minor units": item.basisMinor, "Gain in minor units": item.gainMinor,
           "Broker-reported disallowed loss in minor units": adjustment?.disallowed_minor ?? "",
           "Gain after recorded adjustment in minor units": item.gainMinor + (adjustment?.disallowed_minor ?? 0),
@@ -87,11 +87,81 @@ export function mountInvestmentLots(app: Hono, db: Database, actor: (c: Context)
       const sold = result.sales?.find((row) => row.lotId === body.lotId);
       if (!sold || sold.gainMinor >= 0 || body.disallowedMinor > -sold.gainMinor) throw new ApiError(400, "Enter a broker-reported disallowed amount up to the loss for this sold lot.");
       const previous = (await adjustments([saleId])).find((row) => row.lot_id === body.lotId);
+      const [replacement] = await db.query("SELECT 1 FROM wash_sale_replacements WHERE sale_id=$1 AND sold_lot_id=$2 AND reversed_at IS NULL", [saleId, body.lotId]);
+      if (replacement) throw new ApiError(409, "Reverse the linked replacement adjustment before making a manual correction.");
       if ((previous?.revision ?? 0) !== body.expectedRevision) throw new ApiError(409, "The adjustment changed. Reload the sale before changing it.");
       const revision = body.expectedRevision + 1;
       await db.query(`INSERT INTO lot_tax_adjustments(sale_id,lot_id,revision,disallowed_minor,reference,actor_id,created_at) VALUES($1,$2,$3,$4,$5,$6,$7)`,
         [saleId, body.lotId, revision, body.disallowedMinor, body.reference, me.id, nowIso()]);
       await audit(db, hid, me.id, "lot.tax.adjustment", "Recorded a broker-reported disallowed loss for a sold lot.", "account", String(h.account_id));
+      return { revision };
+    }));
+  });
+  app.post("/api/households/:hid/lots/sales/:id/wash", async (c) => {
+    const me = await actor(c), hid = c.req.param("hid"), saleId = c.req.param("id");
+    const body = z.object({ lotId: z.string().min(1).max(180), action: z.enum(["preview", "apply", "reverse"]),
+      replacement: z.string().max(180).optional(), signature: z.string().length(64).optional(),
+      reference: z.string().trim().min(1).max(240).optional() }).parse(await c.req.json());
+    c.header("Cache-Control", "no-store");
+    return c.json(await db.tx(async () => {
+      if (body.action !== "preview") await write(me.id, hid);
+      const [sale] = await db.query<{ holding_id: string; sold_on: string; result_json: string }>(
+        "SELECT holding_id,sold_on,result_json FROM lot_sales WHERE household_id=$1 AND id=$2", [hid, saleId]);
+      if (!sale) throw new ApiError(404, "Sale unavailable.");
+      const h = await holding(me.id, hid, sale.holding_id);
+      const [account] = await db.query<{ kind: string }>("SELECT kind FROM accounts WHERE id=$1", [h.account_id]);
+      const result = JSON.parse(sale.result_json) as { sales?: Array<LotSale & { acquired?: string; taxPeriodStart?: string }> };
+      const line = result.sales?.find((item) => item.lotId === body.lotId);
+      if (!line?.acquired || line.gainMinor >= 0 || account?.kind !== "brokerage" || h.currency !== "USD" ||
+        !["equity", "fund", "etf"].includes(String(h.asset_class))) throw new ApiError(400, "Choose a loss on stock or a fund in a USD brokerage account.");
+      const previous = (await adjustments([saleId])).find((item) => item.lot_id === body.lotId);
+      const [active] = await db.query<{ replacement_lot_id: string; revision: number; basis_before_minor: number; quantity: string; tax_period_start: string }>(
+        "SELECT replacement_lot_id,revision,basis_before_minor,quantity,tax_period_start FROM wash_sale_replacements WHERE sale_id=$1 AND sold_lot_id=$2 AND reversed_at IS NULL",
+        [saleId, body.lotId]);
+      const entries = await db.query<{ id: string; acquired: string; quantity: string; cost_basis_minor: number | null; tax_period_start: string | null }>(
+        `SELECT id,acquired,quantity,cost_basis_minor,tax_period_start FROM lots WHERE holding_id=$1 AND acquired>$2 AND acquired<=$3 AND id<>$4 ORDER BY acquired,id`,
+        [h.id, addDays(sale.sold_on, -31), addDays(sale.sold_on, 30), body.lotId]);
+      const candidates = entries.length !== 1 ? [] : entries.flatMap((entry) => {
+        if (entry.acquired <= sale.sold_on || Number(entry.quantity) !== line.quantityMicro ||
+          entry.cost_basis_minor == null || entry.tax_period_start || previous?.disallowed_minor) return [];
+        const basis = entry.cost_basis_minor + -line.gainMinor;
+        if (!Number.isSafeInteger(basis)) return [];
+        return [{ id: entry.id, acquired: entry.acquired, basisBefore: entry.cost_basis_minor, basis,
+          taxPeriodStart: addDays(entry.acquired, -daysBetween(line.taxPeriodStart ?? line.acquired!, sale.sold_on)) }];
+      });
+      const signature = sha256(JSON.stringify([saleId, body.lotId, Number(h.lot_revision), previous?.revision ?? 0, active, candidates]));
+      if (body.action === "preview") return { candidates, signature, active: active?.replacement_lot_id ?? null, alreadyReported: Boolean(previous?.disallowed_minor) };
+      if (body.signature !== signature) throw new ApiError(409, "The matching lots changed. Load a new preview.");
+      if (h.cost_basis_minor == null || !body.reference) throw new ApiError(400, "Enter the broker statement reference and verify the holding's basis.");
+      const revision = (previous?.revision ?? 0) + 1;
+      let disallowed = 0;
+      let basisChange = 0;
+      if (body.action === "apply") {
+        const candidate = candidates[0];
+        if (candidates.length !== 1 || !candidate || candidate.id !== body.replacement || active) {
+          throw new ApiError(409, "Apply only one unambiguous same-quantity replacement. Record other broker adjustments manually.");
+        }
+        disallowed = -line.gainMinor;
+        basisChange = disallowed;
+        await db.query("UPDATE lots SET cost_basis_minor=$1,tax_period_start=$2 WHERE id=$3", [candidate.basis, candidate.taxPeriodStart, candidate.id]);
+        await db.query(`INSERT INTO wash_sale_replacements(sale_id,sold_lot_id,replacement_lot_id,revision,basis_before_minor,quantity,tax_period_start)
+          VALUES($1,$2,$3,$4,$5,$6,$7)`, [saleId, body.lotId, candidate.id, revision, candidate.basisBefore, String(line.quantityMicro), candidate.taxPeriodStart]);
+      } else {
+        const replacement = entries.find((entry) => entry.id === active?.replacement_lot_id);
+        if (!active || !previous || previous.revision !== active.revision || !replacement || Number(replacement.quantity) !== Number(active.quantity) ||
+          replacement.tax_period_start !== active.tax_period_start || replacement.cost_basis_minor !== active.basis_before_minor + previous.disallowed_minor) {
+          throw new ApiError(409, "The replacement lot was sold or changed. Use the broker correction when reviewing the subsequent sale.");
+        }
+        basisChange = -previous.disallowed_minor;
+        await db.query("UPDATE lots SET cost_basis_minor=$1,tax_period_start=NULL WHERE id=$2", [active.basis_before_minor, active.replacement_lot_id]);
+        await db.query("UPDATE wash_sale_replacements SET reversed_at=$1 WHERE sale_id=$2 AND sold_lot_id=$3 AND revision=$4", [nowIso(), saleId, body.lotId, active.revision]);
+      }
+      const aggregate = num(h.cost_basis_minor) + basisChange;
+      if (!Number.isSafeInteger(aggregate) || aggregate < 0) throw new ApiError(409, "Reconcile the holding's total basis before changing this adjustment.");
+      await db.query("UPDATE holdings SET cost_basis_minor=$1,lot_revision=lot_revision+1 WHERE id=$2", [aggregate, h.id]);
+      await db.query(`INSERT INTO lot_tax_adjustments(sale_id,lot_id,revision,disallowed_minor,reference,actor_id,created_at) VALUES($1,$2,$3,$4,$5,$6,$7)`,
+        [saleId, body.lotId, revision, disallowed, body.reference, me.id, nowIso()]);
+      await audit(db, hid, me.id, `lot.wash.${body.action}`, "Updated a broker-confirmed replacement lot and realized loss.", "account", String(h.account_id));
       return { revision };
     }));
   });
@@ -126,6 +196,7 @@ export function mountInvestmentLots(app: Hono, db: Database, actor: (c: Context)
       if (!lot) throw new ApiError(404, "Lot not found.");
       const h = await holding(me.id, hid, String(lot.holding_id));
       if (Number(h.lot_revision) !== body.expectedRevision) throw new ApiError(409, "The lots changed. Reload them before changing the basis.");
+      if (lot.tax_period_start) throw new ApiError(409, "Reverse the linked wash-sale adjustment before editing this lot's basis.");
       await db.query(`UPDATE lots SET cost_basis_minor = $1 WHERE id = $2`, [body.costBasisMinor, lot.id]);
       await increment(String(h.id));
       await audit(db, hid, me.id, "lot.basis", "Updated a lot's basis. The register was not changed.", "account", String(h.account_id));
@@ -158,7 +229,8 @@ export function mountInvestmentLots(app: Hono, db: Database, actor: (c: Context)
       const result = realizeLots(lots, body.quantityMicro, body.proceedsMinor, method, body.lotIds);
       const sales = result.sales.map((line) => {
         const acquired = lots.find((lot) => lot.id === line.lotId)!.acquired;
-        return { ...line, acquired, holdingPeriod: lotHoldingPeriod(acquired, body.soldOn) };
+        const taxPeriodStart = str(eligible.find((lot) => lot.id === line.lotId)?.tax_period_start);
+        return { ...line, acquired, taxPeriodStart, holdingPeriod: lotHoldingPeriod(taxPeriodStart ?? acquired, body.soldOn) };
       });
       const basis = result.sales.reduce((n, s) => n + s.basisMinor, 0);
       if (operation === "preview") return { gainMinor: result.gainMinor, basisMinor: basis, currency: String(h.currency), sales, method, note: "Preview only. No holding, lot, or cash transaction was changed." };

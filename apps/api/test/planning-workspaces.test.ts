@@ -1,3 +1,4 @@
+import { createHmac, generateKeyPairSync, verify } from "node:crypto";
 import { afterEach, expect, it, vi } from "vitest";
 import { addDays } from "@budgetcents/domain";
 import { createApp } from "../src/http.js";
@@ -181,6 +182,46 @@ it("emails a saved invoice once and links a posted deposit without writing anoth
   expect((await f.call(f.base, owner, { title: "Another invoice", payload: { ...invoice, number: "INV-201",
     payments: [{ ...payment, transactionId: undefined }] } })).status).toBe(409);
   expect(await db.query("SELECT id FROM transactions WHERE account_id=$1", [account.data.id])).toEqual([{ id: txn.data.id }]);
+});
+
+it("records one signed Stripe checkout payment and flags a later refund without changing cash", async () => {
+  const f = await fixture();
+  vi.stubEnv("BUDGETCENTS_PROVIDER_KEY", "03".repeat(32));
+  const key = "whsec_fixtureSecretAbc123";
+  const invoice = { kind: "invoice", number: "INV-STRIPE", issuer: "Example", customer: "Client", issueDate: addDays(f.today, -1),
+    dueDate: addDays(f.today, 14), state: "issued", taxBps: 0, notes: "", items: [{ key: "one", description: "Service", quantity: 1, unitMinor: 9900 }], payments: [] };
+  const saved = await f.call(f.base, f.owner.token, { title: "Stripe invoice", payload: invoice });
+  const path = `${f.root}/invoices/${saved.data.id}/stripe`;
+  expect((await f.call(path, f.helper.token)).status).toBe(404);
+  const setup = await f.call(path, f.owner.token, { action: "prepare", version: saved.data.version, checkout: "https://buy.stripe.com/Fixture" });
+  expect(setup.status).toBe(200);
+  const monitor = setup.data.tracking;
+  expect(monitor.ready).toBe(false);
+  expect((await f.call(path, f.owner.token, { action: "enable", signingSecret: key })).data.tracking.ready).toBe(true);
+  expect(JSON.stringify(await db.query("SELECT sealed_secret FROM invoice_stripe_tracking"))).not.toContain(key);
+  const now = Math.floor(Date.now() / 1000);
+  const intent = "pi_fixture_unique";
+  const reference = new URL(monitor.checkoutUrl).searchParams.get("client_reference_id");
+  const payment = { mode: "payment", status: "complete", payment_status: "paid", currency: "usd", amount_total: 9900, created: now,
+    client_reference_id: reference, payment_intent: intent };
+  const deliver = (id: string, type: string, object: object, valid = true, timestamp = now) => {
+    const body = JSON.stringify({ id, type, livemode: true, created: now, data: { object } });
+    const digest = createHmac("sha256", valid ? key : "wrong").update(`${timestamp}.${body}`).digest("hex");
+    return f.app.request(monitor.webhookPath, { method: "POST", headers: { "stripe-signature": `t=${timestamp},v1=${digest}` }, body });
+  };
+  expect((await deliver("evt_paid", "checkout.session.completed", payment, false)).status).toBe(400);
+  expect((await deliver("evt_paid", "checkout.session.completed", payment, true, now-900)).status).toBe(400);
+  expect((await deliver("evt_wrong", "checkout.session.completed", { ...payment, amount_total: 100 })).status).toBe(200);
+  expect((await f.call(f.base, f.owner.token)).data.records[0].payload.payments).toEqual([]);
+  expect((await deliver("evt_paid", "checkout.session.completed", payment)).status).toBe(200);
+  expect((await deliver("evt_paid", "checkout.session.completed", payment)).status).toBe(200);
+  const paid = (await f.call(f.base, f.owner.token)).data.records[0];
+  expect(paid).toMatchObject({ version: saved.data.version + 1, payload: { payments: [{
+    amountMinor: 9900, processorReceipt: { processor: "stripe", id: intent },
+  }] } });
+  expect((await deliver("evt_refund", "charge.refunded", { payment_intent: intent })).status).toBe(200);
+  expect((await f.call(path, f.owner.token)).data.tracking.review).toContain("refund");
+  expect(await db.query("SELECT id FROM transactions WHERE household_id=$1 AND type='income'", [f.hid])).toEqual([]);
 });
 
 it("confirms and reverses broker splits and links fractional proceeds only once", async () => {
@@ -429,6 +470,53 @@ it("connects a Plaid institution and reads posted transactions and statement fie
   expect((await f.call(`${path}/${statements}/refresh`, f.owner.token, {})).status).toBe(404);
 });
 
+it("uses a scoped Coinbase read-only key and verifies an exact public-chain withdrawal once", async () => {
+  const f = await fixture();
+  vi.stubEnv("BUDGETCENTS_PROVIDER_KEY", "05".repeat(32));
+  const { privateKey, publicKey } = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+  const credentials = { name: "organizations/org-fixture/apiKeys/key-fixture",
+    pem: privateKey.export({ format: "pem", type: "pkcs8" }).toString(), consent: true };
+  const hash = "a".repeat(64), address = "1BoatSLRHtKNngkdXEeobR76b53LETtpyT";
+  const transfer = { id: "withdrawal-one", status: "completed", type: "send", amount: { amount: "-0.00100000", currency: "BTC" },
+    created_at: new Date().toISOString(), network: { hash, network_name: "bitcoin" } };
+  let permitTransfer = true;
+  let received = 99000;
+  const network = vi.fn(async (input: URL | string, init?: RequestInit) => {
+    const url = new URL(String(input));
+    if (url.hostname === "blockstream.info") {
+      expect(url.pathname).toBe(`/api/tx/${hash}`);
+      return Response.json({ txid: hash, status: { confirmed: true }, vout: [{ scriptpubkey_address: address, value: received }] });
+    }
+    expect(url.hostname).toBe("api.coinbase.com");
+    const [header, payload, signature] = new Headers(init?.headers).get("Authorization")!.slice(7).split(".");
+    expect(verify("sha256", Buffer.from(`${header}.${payload}`), { key: publicKey, dsaEncoding: "ieee-p1363" }, Buffer.from(signature, "base64url"))).toBe(true);
+    expect(JSON.parse(Buffer.from(payload, "base64url").toString())).toMatchObject({ uri: `GET api.coinbase.com${url.pathname}`, iss: "cdp" });
+    if (url.pathname.endsWith("/key_permissions")) return Response.json({ can_view: true, can_trade: false, can_transfer: permitTransfer });
+    if (url.pathname === "/v2/accounts") return Response.json({ data: [{ id: "btc-account", name: "BTC", type: "wallet", balance: { amount: "0.00200000", currency: "BTC" } }],
+      pagination: { next_uri: "https://redirect.invalid/v2/accounts?starting_after=forbidden" } });
+    if (url.pathname.endsWith("/transactions")) return Response.json({ data: [transfer] });
+    if (url.pathname.endsWith("/withdrawal-one")) return Response.json({ data: transfer });
+    throw new Error("Unexpected provider request");
+  });
+  vi.stubGlobal("fetch", network);
+  const url = (suffix = "") => `${f.root}/coinbase-wallet${suffix}?spaceId=${f.spaceId}`;
+  expect((await f.call(url(), f.owner.token, credentials)).status).toBe(400);
+  permitTransfer = false;
+  expect((await f.call(url(), f.owner.token, credentials)).status).toBe(201);
+  expect((await f.call(url("/balances"), f.helper.token)).status).toBe(404);
+  expect((await f.call(url("/balances"), f.owner.token)).data).toMatchObject({ accounts: [{ balance: { amount: "0.00200000" } }], next: null });
+  expect((await f.call(url("/activity/btc-account"), f.owner.token)).data.activity).toMatchObject([transfer]);
+  const book = await f.call(f.base, f.owner.token, { title: "My wallet", payload: { kind: "wallet-book", wallets: [{ key: "receiving", label: "Wallet", chain: "bitcoin", address }] } });
+  expect(book.status).toBe(200);
+  const match = { account: "btc-account", transactionId: transfer.id, bookId: book.data.id, walletKey: "receiving", consent: true };
+  expect((await f.call(url("/match"), f.owner.token, match)).status).toBe(409);
+  received = 100000;
+  expect((await f.call(url("/match"), f.owner.token, match)).data.matched).toBe(true);
+  expect((await f.call(url("/match"), f.owner.token, match)).data.matched).toBe(true);
+  expect((await f.call(url(), f.owner.token, undefined, "DELETE")).status).toBe(200);
+  expect((await f.call(url(), f.owner.token)).data).toMatchObject({ connected: false, matches: [{ hash }] });
+});
+
 it("keeps a recorded mileage trip private and rejects a trip filed in the wrong year", async () => {
   const f = await fixture();
   const year = Number(f.today.slice(0, 4));
@@ -568,6 +656,72 @@ it("previews brokerage trades, retains FIFO gains, and rejects stale and overlap
   const overlapping = { ...body, trades: [{ ...body.trades[0], reference: "new-old-trade" }] };
   expect((await f.call(url, owner, overlapping)).status).toBe(409);
   expect(await db.query("SELECT id FROM transactions WHERE account_id=$1", [body.accountId])).toEqual([]);
+
+  const cashPath = `${f.root}/brokerage-import/trades/cash?spaceId=${f.spaceId}`;
+  const match = { accountId: body.accountId, reference: "c", action: "preview" };
+  const cash = await f.call(`${f.root}/transactions`, owner, { spaceId: f.spaceId, accountId: body.accountId, date: addDays(f.today, -9),
+    payee: "Trade settlement", amountMinor: 1500, type: "income", bankStatus: "posted", splits: [] });
+  expect(cash.status).toBe(201);
+  expect((await f.call(cashPath, f.helper.token, match)).status).toBe(404);
+  expect((await f.call(cashPath, owner, match)).data).toMatchObject({ linked: null, candidates: [{ id: cash.data.id }] });
+  expect((await f.call(cashPath, owner, { ...match, action: "link", transactionId: cash.data.id })).data.linked).toBe(cash.data.id);
+  expect((await f.call(history, owner)).data.trades[0].cashId).toBe(cash.data.id);
+  expect((await f.call(cashPath, owner, { ...match, action: "unlink", transactionId: "stale" })).status).toBe(409);
+  expect((await f.call(cashPath, owner, { ...match, action: "unlink", transactionId: cash.data.id })).data.linked).toBeNull();
+  expect(await db.query("SELECT id FROM transactions WHERE account_id=$1", [body.accountId])).toEqual([{ id: cash.data.id }]);
+
+  const dates = [-18, -11, -7, -1].map((offset) => addDays(f.today, offset));
+  const readHistory = `${f.root}/portfolio-captures/history?spaceId=${f.spaceId}`;
+  const reconstruct = { accountId: body.accountId, includeCash: false, dates, confirmedComplete: true };
+  const closesPath = `${f.root}/portfolio-captures/historical-closes?spaceId=${f.spaceId}`;
+  const privateCloses = { accountId: body.accountId, currency: "USD", quotes: [{ symbol: "TEST", date: dates[1], priceMinor: 1000 }] };
+  expect((await f.call(closesPath, f.helper.token, privateCloses, "PUT")).status).toBe(404);
+  expect((await f.call(closesPath, owner, privateCloses, "PUT")).data.saved).toBe(1);
+  expect((await f.call(readHistory, f.helper.token, reconstruct)).status).toBe(404);
+  expect(await f.call(readHistory, owner, reconstruct)).toMatchObject({ status: 200, data: {
+    points: [{ date: dates[1], total: 3000 }, { date: dates[2], total: 2000 }],
+    missing: [{ date: dates[0], symbols: ["TEST"] }, { date: dates[3], symbols: ["TEST"] }],
+  } });
+});
+
+it("matches a broker-confirmed full loss and retains adjusted basis and holding period on the remaining lot", async () => {
+  const f = await fixture();
+  const owner = f.owner.token;
+  const account = await f.call(`${f.root}/accounts`, owner, { name: "Taxable broker", kind: "brokerage", visibility: "private", spaceId: f.spaceId });
+  const opening = addDays(f.today, -50), original = addDays(f.today, -400);
+  const soldOn = addDays(f.today, -20), reentered = addDays(f.today, -12);
+  const imported = await f.call(`${f.root}/brokerage-import?spaceId=${f.spaceId}`, owner, { accountId: account.data.id, currency: "USD",
+    statementDate: opening, opId: "wash-opening", positions: [{ symbol: "WASH", name: "Fixture", assetClass: "equity", quantity: "2",
+      basisMinor: 10000, priceMinor: null, acquired: original }] });
+  expect(imported.status).toBe(201);
+  const [first] = (await f.call(`${f.root}/lots`, owner)).data.lots;
+  const sell = `${f.root}/lots/sell`;
+  const sold = await f.call(sell, owner, { holdingId: first.holdingId, quantityMicro: 2_000_000, proceedsMinor: 7000,
+    soldOn, opId: "wash-loss", expectedRevision: first.revision });
+  expect(sold.data.gainMinor).toBe(-3000);
+  const tradesPath = `${f.root}/brokerage-import/trades?spaceId=${f.spaceId}`;
+  const trades = { accountId: account.data.id, currency: "USD", trades: [{ reference: "replacement", date: reentered,
+    symbol: "WASH", side: "buy", quantityMicro: 2_000_000, netMinor: 8000 }] };
+  const preview = await f.call(tradesPath, owner, trades);
+  expect((await f.call(tradesPath, owner, { ...trades, preview: preview.data.preview })).data.imported).toBe(1);
+  const washPath = `${f.root}/lots/sales/${sold.data.id}/wash`;
+  const review = { lotId: first.id, action: "preview" };
+  expect((await f.call(washPath, f.helper.token, review)).status).toBe(404);
+  const match = await f.call(washPath, owner, review);
+  expect(match.data).toMatchObject({ candidates: [{ basis: 11000, taxPeriodStart: addDays(original, 8) }] });
+  const change = { ...review, action: "apply", reference: "Broker confirmed", replacement: match.data.candidates[0].id, signature: match.data.signature };
+  expect((await f.call(washPath, owner, change)).status).toBe(200);
+  expect((await f.call(washPath, owner, change)).status).toBe(409);
+  const after = (await f.call(`${f.root}/lots`, owner)).data;
+  const [replacement] = after.lots;
+  expect(replacement.costBasisMinor).toBe(11000);
+  expect(after.taxAdjustments).toEqual([expect.objectContaining({ disallowed_minor: 3000 })]);
+  const next = await f.call(`${f.root}/lots/preview`, owner, { holdingId: first.holdingId, quantityMicro: 1_000_000, proceedsMinor: 6500,
+    soldOn: f.today, opId: "test-tacked-date", expectedRevision: replacement.revision });
+  expect(next.data.sales[0]).toMatchObject({ basisMinor: 5500, holdingPeriod: "long-term" });
+  const active = await f.call(washPath, owner, review);
+  expect((await f.call(washPath, owner, { ...change, action: "reverse", signature: active.data.signature })).status).toBe(200);
+  expect((await f.call(`${f.root}/lots`, owner)).data.lots[0].costBasisMinor).toBe(8000);
 });
 
 it("exports an owner-only tax worksheet and preserves draft rental ownership", async () => {

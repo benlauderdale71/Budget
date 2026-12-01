@@ -141,6 +141,7 @@ function InvoiceProcessorReceipts({ invoice, change }: { invoice: InvoiceRecord;
 type Receivables = {
   mailConfigured: boolean;
   matches: { id: string; date: string; amountMinor: number; payee: string; reference: boolean }[];
+  receiptMatches: { id: string; paymentKey: string; date: string; amountMinor: number; payee: string }[];
   sent: { recipient: string; status: string; accepted_at: string | null; created_at: string }[];
 };
 const deliveryLabels: Record<string, string> = {
@@ -171,12 +172,19 @@ function InvoiceReceivables({ record, invoice, change }: { record: SavedWorkspac
           payments: [...invoice.payments, { key: crypto.randomUUID(), date: candidate.date, amountMinor: candidate.amountMinor, reference: invoice.number, transactionId: candidate.id }],
         })}>Link as payment</button>
       </li>)}</ul> : <p>No unlinked deposit suggestions.</p>)}
+      {state.data?.receiptMatches.filter((row) => invoice.payments.some((payment) => payment.key === row.paymentKey && !payment.transactionId)).map((row) =>
+        <p key={row.paymentKey + ":" + row.id}>{row.date} · {row.payee} · <Money minor={row.amountMinor} currency={currency} />{" "}
+          <button className="btn-secondary" type="button" disabled={!access.canWrite || invoice.payments.some((payment) => payment.transactionId === row.id)}
+            onClick={() => change({ ...invoice, payments: invoice.payments.map((payment) => payment.key === row.paymentKey
+              ? { ...payment, transactionId: row.id } : payment) })}>Attach deposit to recorded processor payment</button></p>)}
     </section>
+    <StripeTracking record={record} invoice={invoice} />
     <section className="card"><h2>Email this invoice</h2>
       {state.data?.mailConfigured ? <form onSubmit={(event) => form.run(event, async () => {
         const element = event.currentTarget;
         const fields = new FormData(element);
-        const request = { version: record.version, to: String(fields.get("recipient")).trim(), checkout: String(fields.get("checkout") ?? "").trim() || undefined, consent: fields.get("consent") === "on" };
+        const request = { version: record.version, to: String(fields.get("recipient")).trim(), checkout: String(fields.get("checkout") ?? "").trim() || undefined,
+          trackedCheckout: fields.get("tracked") === "on" ? true : undefined, consent: fields.get("consent") === "on" };
         const key = JSON.stringify(request);
         if (pending.current?.key !== key) pending.current = { key, opId: crypto.randomUUID() };
         setBusy(true); setNotice("");
@@ -186,7 +194,10 @@ function InvoiceReceivables({ record, invoice, change }: { record: SavedWorkspac
         } finally { setBusy(false); }
       })}>
         <Field label="Customer email"><input name="recipient" type="email" maxLength={250} required /></Field>
-        {invoiceTotals(invoice, todayISO()).balanceMinor > 0 && <Field label="Optional Stripe or PayPal checkout link"><input name="checkout" type="url" maxLength={1500} /></Field>}
+        {invoiceTotals(invoice, todayISO()).balanceMinor > 0 && <>
+          <Field label="Optional Stripe or PayPal checkout link"><input name="checkout" type="url" maxLength={1500} /></Field>
+          <label><input name="tracked" type="checkbox" /> Use the saved monitored Stripe link instead</label>
+        </>}
         <p>Check the payment link amount and currency in your provider account before sending.</p>
         <label><input name="consent" type="checkbox" required /> Send the saved invoice and any included checkout link to this recipient.</label>
         {form.error && <ErrorNote message={form.error} />}
@@ -200,4 +211,52 @@ function InvoiceReceivables({ record, invoice, change }: { record: SavedWorkspac
       </> : null}
     </section>
   </>;
+}
+
+type StripeMonitor = { webhookPath: string; checkoutUrl: string; live: boolean; ready: boolean; recorded: boolean; review: string | null };
+
+function StripeTracking({ record, invoice }: { record: SavedWorkspace; invoice: InvoiceRecord }) {
+  const session = useSession(), { canWrite } = useAccess(), form = useFormError();
+  const [busy, setBusy] = useState(false);
+  const [open, setOpen] = useState(false);
+  const url = scoped(session.householdId, `/invoices/${record.id}/stripe`, session.spaceId);
+  const state = useLoad(() => open ? api<{ tracking: StripeMonitor | null }>(url, { cache: "no-store" }) : Promise.resolve(undefined),
+    [url, open, session.tick]);
+  const tracking = state.data?.tracking;
+  async function save(operation: object) {
+    setBusy(true); form.setError("");
+    try { await api(url, { method: "POST", body: JSON.stringify(operation) }, { queue: false }); session.bump(); }
+    finally { setBusy(false); }
+  }
+  return <details className="card" onToggle={(event) => setOpen(event.currentTarget.open)}><summary>Monitor Stripe Checkout</summary>
+    {(state.error || form.error) && <ErrorNote message={state.error || form.error} />}
+    {state.data && !tracking && invoiceTotals(invoice, todayISO()).balanceMinor > 0 && canWrite && <form onSubmit={(event) => form.run(event, async () => {
+      const fields = new FormData(event.currentTarget);
+      await save({ action: "prepare", checkout: fields.get("checkout"), version: record.version });
+    })}>
+      <Field label="Stripe Payment Link for this amount and currency"><input name="checkout" type="url" maxLength={1000} required /></Field>
+      <button type="submit" className="btn-secondary" disabled={busy}>Prepare Stripe monitoring</button>
+    </form>}
+    {tracking && <>
+      <p>In Stripe, subscribe this endpoint to Checkout Session completed, Checkout Session asynchronous payment succeeded, charge refunded, and charge dispute created.</p>
+      <Field label="Webhook endpoint"><input value={new URL(tracking.webhookPath, window.location.origin).href} readOnly /></Field>
+      {canWrite && <form onSubmit={(event) => form.run(event, async () => {
+        const element = event.currentTarget;
+        const fields = new FormData(element);
+        await save({ action: "enable", signingSecret: fields.get("secret") });
+        element.reset();
+      })}>
+        <Field label="Stripe webhook signing secret"><input name="secret" type="password" autoComplete="off" maxLength={206} required /></Field>
+        <button type="submit" className="btn-secondary" disabled={busy}>{tracking.ready ? "Update signing secret" : "Enable monitoring"}</button>
+      </form>}
+      {tracking.ready && <Field label="Tracked checkout link to send to this customer"><input value={tracking.checkoutUrl} readOnly /></Field>}
+      <p>{tracking.recorded ? "A verified Stripe payment was recorded." : tracking.live ? "Waiting for a matching payment." : "Waiting for a Stripe test event."}</p>
+      {tracking.review && <Notice>{tracking.review}</Notice>}
+      <button type="button" className="btn-quiet" disabled={busy} onClick={session.bump}>Refresh invoice and payment status</button>
+      {canWrite && <button type="button" className="btn-quiet" disabled={busy} onClick={() => {
+        if (!window.confirm("Disable this Stripe endpoint? Future payments and refunds will need manual review.")) return;
+        void save({ action: "disable" }).catch((caught) => form.setError(caught instanceof Error ? caught.message : "Could not disable monitoring."));
+      }}>Disable monitoring</button>}
+    </>}
+  </details>;
 }

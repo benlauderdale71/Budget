@@ -18,7 +18,7 @@ const action = z.object({
   signature: z.string().regex(/^[a-f0-9]{64}$/).optional(),
 });
 type Holdings = { id: string; account_id: string; symbol: string; currency: string; quantity: string; cost_basis_minor: number | null; lot_revision: number };
-type Lot = { id: string; quantity: string; acquired: string; cost_basis_minor: number | null };
+type Lot = { id: string; quantity: string; acquired: string; cost_basis_minor: number | null; tax_period_start?: string | null };
 type Snapshot = { quantity: string; basis: number | null; lots: Lot[]; revision: number };
 type Details = { before: Snapshot; after: Snapshot; cashMinor?: number; disposedBasisMinor: number; currency: string; symbol: string };
 
@@ -81,13 +81,15 @@ export function mountCorporateActions(app: Hono, db: Database, actor: (c: Contex
   }
   async function snapshot(holding: Holdings): Promise<Snapshot> {
     return { quantity: holding.quantity, basis: holding.cost_basis_minor, revision: Number(holding.lot_revision),
-      lots: await db.query<Lot>("SELECT id,quantity,acquired,cost_basis_minor FROM lots WHERE holding_id=$1 ORDER BY id", [holding.id]) };
+      lots: (await db.query<Lot>("SELECT id,quantity,acquired,cost_basis_minor,tax_period_start FROM lots WHERE holding_id=$1 ORDER BY id", [holding.id]))
+        .map((lot) => ({ ...lot, tax_period_start: lot.tax_period_start ?? undefined })) };
   }
   async function writePosition(holdingId: string, value: Snapshot) {
     await db.query("UPDATE holdings SET quantity=$1,cost_basis_minor=$2,lot_revision=$3 WHERE id=$4", [value.quantity, value.basis, value.revision, holdingId]);
     await db.query("DELETE FROM lots WHERE holding_id=$1 AND NOT(id=ANY($2::text[]))", [holdingId, value.lots.map((lot) => lot.id)]);
-    for (const lot of value.lots) await db.query(`INSERT INTO lots(id,holding_id,quantity,cost_basis_minor,acquired) VALUES($1,$2,$3,$4,$5)
-      ON CONFLICT(id) DO UPDATE SET quantity=EXCLUDED.quantity,cost_basis_minor=EXCLUDED.cost_basis_minor`, [lot.id, holdingId, lot.quantity, lot.cost_basis_minor, lot.acquired]);
+    for (const lot of value.lots) await db.query(`INSERT INTO lots(id,holding_id,quantity,cost_basis_minor,acquired,tax_period_start) VALUES($1,$2,$3,$4,$5,$6)
+      ON CONFLICT(id) DO UPDATE SET quantity=EXCLUDED.quantity,cost_basis_minor=EXCLUDED.cost_basis_minor,tax_period_start=EXCLUDED.tax_period_start`,
+    [lot.id, holdingId, lot.quantity, lot.cost_basis_minor, lot.acquired, lot.tax_period_start ?? null]);
   }
   function deposit(deposits: Transaction[], body: z.infer<typeof action>, holding: Holdings) {
     const cash = deposits.find((txn) => txn.id === body.cashId && txn.currency === holding.currency && txn.date >= body.date);

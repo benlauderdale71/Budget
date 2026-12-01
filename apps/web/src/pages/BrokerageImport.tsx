@@ -9,7 +9,7 @@ import { ErrorNote, Field, Money, Notice, Page, useLoad } from "../ui.js";
 type Position = { symbol: string; name: string; assetClass: string; quantity: string; basisMinor: number | null; priceMinor: number | null; acquired: string | null };
 type Endpoint = { asOf: string; accounts: Array<{ id: string; name: string; currency: string }> };
 type Trade = { reference: string; date: string; symbol: string; side: "buy" | "sell"; quantityMicro: number; netMinor: number };
-type TradePreview = { trades: Array<Trade & { gainMinor: number | null }>; duplicates: number; preview: string | null; imported: number };
+type TradePreview = { trades: Array<Trade & { gainMinor: number | null; cashId?: string | null }>; duplicates: number; preview: string | null; imported: number };
 const csvTemplate = "Symbol,Name,Quantity,Asset Class,Cost Basis,Price,Acquired\nEXAMPLE,Example holding,2.50,Equity,250.00,110.00,2025-10-01";
 const tradesTemplate = "Reference,Date,Symbol,Side,Quantity,Net Amount\n1234,2025-10-01,EXAMPLE,Buy,2.50,250.00\n1235,2025-10-05,EXAMPLE,Sell,1,110.00";
 
@@ -83,14 +83,14 @@ export function BrokerageImport() {
   </>;
 }
 
-function BrokerageTradesForm() {
+export function BrokerageTradesForm({ suppliedCsv = "" }: { suppliedCsv?: string }) {
   const session = useSession();
   const access = useAccess();
   const accountsUrl = scoped(session.householdId, "/brokerage-import", session.spaceId);
   const tradesUrl = scoped(session.householdId, "/brokerage-import/trades", session.spaceId);
   const accounts = useLoad(() => api<Endpoint>(accountsUrl, { cache: "no-store" }), [accountsUrl]);
   const [selection, setSelection] = useState("");
-  const [csv, setCsv] = useState("");
+  const [csv, setCsv] = useState(suppliedCsv);
   const [review, setReview] = useState<{ input: Trade[]; result: TradePreview } | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -136,7 +136,7 @@ function BrokerageTradesForm() {
         onChange={(event) => { setCsv(event.target.value); setReview(null); }} /></Field>
       <p><a download="brokerage-trades-template.csv" href={`data:text/csv;charset=utf-8,${encodeURIComponent(tradesTemplate)}`}>Download trade CSV template</a></p>
       <p>Use the broker’s unique references and list trades oldest first. Include fees in purchase cost and subtract them from sale proceeds. Import only trades that follow your recorded holdings. Include all trades for a date in one batch.</p>
-      <p>Sales use FIFO. Confirm the lot order against your broker before importing. Cash entries are recorded separately.</p>
+      <p>Sales use FIFO. Confirm the lot order against your broker before importing. Afterward, match cash to an existing posted entry.</p>
       <button className="btn-secondary" type="button" disabled={disabled || !account || !csv.trim()} onClick={() => void submit(false)}>Preview trades</button>
     </section>
     {account && review && !session.user?.privacyMode && <section className="card">
@@ -150,26 +150,67 @@ function BrokerageTradesForm() {
   </Page>;
 }
 
-function TradeList({ trades, currency }: { trades: TradePreview["trades"]; currency: string }) {
+function TradeList({ trades, currency, reviewCash }: { trades: TradePreview["trades"]; currency: string; reviewCash?: (reference: string) => void }) {
   return <ul className="workspace-list">{trades.map((row) => <li key={row.reference}>
     <strong>{row.date} · {row.symbol} · {row.side} {row.quantityMicro / 1_000_000} · {row.reference}</strong>
     <span>Net <Money minor={row.netMinor} currency={currency} />{row.gainMinor != null && <> · FIFO gain <Money minor={row.gainMinor} currency={currency} /></>}</span>
+    {reviewCash && <button type="button" className="btn-quiet" onClick={() => reviewCash(row.reference)}>
+      {row.cashId ? "Review cash match" : "Match posted cash"}</button>}
   </li>)}</ul>;
 }
 
 function SavedTrades({ account }: { account: Endpoint["accounts"][number] }) {
   const session = useSession();
   const [page, setPage] = useState(0);
+  const [reference, selectReference] = useState("");
   const query = new URLSearchParams({ accountId: account.id, offset: String(page * 50) });
   const url = scoped(session.householdId, `/brokerage-import/trades?${query}`, session.spaceId);
   const history = useLoad(() => api<{ trades: TradePreview["trades"]; hasNext: boolean }>(url, { cache: "no-store" }), [url, session.tick, session.incomingRevision]);
   return <section className="card">
     <h2>Imported trades</h2>
     {history.error && <ErrorNote message={history.error} onRetry={session.bump} />}
-    {history.data && (history.data.trades.length ? <TradeList trades={history.data.trades} currency={account.currency} /> : <p>No imported trades are recorded for this account.</p>)}
-    <button type="button" className="btn-quiet" disabled={page === 0} onClick={() => setPage((value) => value - 1)}>Previous trades</button>
-    <button type="button" className="btn-quiet" disabled={!history.data?.hasNext} onClick={() => setPage((value) => value + 1)}>Next trades</button>
+    {history.data && (history.data.trades.length ? <TradeList trades={history.data.trades} currency={account.currency} reviewCash={selectReference} /> : <p>No imported trades are recorded for this account.</p>)}
+    {reference && <BrokerageCashMatch key={reference} account={account} reference={reference} close={() => selectReference("")} />}
+    <button type="button" className="btn-quiet" disabled={page === 0} onClick={() => { selectReference(""); setPage((value) => value - 1); }}>Previous trades</button>
+    <button type="button" className="btn-quiet" disabled={!history.data?.hasNext} onClick={() => { selectReference(""); setPage((value) => value + 1); }}>Next trades</button>
   </section>;
+}
+
+function BrokerageCashMatch({ account, reference, close }: { account: Endpoint["accounts"][number]; reference: string; close: () => void }) {
+  const session = useSession();
+  const { canWrite } = useAccess();
+  const [candidate, select] = useState("");
+  const [doing, setDoing] = useState(false);
+  const [error, setError] = useState("");
+  const url = scoped(session.householdId, "/brokerage-import/trades/cash", session.spaceId);
+  type Matches = { linked: string | null; valid: boolean; candidates: { id: string; date: string; payee: string; amountMinor: number }[] };
+  const request = <T,>(action: string, transactionId?: string) => api<T>(url, { method: "POST", body: JSON.stringify({
+    accountId: account.id, reference, action, transactionId,
+  }), cache: "no-store" }, { queue: false });
+  const state = useLoad(() => request<Matches>("preview"), [url, account.id, reference, session.tick]);
+  const match = state.data;
+  async function save(action: "link" | "unlink", transactionId: string) {
+    setDoing(true); setError("");
+    try { await request(action, transactionId); select(""); session.bump(); }
+    catch (caught) { setError(caught instanceof Error ? caught.message : "Could not save the cash match."); }
+    finally { setDoing(false); }
+  }
+  return <fieldset className="card">
+    <legend>Posted cash for {reference}</legend>
+    {(state.error || error) && <ErrorNote message={state.error || error} />}
+    {match?.linked && <>
+      <p>{match.valid ? "Linked to a posted transaction." : "The linked transaction changed. Remove the match and review the register."}</p>
+      {!session.offline && canWrite && <button className="btn-quiet" type="button" disabled={doing} onClick={() => void save("unlink", match.linked!)}>Remove cash match</button>}
+    </>}
+    {match && !match.linked && (match.candidates.length ? <>
+      <Field label="Posted transaction"><select value={candidate} onChange={(event) => select(event.target.value)}>
+        <option value="">Choose a matching entry</option>
+        {match.candidates.map((row) => <option key={row.id} value={row.id}>{row.date} · {row.payee}</option>)}
+      </select></Field>
+      <button type="button" className="btn-secondary" disabled={!candidate || doing || session.offline || !canWrite} onClick={() => void save("link", candidate)}>Link posted entry</button>
+    </> : <p>No unused entry matches this amount and settlement window in the account register.</p>)}
+    <button type="button" className="btn-quiet" disabled={doing} onClick={close}>Close match</button>
+  </fieldset>;
 }
 
 function BrokerageImportForm() {

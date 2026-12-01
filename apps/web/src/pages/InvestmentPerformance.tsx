@@ -93,7 +93,7 @@ function PerformanceEditor({ value, change }: { value: Record; change: (next: Re
   return <>
     {error && <ErrorNote message={error} />}
     <section className="card"><h2>Portfolio valuations</h2>
-      <PortfolioCapture currency={value.currency} apply={(points) => {
+      <PortfolioCapture currency={value.currency} benchmarkDates={value.benchmark.points.map((point) => point.date)} apply={(points) => {
         try {
           const byDate = new Map(value.values.map((point) => [point.date, point]));
           for (const point of points) if (!byDate.has(point.date)) byDate.set(point.date, { date: point.date, valueMinor: point.total, externalFlowMinor: point.flow });

@@ -416,6 +416,18 @@ CREATE TABLE IF NOT EXISTS lot_tax_adjustments (
   created_at text NOT NULL,
   PRIMARY KEY(sale_id,lot_id,revision)
 );
+CREATE TABLE IF NOT EXISTS wash_sale_replacements (
+  sale_id text NOT NULL REFERENCES lot_sales(id) ON DELETE CASCADE,
+  sold_lot_id text NOT NULL,
+  replacement_lot_id text NOT NULL,
+  revision integer NOT NULL,
+  basis_before_minor bigint NOT NULL,
+  quantity text NOT NULL,
+  tax_period_start text NOT NULL,
+  reversed_at text,
+  PRIMARY KEY(sale_id,sold_lot_id,revision)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS active_wash_sale_replacement ON wash_sale_replacements(replacement_lot_id) WHERE reversed_at IS NULL;
 
 CREATE TABLE IF NOT EXISTS quotes (
   id text PRIMARY KEY,
@@ -444,6 +456,14 @@ CREATE TABLE IF NOT EXISTS brokerage_trades (
   result_json text NOT NULL,
   PRIMARY KEY(account_id,reference)
 );
+CREATE TABLE IF NOT EXISTS brokerage_trade_cash (
+  account_id text NOT NULL,
+  reference text NOT NULL,
+  transaction_id text NOT NULL UNIQUE REFERENCES transactions(id) ON DELETE CASCADE,
+  linked_at text NOT NULL,
+  PRIMARY KEY(account_id,reference),
+  FOREIGN KEY(account_id,reference) REFERENCES brokerage_trades(account_id,reference) ON DELETE CASCADE
+);
 CREATE TABLE IF NOT EXISTS brokerage_position_dates (
   account_id text PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
   statement_date text NOT NULL
@@ -470,6 +490,36 @@ CREATE TABLE IF NOT EXISTS portfolio_capture_settings (
   next_attempt_at text NOT NULL,
   last_error text,
   PRIMARY KEY(account_id,user_id)
+);
+CREATE TABLE IF NOT EXISTS portfolio_historical_closes (
+  account_id text NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+  user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  symbol text NOT NULL,
+  currency text NOT NULL,
+  date text NOT NULL,
+  price_minor bigint NOT NULL,
+  PRIMARY KEY(account_id,user_id,symbol,currency,date)
+);
+CREATE TABLE IF NOT EXISTS wallet_exchange_connections (
+  household_id text NOT NULL REFERENCES households(id) ON DELETE CASCADE,
+  space_id text NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+  user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  sealed_key text NOT NULL,
+  created_at text NOT NULL,
+  PRIMARY KEY(household_id,space_id,user_id)
+);
+CREATE TABLE IF NOT EXISTS wallet_exchange_matches (
+  household_id text NOT NULL REFERENCES households(id) ON DELETE CASCADE,
+  space_id text NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+  user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  exchange_id text NOT NULL,
+  chain text NOT NULL,
+  hash text NOT NULL,
+  public_address text NOT NULL,
+  quantity text NOT NULL,
+  observed_at text NOT NULL,
+  PRIMARY KEY(household_id,user_id,exchange_id),
+  UNIQUE(household_id,user_id,chain,hash,public_address)
 );
 CREATE INDEX IF NOT EXISTS portfolio_capture_due ON portfolio_capture_settings(next_attempt_at);
 CREATE TABLE IF NOT EXISTS portfolio_captures (
@@ -1330,6 +1380,25 @@ CREATE TABLE IF NOT EXISTS invoice_processor_receipts (
   payment_key text NOT NULL,
   PRIMARY KEY(household_id,processor,receipt_id),
   UNIQUE(invoice_id,payment_key)
+);
+CREATE TABLE IF NOT EXISTS invoice_stripe_tracking (
+  invoice_id text PRIMARY KEY REFERENCES planning_workspaces(id) ON DELETE CASCADE,
+  hook_id text UNIQUE NOT NULL,
+  client_reference text UNIQUE NOT NULL,
+  sealed_secret text NOT NULL,
+  checkout_url text NOT NULL,
+  live boolean NOT NULL,
+  payment_intent text,
+  review_reason text,
+  updated_at text NOT NULL
+);
+CREATE TABLE IF NOT EXISTS invoice_stripe_events (
+  hook_id text NOT NULL REFERENCES invoice_stripe_tracking(hook_id) ON DELETE CASCADE,
+  event_id text NOT NULL,
+  intent_hash text NOT NULL,
+  event_type text NOT NULL,
+  received_at text NOT NULL,
+  PRIMARY KEY(hook_id,event_id)
 );
 CREATE TABLE IF NOT EXISTS emergency_handoffs (
   record_id text PRIMARY KEY REFERENCES planning_workspaces(id) ON DELETE CASCADE,

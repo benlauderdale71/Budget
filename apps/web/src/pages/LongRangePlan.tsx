@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { compareConversionBands, filingStatuses, historicalMixError, projectLongPlan, stressFirstYear, stressFunds, stressLastYear,
+import { compareConversionBands, filingStatuses, historicalMixError, projectLongPlan, requiredBeginningAge, stressFirstYear, stressFunds, stressLastYear,
   type FilingStatus, type HistoricalMix, type LongPlan, type PlanYearOverride } from "@budgetcents/domain/lifetime-plan";
 import { parseCsv, toCsv } from "@budgetcents/domain/importers";
 import { api } from "../api.js";
@@ -103,6 +103,9 @@ function PlanEditor({ value, change }: { value: LongPlan; change: (value: LongPl
       "Alternate rebalancing ending position (minor units)": alternate?.rows[index]?.endingAfterTaxMinor ?? "",
       "Gross income (minor units)": row.incomeMinor,
       "Living costs (minor units)": row.livingMinor, "Healthcare (minor units)": row.healthMinor, "Tax (minor units)": row.taxMinor,
+      "Modeled MAGI (minor units)": row.magiMinor, "Marketplace tax credit (minor units)": row.marketplaceCreditMinor,
+      "Medicare income surcharge (minor units)": row.medicareSurchargeMinor, "Required IRA distribution (minor units)": row.requiredDrawMinor,
+      "Remaining nondeductible IRA basis (minor units)": row.remainingIraBasisMinor,
       "Published federal table year": row.taxTableYear ?? "", "Additional conversion tax (minor units)": row.conversionTaxMinor,
       "Debt paid (minor units)": row.debtPaidMinor, "Debt balance (minor units)": row.debtMinor, "Traditional draw (minor units)": row.withdrawalMinor, "Roth conversion (minor units)": row.convertedMinor,
       "Cash (minor units)": row.cashMinor, "Taxable investments (minor units)": row.investedMinor, "Traditional retirement (minor units)": row.traditionalMinor,
@@ -161,7 +164,13 @@ function PlanEditor({ value, change }: { value: LongPlan; change: (value: LongPl
         <div className="workspace-grid">
           <Field label="Year"><input type="number" min={value.startYear} max={value.startYear + value.years - 1} value={row.year} onChange={(event) => updateYear(row.key, { year: Number(event.target.value) })} /></Field>
           {overrideFields.map(([key, label]) => <AmountField key={key} label={label} currency={value.currency} signed={key === "oneTimeMinor"} value={row[key] ?? null} onValue={(amount) => updateYear(row.key, { [key]: amount ?? undefined })} />)}
+          <Field label="State tax rate for this year (%)"><input type="number" min="0" max="100" step="0.01"
+            value={row.stateRateBps == null ? "" : row.stateRateBps / 100} onChange={(event) =>
+              updateYear(row.key, { stateRateBps: event.target.value ? Math.round(Number(event.target.value) * 100) : undefined })} /></Field>
+          <AmountField label="State tax deduction for this year" currency={value.currency} value={row.stateDeductionMinor ?? null}
+            onValue={(amount) => updateYear(row.key, { stateDeductionMinor: amount ?? undefined })} />
         </div>
+        {value.federalFiling && <YearBenefits row={row} filing={value.federalFiling} startYear={value.startYear} change={(patch) => updateYear(row.key, patch)} />}
         <button type="button" className="btn-quiet" onClick={() => change({ ...value, overrides: value.overrides.filter((item) => item.key !== row.key) })}>Remove year changes</button>
       </fieldset>)}
       <button type="button" className="btn-secondary" disabled={value.overrides.length >= 80} onClick={() => {
@@ -171,7 +180,25 @@ function PlanEditor({ value, change }: { value: LongPlan; change: (value: LongPl
       }}>Add year changes</button>
     </details>
     <details className="card"><summary>Roth conversion tax budget</summary>
-      <p>Compare a conversion schedule with a cap on additional modeled income tax each year. This scenario replaces entered conversions, and leaves the baseline available for comparison. Healthcare subsidies and other benefits use the amounts entered in the plan.</p>
+      <p>Compare conversion schedules with a cap on added annual income tax. The plan can also protect modeled Marketplace credits and Medicare surcharge tiers in this scenario.</p>
+      {value.currency === "USD" && <>
+        <label><input type="checkbox" checked={Boolean(value.ira)} onChange={(event) => change({ ...value, ira: event.target.checked
+          ? { birthYear: value.startYear - 65, requiredAge: requiredBeginningAge(value.startYear - 65), basisMinor: 0 } : undefined })} /> Model one owner's traditional, SEP and SIMPLE IRA balances</label>
+        {value.ira && <div className="workspace-grid">
+          <Field label="IRA owner's birth year"><input type="number" min={1900} max={value.startYear - 18} value={value.ira.birthYear}
+            onChange={(event) => {
+              const birthYear = Number(event.target.value);
+              change({ ...value, ira: { ...value.ira!, birthYear, requiredAge: requiredBeginningAge(birthYear) } });
+            }} /></Field>
+          <Field label="Applicable RMD start age"><select value={value.ira.requiredAge}
+            onChange={(event) => change({ ...value, ira: { ...value.ira!, requiredAge: Number(event.target.value) as 72 | 73 | 75 } })}>
+            <option value={72}>72</option><option value={73}>73</option><option value={75}>75</option>
+          </select></Field>
+          <AmountField label="Remaining nondeductible IRA basis" currency="USD" value={value.ira.basisMinor}
+            onValue={(amount) => change({ ...value, ira: { ...value.ira!, basisMinor: amount ?? 0 } })} />
+          <p>Use this model for the original owner's aggregated IRAs and the IRS Uniform Lifetime Table. Enter the prior December 31 balance as starting traditional savings. Use manual withdrawals for inherited accounts and other beneficiary tables.</p>
+        </div>}
+      </>}
       <label><input type="checkbox" checked={Boolean(value.rothBudget)} onChange={(event) => change({ ...value, rothBudget: event.target.checked ?
         { first: Math.max(value.startYear, Math.min(value.retirementYear, value.startYear + value.years - 1)), last: value.startYear + value.years - 1, extraTaxMinor: 0 } : undefined })} /> Enable the tax-budget comparison</label>
       {value.rothBudget && <div className="workspace-grid">
@@ -181,6 +208,8 @@ function PlanEditor({ value, change }: { value: LongPlan; change: (value: LongPl
           change({ ...value, rothBudget: { ...value.rothBudget!, last: Number(event.target.value) } })} /></Field>
         <AmountField label="Annual additional tax limit" currency={value.currency} value={value.rothBudget.extraTaxMinor} onValue={(minor) =>
           change({ ...value, rothBudget: { ...value.rothBudget!, extraTaxMinor: minor ?? 0 } })} />
+        {value.federalFiling && <label><input type="checkbox" checked={Boolean(value.rothBudget.protectHealthBenefits)} onChange={(event) =>
+          change({ ...value, rothBudget: { ...value.rothBudget!, protectHealthBenefits: event.target.checked } })} /> Preserve modeled Marketplace credits and avoid entering a higher Medicare surcharge tier</label>}
         <button className="btn-secondary" type="button" onClick={() => setView("roth-budget")}>Show tax-budget scenario</button>
       </div>}
     </details>
@@ -241,7 +270,7 @@ function PlanEditor({ value, change }: { value: LongPlan; change: (value: LongPl
         {comparison?.choices.map((choice) => <option key={choice.band} value={choice.band}>Fill through the {choice.rateBps / 100}% band · band {choice.band + 1}</option>)}
       </select></Field>
       {!!comparison?.choices.length && <p>Conversion options are ordered by lowest unfunded costs, then highest estimated after-tax ending position. Compare these against your entered plan.</p>}
-      <p>Accessible cash and taxable investments fund gaps. Traditional withdrawals occur only where entered. Review assumptions for investment taxes, credits, and healthcare eligibility before acting.</p>
+      <p>Accessible cash and taxable investments fund gaps. The optional IRA model adds required distributions before calculating any conversion. The CSV includes modeled income, tax credits and surcharges by year.</p>
       {projection && <>
         <p>Estimated after-tax ending position <Money minor={projection.terminalAfterTaxMinor} currency={value.currency} /> · Total modeled tax <Money minor={projection.taxes} currency={value.currency} /> · Unfunded <Money minor={projection.unpaid} currency={value.currency} /></p>
         {isReplay && baselineSameYear != null && <p>Baseline ending position after the same {projection.rows.length} years <Money minor={baselineSameYear} currency={value.currency} />. Replay ends at the selected historical window or the plan horizon, whichever comes first.</p>}
@@ -259,4 +288,46 @@ function PlanEditor({ value, change }: { value: LongPlan; change: (value: LongPl
       </>}
     </section>
   </>;
+}
+
+function YearBenefits({ row, filing, startYear, change }: { row: PlanYearOverride; filing: FilingStatus; startYear: number; change: (patch: Partial<PlanYearOverride>) => void }) {
+  const market = row.marketplace, medicare = row.medicare;
+  return <details><summary>U.S. health coverage and income assumptions</summary>
+    <AmountField label="Adjustment from projected gross income to MAGI" currency="USD" signed value={row.magiAdjustmentMinor ?? null}
+      onValue={(minor) => change({ magiAdjustmentMinor: minor ?? undefined })} />
+    <label><input type="checkbox" checked={Boolean(market)} onChange={(event) => change({
+      marketplace: event.target.checked ? { size: 1, months: 12, eligible: false, benchmarkMonthlyMinor: 0, planMonthlyMinor: 0 } : undefined,
+    })} /> Add Marketplace coverage for this year</label>
+    {market && <div className="workspace-grid">
+      <Field label="Tax household size"><input type="number" min={1} max={20} value={market.size}
+        onChange={(event) => change({ marketplace: { ...market, size: Number(event.target.value) } })} /></Field>
+      <Field label="Marketplace months"><input type="number" min={1} max={12} value={market.months}
+        onChange={(event) => change({ marketplace: { ...market, months: Number(event.target.value) } })} /></Field>
+      <AmountField label="Monthly benchmark Silver premium" currency="USD" value={market.benchmarkMonthlyMinor}
+        onValue={(minor) => change({ marketplace: { ...market, benchmarkMonthlyMinor: minor ?? 0 } })} />
+      <AmountField label="Monthly selected plan premium" currency="USD" value={market.planMonthlyMinor}
+        onValue={(minor) => change({ marketplace: { ...market, planMonthlyMinor: minor ?? 0 } })} />
+      <AmountField label="Applicable poverty guideline (optional override)" currency="USD" value={market.povertyOverrideMinor ?? null}
+        onValue={(minor) => change({ marketplace: { ...market, povertyOverrideMinor: minor ?? undefined } })} />
+      <label><input type="checkbox" checked={market.eligible} onChange={(event) => change({
+        marketplace: { ...market, eligible: event.target.checked },
+      })} /> Household meets Marketplace credit eligibility rules for these months</label>
+      <p>The default guideline covers the contiguous states and D.C. Enter the applicable guideline for Alaska or Hawaii. Enter uncovered medical costs in the general healthcare field.</p>
+    </div>}
+    <label><input type="checkbox" checked={Boolean(medicare)} onChange={(event) => change({
+      medicare: event.target.checked ? { months: 12, beneficiaries: 1, partD: true } : undefined,
+    })} /> Add Medicare Part B premiums and income surcharges</label>
+    {medicare && <div className="workspace-grid">
+      <Field label="Medicare months"><input type="number" min={1} max={12} value={medicare.months}
+        onChange={(event) => change({ medicare: { ...medicare, months: Number(event.target.value) } })} /></Field>
+      <Field label="Medicare beneficiaries"><input type="number" min={1} max={2} value={medicare.beneficiaries}
+        onChange={(event) => change({ medicare: { ...medicare, beneficiaries: Number(event.target.value) } })} /></Field>
+      <AmountField label={`Modified AGI for ${row.year - 2}${row.year >= startYear + 2 ? " (optional override)" : ""}`} currency="USD"
+        value={medicare.priorMagiMinor ?? null} onValue={(minor) => change({ medicare: { ...medicare, priorMagiMinor: minor ?? undefined } })} />
+      <label><input type="checkbox" checked={medicare.partD} onChange={(event) => change({ medicare: { ...medicare, partD: event.target.checked } })} /> Include Part D income surcharge</label>
+      {filing === "separate" && <label><input type="checkbox" checked={Boolean(medicare.separateLivedTogether)}
+        onChange={(event) => change({ medicare: { ...medicare, separateLivedTogether: event.target.checked } })} /> Lived together during the income lookback year</label>}
+      <p>Enter Part D plan premiums, supplements and other out-of-pocket costs separately. Figures after 2027 use inflation projections.</p>
+    </div>}
+  </details>;
 }

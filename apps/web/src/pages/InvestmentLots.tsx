@@ -85,11 +85,12 @@ export function InvestmentLots() {
       }}>Export gains CSV</button>
     </div>
     {!yearSales.length ? <p>No recorded sales in this year.</p> : <div className="table-scroll"><table><thead><tr><th>Sold</th><th>Holding</th><th>Shares</th><th>Proceeds</th><th>Basis</th><th>Realized gain</th></tr></thead><tbody>{yearSales.map((sale) => <tr key={sale.id}><td>{sale.soldOn}</td><td>{sale.symbol}</td><td>{sale.quantityMicro / 1_000_000}</td><td><Money minor={sale.proceedsMinor} currency={sale.currency} /></td><td><Money minor={sale.basisMinor} currency={sale.currency} /></td><td><Money minor={sale.gainMinor} currency={sale.currency} /></td></tr>)}</tbody></table></div>}
-    <details><summary>Broker-reported wash-sale adjustments</summary>
-      <p>Enter a disallowed loss shown on the broker’s tax statement for a specific sold lot. The gains export includes it. Review replacement-lot basis separately.</p>
+    <details><summary>Wash-sale review and broker adjustments</summary>
+      <p>Review loss lots and look for one matching replacement purchase. For other cases, record the disallowed loss shown on your broker's statement.</p>
       {yearSales.flatMap((sale) => (sale.sales ?? []).filter((line) => line.gainMinor < 0).map((line) => {
         const prior = state.data?.taxAdjustments?.find((row) => row.sale_id === sale.id && row.lot_id === line.lotId);
-        return <form key={`${sale.id}:${line.lotId}:${prior?.revision ?? 0}`} onSubmit={(event) => form.run(event, async () => {
+        return <div key={`${sale.id}:${line.lotId}:${prior?.revision ?? 0}`}>
+        <form onSubmit={(event) => form.run(event, async () => {
           const fields = new FormData(event.currentTarget);
           setBusy(true);
           try {
@@ -103,8 +104,49 @@ export function InvestmentLots() {
           <Field label="Disallowed loss amount (zero clears the adjustment)"><input name="amount" inputMode="decimal" defaultValue={minorToInput(prior?.disallowed_minor ?? 0, sale.currency)} required /></Field>
           <Field label="Broker tax statement reference"><input name="reference" maxLength={240} defaultValue={prior?.reference ?? ""} required /></Field>
           <button className="btn-secondary" disabled={busy || session.offline || !access.canWrite || !!session.user?.privacyMode}>Save broker adjustment</button>
-        </form>;
+        </form>
+        {!session.user?.privacyMode && !session.offline && <WashSaleReview sale={sale} line={line} disabled={busy || !access.canWrite}
+          saved={() => { setTick((value) => value + 1); setNote("Replacement basis and the realized loss were updated."); session.bump(); }} />}
+        </div>;
       }))}
     </details>
   </section>;
+}
+
+function WashSaleReview({ sale, line, disabled, saved }: { sale: Sale; line: LotSale; disabled: boolean; saved: () => void }) {
+  const session = useSession(), form = useFormError();
+  const [busy, setBusy] = useState(false);
+  const [reference, setReference] = useState("");
+  const [verified, verify] = useState(false);
+  type Preview = { active: string | null; alreadyReported: boolean; signature: string;
+    candidates: { id: string; acquired: string; basisBefore: number; basis: number; taxPeriodStart: string }[] };
+  const [preview, setPreview] = useState<Preview>();
+  const candidate = preview?.candidates[0];
+  const path = scoped(session.householdId, `/lots/sales/${sale.id}/wash`);
+  async function run(action: "preview" | "apply" | "reverse") {
+    setBusy(true); form.setError("");
+    try {
+      const result = await api<Preview>(path, { method: "POST", body: JSON.stringify({
+        lotId: line.lotId, action, signature: preview?.signature, reference: reference.trim() || undefined, replacement: candidate?.id,
+      }), cache: "no-store" }, { queue: false });
+      if (action === "preview") { setPreview(result); verify(false); }
+      else { setPreview(undefined); saved(); }
+    } catch (caught) { form.setError(caught instanceof Error ? caught.message : "Could not update the wash-sale match."); }
+    finally { setBusy(false); }
+  }
+  return <div className="card">
+    {form.error && <Notice kind="bad">{form.error}</Notice>}
+    <button type="button" className="btn-quiet" disabled={busy} onClick={() => void run("preview")}>Find matching replacement lot</button>
+    {preview && (preview.active || candidate ? <>
+      {preview.active ? <p>A replacement adjustment is attached to this sale.</p> : <p>Replacement acquired {candidate?.acquired}. Basis changes from{" "}
+        <Money minor={candidate!.basisBefore} currency={sale.currency} /> to <Money minor={candidate!.basis} currency={sale.currency} />.
+        Holding period starts {candidate?.taxPeriodStart} for tax reporting.</p>}
+      <Field label={preview.active ? "Correction reference" : "Broker statement reference"}><input maxLength={240} value={reference}
+        onChange={(event) => setReference(event.target.value)} /></Field>
+      {!preview.active && <label><input type="checkbox" checked={verified} onChange={(event) => verify(event.target.checked)} /> I verified this full-loss replacement with the broker and reviewed other related purchases.</label>}
+      <p><button type="button" className="btn-secondary" disabled={disabled || busy || !reference.trim() || (!preview.active && !verified)}
+        onClick={() => void run(preview.active ? "reverse" : "apply")}>{preview.active ? "Reverse matching adjustment" : "Apply to replacement basis"}</button></p>
+    </> : <p>{preview.alreadyReported ? "A broker-reported adjustment is already saved for this lot." :
+      "No single same-quantity purchase was found after the sale within the 30-day window for this holding."}</p>)}
+  </div>;
 }

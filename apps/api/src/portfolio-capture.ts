@@ -1,6 +1,6 @@
 import type { Context, Hono } from "hono";
 import { z } from "zod";
-import { addDays, displayBalance, localDate, multiplyDecimalByMinor } from "@budgetcents/domain";
+import { addDays, displayBalance, isIsoDate, localDate, multiplyDecimalByMinor } from "@budgetcents/domain";
 import type { Database } from "./db.js";
 import { ApiError, loadSpace, lockHousehold, type Actor, type Loaded } from "./finance.js";
 
@@ -62,6 +62,113 @@ export function mountPortfolioCapture(app: Hono, db: Database, actor: (c: Contex
       await lockHousehold(db, hid);
       const loaded = await loadSpace(db, me, hid, c.req.query("spaceId"));
       return observe(db, loaded, hid, me.id, body.accountId, body.includeCash, new Date());
+    }));
+  });
+  app.put(`${path}/historical-closes`, async (c) => {
+    const me = await actor(c), hid = c.req.param("hid");
+    const body = z.object({ accountId: key, currency: z.string().regex(/^[A-Z]{3}$/), quotes: z.array(z.object({
+      date: z.string().refine(isIsoDate), symbol: z.string().trim().toUpperCase().regex(/^[A-Z0-9][A-Z0-9 .:_/^=-]{0,29}$/),
+      priceMinor: z.number().int().positive().max(1e11),
+    })).min(1).max(1000) }).parse(await c.req.json());
+    c.header("Cache-Control", "no-store");
+    return c.json(await db.tx(async () => {
+      await lockHousehold(db, hid);
+      const loaded = await loadSpace(db, me, hid, c.req.query("spaceId"));
+      const account = eligible(loaded).find((item) => item.id === body.accountId);
+      if (!account) throw new ApiError(404, "Investment account unavailable.");
+      if (body.currency !== account.currency || body.quotes.some((q) => q.date > loaded.input.asOf || q.date < addDays(loaded.input.asOf, -3660))) {
+        throw new ApiError(400, "Use the investment account currency and dates within the last ten years.");
+      }
+      if (new Set(body.quotes.map((row) => `${row.symbol}|${row.date}`)).size !== body.quotes.length) {
+        throw new ApiError(400, "Include exactly one price per symbol and date.");
+      }
+      await db.query(`INSERT INTO portfolio_historical_closes(account_id,user_id,currency,symbol,date,price_minor)
+        SELECT $1,$2,$3,rows.symbol,rows.date,rows.price_minor FROM
+        unnest($4::text[],$5::text[],$6::bigint[]) AS rows(symbol,date,price_minor)
+        ON CONFLICT(account_id,user_id,symbol,currency,date) DO UPDATE SET price_minor=EXCLUDED.price_minor`,
+      [account.id, me.id, account.currency, body.quotes.map((row) => row.symbol), body.quotes.map((row) => row.date), body.quotes.map((row) => row.priceMinor)]);
+      return { saved: body.quotes.length };
+    }));
+  });
+  app.post(`${path}/history`, async (c) => {
+    const me = await actor(c), hid = c.req.param("hid");
+    const body = z.object({ accountId: key, dates: z.array(z.string().refine(isIsoDate)).min(1).max(360),
+      includeCash: z.boolean(), confirmedComplete: z.literal(true) }).parse(await c.req.json());
+    const dates = [...new Set(body.dates)].sort().reverse();
+    c.header("Cache-Control", "no-store");
+    return c.json(await db.tx(async () => {
+      await lockHousehold(db, hid);
+      const loaded = await loadSpace(db, me, hid, c.req.query("spaceId"));
+      const account = eligible(loaded).find((item) => item.id === body.accountId);
+      if (!account) throw new ApiError(404, "Investment account unavailable.");
+      const first = dates.at(-1)!;
+      if (dates[0] > loaded.input.asOf || first < addDays(loaded.input.asOf, -3653)) throw new ApiError(400, "Choose valuation dates within the last ten years.");
+      const [snapshot] = await db.query<{ statement_date: string }>("SELECT statement_date FROM brokerage_position_dates WHERE account_id=$1", [account.id]);
+      if (snapshot && first < snapshot.statement_date) throw new ApiError(409, "The selected dates precede the recorded opening positions.");
+      const [unsupported] = await db.query(`SELECT 1 FROM lot_sales s JOIN holdings h ON h.id=s.holding_id
+        WHERE h.account_id=$1 AND s.sold_on>$2 AND s.id NOT LIKE 'trade-sale-%'
+        UNION ALL SELECT 1 FROM corporate_actions e JOIN holdings h ON h.id=e.holding_id
+        WHERE h.account_id=$1 AND e.effective_date>$2 AND e.reversed_at IS NULL AND e.kind='split' LIMIT 1`, [account.id, first]);
+      if (unsupported) throw new ApiError(409, "A split or manually recorded sale falls in this reconstruction. Use statement valuations for the affected dates.");
+      const holdings = await db.query<{ symbol: string; currency: string; quantity: string }>("SELECT symbol,currency,quantity FROM holdings WHERE account_id=$1",
+        [account.id]);
+      const quantities = new Map<string, number>();
+      for (const row of holdings) {
+        const symbol = row.symbol.toUpperCase();
+        const quantity = multiplyDecimalByMinor(row.quantity, 1_000_000);
+        if (row.currency !== account.currency || quantities.has(symbol) || quantity < 0 || !/^\d+(\.\d{1,6})?$/.test(row.quantity)) {
+          throw new ApiError(409, "Reconstruction requires unique holdings in the account currency with up to six decimal places.");
+        }
+        quantities.set(symbol, quantity);
+      }
+      const history = await db.query<{ result_json: string }>(`SELECT result_json FROM brokerage_trades WHERE account_id=$1 AND trade_date>$2
+        ORDER BY trade_date DESC,reference DESC LIMIT 10001`, [account.id, first]);
+      if (history.length > 10000) throw new ApiError(400, "Choose a smaller reconstruction range.");
+      const trades = history.map((row) => z.object({ symbol: key, date: z.string().refine(isIsoDate), quantityMicro: z.number().int().positive(),
+        side: z.enum(["buy", "sell"]) }).parse(JSON.parse(row.result_json)));
+      const symbols = [...new Set([...quantities.keys(), ...trades.map((trade) => trade.symbol)])];
+      if (!symbols.length || symbols.length > 100) throw new ApiError(409, "Use an account with between one and 100 holdings or traded symbols.");
+      const prices = await db.query<{ symbol: string; date: string; price_minor: number }>(`SELECT DISTINCT ON (upper(symbol),left(as_of,10))
+        upper(symbol) AS symbol,left(as_of,10) AS date,price_minor FROM quotes
+        WHERE household_id=$1 AND currency=$2 AND upper(symbol)=ANY($3::text[]) AND as_of>=$4 AND as_of<$5
+        ORDER BY upper(symbol),left(as_of,10),as_of DESC,saved_sequence DESC LIMIT 20001`,
+      [hid, account.currency, symbols, addDays(first, -7), addDays(dates[0], 1)]);
+      if (prices.length > 20000) throw new ApiError(400, "Choose fewer years of quote history.");
+      const quotes = new Map(prices.map((row) => [`${row.symbol}|${row.date}`, row.price_minor]));
+      const privateCloses = await db.query<{ symbol: string; date: string; price_minor: number }>(`SELECT symbol,date,price_minor FROM portfolio_historical_closes
+        WHERE account_id=$1 AND user_id=$2 AND currency=$3 AND symbol=ANY($4::text[]) AND date BETWEEN $5 AND $6 LIMIT 20001`,
+      [account.id, me.id, account.currency, symbols, addDays(first, -7), dates[0]]);
+      if (privateCloses.length > 20000) throw new ApiError(400, "Choose fewer years of quote history.");
+      for (const row of privateCloses) quotes.set(`${row.symbol}|${row.date}`, row.price_minor);
+      const points = [], missing = [];
+      const posted = loaded.balanceTransactions.filter((row) => row.bankStatus === "posted");
+      let cursor = 0;
+      for (const date of dates) {
+        while (trades[cursor] && trades[cursor].date > date) {
+          const undoDate = trades[cursor].date;
+          while (trades[cursor]?.date === undoDate) {
+            const trade = trades[cursor++];
+            quantities.set(trade.symbol, (quantities.get(trade.symbol) ?? 0) + trade.quantityMicro * (trade.side === "buy" ? -1 : 1));
+          }
+          if ([...quantities.values()].some((qty) => qty < 0 || !Number.isSafeInteger(qty))) {
+            throw new ApiError(409, "The trade history cannot be reconciled to current holdings.");
+          }
+        }
+        let market = 0;
+        const unknown = [];
+        for (const [symbol, qty] of quantities) {
+          if (!qty) continue;
+          let quote: number | undefined;
+          for (let i = 0; i <= 7 && quote == null; i++) quote = quotes.get(`${symbol}|${addDays(date, -i)}`);
+          if (quote == null) unknown.push(symbol);
+          else market += multiplyDecimalByMinor((qty / 1_000_000).toFixed(6), quote);
+        }
+        const cash = body.includeCash ? displayBalance(account, posted, date) : 0;
+        const total = market + cash;
+        if (unknown.length || !Number.isSafeInteger(total) || total < 0 || total > 1e13) missing.push({ date, symbols: unknown });
+        else points.push({ date, total, market, cash });
+      }
+      return { points: points.reverse(), missing: missing.reverse(), currency: account.currency };
     }));
   });
   app.put(path, async (c) => {

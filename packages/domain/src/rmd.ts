@@ -17,7 +17,7 @@ export const UNIFORM_LIFETIME_TENTHS: Record<number, number> = {
 export const RMD_SOURCE = "IRS Publication 590-B (2025), Table III (Uniform Lifetime), for distribution years beginning on or after January 1, 2022.";
 
 /** SECURE 2.0: age 73 when the owner reached 72 after 2022. Age 75 is used here only when a birth year of 1960 or later is supplied. */
-export function requiredBeginningAge(birthYear?: number): number {
+export function requiredBeginningAge(birthYear?: number): 72 | 73 | 75 {
   // Eligibility for this model's 2022-and-later table, not historical first deadlines.
   if (birthYear != null && birthYear <= 1950) return 72;
   if (birthYear != null && birthYear >= 1960) return 75;

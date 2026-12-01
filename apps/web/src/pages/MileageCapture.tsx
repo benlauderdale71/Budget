@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { addMileageFix, gpxDistance, mileageHundredths, type MileageRoute } from "../mileage-gps.js";
 import { todayISO } from "../format.js";
 import { Field, Notice } from "../ui.js";
+import { deviceMileage, subscribeDeviceMileage, supportsBackgroundMileage, type DeviceMileage } from "../device-suite.js";
 
 const emptyRoute: MileageRoute = { meters: 0, segments: 0, gaps: 0 };
 
@@ -100,4 +101,42 @@ export function MileageCapture({ unit, year, available, add }: { unit: "mi" | "k
       if (file) void importTrack(file);
     }} /></Field>}
   </section>;
+}
+
+export function AutoMileage({ unit, year, available, added, saved, add }: { unit: "mi" | "km"; year: number; available: boolean;
+  added: string[]; saved: string[]; add: (date: string, distance: number, id: string) => void }) {
+  const [open, setOpen] = useState(false);
+  const [status, setStatus] = useState<DeviceMileage>();
+  const [confirmed, confirm] = useState(false);
+  const supported = supportsBackgroundMileage();
+  useEffect(() => {
+    if (!supported || !open) return;
+    const unsubscribe = subscribeDeviceMileage(setStatus);
+    deviceMileage("mileageStatus");
+    const timer = window.setInterval(() => { if (!document.hidden) deviceMileage("mileageStatus"); }, 4000);
+    return () => { unsubscribe(); window.clearInterval(timer); };
+  }, [supported, open]);
+  if (!supported) return null;
+  return <details className="card" onToggle={(event) => setOpen(event.currentTarget.open)}><summary>Detect trips in the background</summary>
+    <p>Turn on a trip-detection session before driving. It can continue when the phone locks. End the session from the app or its notification. Only local trip dates, distances and missing-fix counts are retained for review.</p>
+    {status?.error && <Notice kind="bad">{status.error}</Notice>}
+    {status?.running ? <button type="button" className="btn-secondary" onClick={() => deviceMileage("mileageStop")}>Stop trip detection</button> :
+      <><label><input type="checkbox" checked={confirmed} onChange={(event) => confirm(event.target.checked)} /> Allow precise location during this session</label>
+        <p><button type="button" className="btn-secondary" disabled={!confirmed || !status} onClick={() => {
+          confirm(false); deviceMileage("mileageStart");
+        }}>Start trip detection</button></p></>}
+    {status?.running && <p role="status">Trip detection is on. Detected trips appear after you stop moving.</p>}
+    {status?.trips.length ? <ul className="workspace-list">{status.trips.map((trip) => {
+      const amount = mileageHundredths(trip.meters, unit);
+      const inForm = added.includes(trip.id), persisted = saved.includes(trip.id);
+      return <li key={trip.id}>
+        <span>{trip.date} · {(amount / 100).toFixed(2)} {unit}{trip.gaps ? ` · ${trip.gaps} GPS gaps to review` : ""}</span>
+        <button type="button" className="btn-secondary" disabled={!available || inForm || !trip.date.startsWith(`${year}-`) || amount <= 0 || amount > 10_000_000}
+          onClick={() => add(trip.date, amount, trip.id)}>{persisted ? "Saved in this log" : inForm ? "Added to the draft" : "Add to this mileage log"}</button>
+        <button type="button" className="btn-quiet" disabled={inForm && !persisted} onClick={() => {
+          if (persisted || window.confirm("Remove this detected trip from this phone?")) deviceMileage("mileageDiscard", trip.id);
+        }}>{persisted ? "Clear from phone" : "Discard"}</button>
+      </li>;
+    })}</ul> : null}
+  </details>;
 }

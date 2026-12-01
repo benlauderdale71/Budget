@@ -1,10 +1,12 @@
-import { useState } from "react";
+import { lazy, Suspense, useState } from "react";
 import { toCsv } from "@budgetcents/domain/importers";
 import { api } from "../api.js";
 import { saveTextFile } from "../device-suite.js";
-import { minorToInput as decimal } from "../format.js";
+import { minorToInput as decimal, todayISO } from "../format.js";
 import { scoped, useAccess, useSession } from "../session.js";
 import { ErrorNote, Field, Money, Notice, useFormError, useLoad } from "../ui.js";
+
+const TradeImport = lazy(async () => ({ default: (await import("./BrokerageImport.js")).BrokerageTradesForm }));
 
 type Product = "transactions" | "liabilities" | "investments";
 type Connection = { id: string; institution: string; product: Product; env: string };
@@ -76,13 +78,17 @@ function PlaidItem({ connection, path, onRemoved }: { connection: Connection; pa
   const [busy, setBusy] = useState(false);
   const [account, selectAccount] = useState("");
   const [error, setError] = useState("");
+  const [rangeStart, setRangeStart] = useState("");
+  const [rangeEnd, setRangeEnd] = useState("");
+  const [firstPage, setFirstPage] = useState(true);
   const hidden = Boolean(session.user?.privacyMode);
   async function refresh(next?: History | Brokerage) {
     setBusy(true); setError("");
     try {
       setSnapshot(await api<Snapshot>(`${path}/${connection.id}/refresh`, { method: "POST", body: JSON.stringify(next ? {
         offset: next.nextOffset, start: next.start, end: next.end,
-      } : {}) }, { queue: false }));
+      } : { start: rangeStart || undefined, end: rangeEnd || undefined }) }, { queue: false }));
+      setFirstPage(!next);
       if (!next) selectAccount("");
     } catch (caught) { setError(caught instanceof Error ? caught.message : "Could not refresh Plaid."); }
     finally { setBusy(false); }
@@ -95,6 +101,10 @@ function PlaidItem({ connection, path, onRemoved }: { connection: Connection; pa
   return <section className="card"><h3>{connection.institution}</h3>
     {connection.env === "sandbox" && <p>Sandbox connection</p>}
     {error && <ErrorNote message={error} />}
+    {connection.product === "investments" && !hidden && <div className="row">
+      <Field label="Activity from"><input type="date" value={rangeStart} max={rangeEnd || todayISO()} onChange={(event) => setRangeStart(event.target.value)} /></Field>
+      <Field label="Activity through"><input type="date" value={rangeEnd} min={rangeStart} max={todayISO()} onChange={(event) => setRangeEnd(event.target.value)} /></Field>
+    </div>}
     <div className="row">
       <button type="button" className="btn-secondary" disabled={busy || session.offline || hidden} onClick={() => void refresh()}>
         {connection.product === "liabilities" ? "Refresh credit and loan statements" : connection.product === "investments" ? "Preview brokerage holdings and activity" : "Preview bank history"}</button>
@@ -128,15 +138,16 @@ function PlaidItem({ connection, path, onRemoved }: { connection: Connection; pa
       {history.nextOffset != null && <button type="button" className="btn-quiet" disabled={busy} onClick={() => void refresh(history)}>Next history page</button>}
     </>}
     {brokerage && !hidden && <>
-      <BrokeragePreview key={connection.id + ":" + brokerage.observedAt} brokerage={brokerage} />
+      <BrokeragePreview key={connection.id + ":" + brokerage.observedAt} brokerage={brokerage} completeRange={firstPage && brokerage.nextOffset == null} />
       {brokerage.nextOffset != null && <button type="button" className="btn-quiet" disabled={busy} onClick={() => void refresh(brokerage)}>Next activity page</button>}
     </>}
   </section>;
 }
 
-function BrokeragePreview({ brokerage }: { brokerage: Brokerage }) {
+function BrokeragePreview({ brokerage, completeRange }: { brokerage: Brokerage; completeRange: boolean }) {
   const [account, select] = useState("");
   const [verified, verify] = useState(false);
+  const [importCsv, beginImport] = useState("");
   const positions = brokerage.positions.filter((row) => row.accountId === account);
   const tradable = positions.filter((row) => row.symbol && row.currency && !row.cashEquivalent && row.assetClass !== "derivative" && row.assetClass !== "option" &&
     row.quantity != null && row.quantity > 0 &&
@@ -152,8 +163,15 @@ function BrokeragePreview({ brokerage }: { brokerage: Brokerage }) {
     return [{ Reference: row.id, Date: row.date, Symbol: row.symbol.toUpperCase(), Side: row.kind, Quantity: quantity,
       "Net Amount": decimal(net, row.currency), Currency: row.currency }];
   });
+  const sideByDay = new Map<string, string>();
+  const ambiguousOrder = reviewedTrades.some((row) => {
+    const key = row.Date + ":" + row.Symbol;
+    const earlier = sideByDay.get(key);
+    sideByDay.set(key, row.Side);
+    return earlier != null && earlier !== row.Side;
+  });
   return <>
-    <Field label="Brokerage account to review"><select value={account} onChange={(event) => { select(event.target.value); verify(false); }}><option value="">Choose an account</option>
+    <Field label="Brokerage account to review"><select value={account} onChange={(event) => { select(event.target.value); verify(false); beginImport(""); }}><option value="">Choose an account</option>
       {brokerage.accounts.map((item) => <option key={item.id} value={item.id}>{item.name}{item.mask ? ` •••• ${item.mask}` : ""}</option>)}</select></Field>
     {positions.length > 0 && <>
       <p>Provider positions on the first activity page. Export eligible positions to review in Brokerage Imports. Cash-equivalent positions, short positions and unsupported fractional precision stay in this preview.</p>
@@ -179,11 +197,16 @@ function BrokeragePreview({ brokerage }: { brokerage: Brokerage }) {
         "Provider amount": row.amountMinor == null || !row.currency ? "" : decimal(row.amountMinor, row.currency),
         Fees: row.feeMinor == null || !row.currency ? "" : decimal(row.feeMinor, row.currency), Currency: row.currency ?? "", Correction: row.correction ? "Yes" : "",
       }))), "plaid-brokerage-activity.csv", "text/csv")}>Download activity for review</button>
-      {reviewedTrades.length > 0 && new Set(reviewedTrades.map((trade) => trade.Currency)).size === 1 && <>
+      {!completeRange && <p>Choose a shorter date range to import the full set of activity without splitting a trading day across pages.</p>}
+      {completeRange && ambiguousOrder && <p>Some symbols were bought and sold on the same date. Use the broker's execution order to prepare those trades in Brokerage Imports.</p>}
+      {completeRange && !ambiguousOrder && reviewedTrades.length > 0 && new Set(reviewedTrades.map((trade) => trade.Currency)).size === 1 && <>
         <p>{reviewedTrades.length} supported trades can be saved in the Brokerage Imports format. Compare the quantity and complete cash amount against the broker statement. Check for corrections on other pages and only import activity after any opening positions.</p>
-        <label><input type="checkbox" checked={verified} onChange={(event) => verify(event.target.checked)} /> I verified the trades against the broker statement.</label>
+        <label><input type="checkbox" checked={verified} onChange={(event) => { verify(event.target.checked); beginImport(""); }} /> I verified the trades against the broker statement.</label>
         <p><button type="button" className="btn-secondary" disabled={!verified} onClick={() =>
-          saveTextFile(toCsv(reviewedTrades), "plaid-brokerage-trades.csv", "text/csv")}>Download verified trade import CSV</button></p>
+          beginImport(toCsv([...reviewedTrades].sort((a, b) => a.Date.localeCompare(b.Date))))}>Review import into an investment account</button>{" "}
+          <button type="button" className="btn-quiet" disabled={!verified} onClick={() => saveTextFile(
+            toCsv([...reviewedTrades].sort((a, b) => a.Date.localeCompare(b.Date))), "plaid-brokerage-trades.csv", "text/csv")}>Download verified trade CSV</button></p>
+        {importCsv && <Suspense fallback={<p>Opening trade review…</p>}><TradeImport suppliedCsv={importCsv} /></Suspense>}
       </>}
     </>}
   </>;

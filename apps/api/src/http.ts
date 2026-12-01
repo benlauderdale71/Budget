@@ -22,6 +22,7 @@ import { mountBrokerageImports } from "./brokerage-import.js";
 import { mountPhysicalAssets } from "./physical-assets.js";
 import { mountBankRoutes } from "./providers/bank-routes.js";
 import { mountPlaidRoutes } from "./providers/plaid.js";
+import { mountCoinbaseWallet } from "./providers/coinbase-wallet.js";
 import { mountMarketRoutes } from "./providers/market.js";
 import { queueAccountMail, mailConfigured } from "./providers/mail.js";
 import { mountLiveMessages } from "./providers/live-messages.js";
@@ -3114,6 +3115,7 @@ export function createApp(db: Database) {
 
   const pollBanks = mountBankRoutes(app, db, actor, (user, householdId, body) => insertTransaction(user, householdId, transactionSchema.parse(body)).then((result) => ({ id: result.id ?? undefined })));
   mountPlaidRoutes(app, db, actor, limit);
+  mountCoinbaseWallet(app, db, actor, limit);
   mountMarketRoutes(app, db, actor);
   mountLiveMessages(app, db, actor);
   mountContinuation(app, db, {

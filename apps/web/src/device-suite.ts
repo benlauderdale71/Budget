@@ -5,10 +5,23 @@ let deviceToken="";
 let owner="";
 let appearance: { mode: AppearanceMode; dark: boolean } | null = null;
 const appearanceListeners = new Set<() => void>();
+export type DeviceMileage = { running: boolean; error: string; trips: { id: string; date: string; meters: number; gaps: number }[] };
+const mileageListeners = new Set<(event: DeviceMileage) => void>();
+let backgroundMileage = false;
 export const isDeviceSuite=()=>typeof document!=="undefined" && document.documentElement.dataset.budgetDevice==="1";
 export const sessionToken=()=>isDeviceSuite()?deviceToken:localStorage.getItem("budgetcents.token");
 export const deviceOwner=()=>owner;
 export const deviceAppearance = () => appearance;
+export const supportsBackgroundMileage = () => backgroundMileage;
+
+export function subscribeDeviceMileage(listener: (event: DeviceMileage) => void) {
+  mileageListeners.add(listener);
+  return () => { mileageListeners.delete(listener); };
+}
+
+export function deviceMileage(action: "mileageStatus" | "mileageStart" | "mileageStop" | "mileageDiscard", id?: string) {
+  if (backgroundMileage) port?.postMessage(JSON.stringify({ action, id, consent: action === "mileageStart" }));
+}
 
 export function subscribeDeviceAppearance(listener: () => void) {
   appearanceListeners.add(listener);
@@ -36,12 +49,18 @@ export function connectDevice():Promise<void> {
       if (data.kind!=="budget-device-session" || typeof data.token!=="string" || !data.token || typeof data.user!=="string" || !data.user) return;
       window.removeEventListener("message",receive);
       port=e.ports[0];deviceToken=data.token;owner=data.user;
+      backgroundMileage = data.backgroundMileage === true;
       updateAppearance(data.appearance);
       port.onmessage = (event) => {
         if (typeof event.data !== "string") return;
         try {
           const message = JSON.parse(event.data);
           if (message?.kind === "budget-device-appearance") updateAppearance(message);
+          if (message?.kind === "budget-device-mileage" && typeof message.running === "boolean" && typeof message.error === "string" && Array.isArray(message.trips)) {
+            const trips = message.trips.filter((trip: DeviceMileage["trips"][number]) => trip && /^[a-f0-9-]{36}$/.test(trip.id) &&
+              /^\d{4}-\d{2}-\d{2}$/.test(trip.date) && Number.isFinite(trip.meters) && trip.meters > 0 && Number.isInteger(trip.gaps));
+            mileageListeners.forEach((listener) => listener({ running: message.running, error: message.error, trips }));
+          }
         } catch { /* Ignore malformed device messages. */ }
       };
       if(localStorage.getItem("budgetcents.userId")!==owner) {
@@ -57,7 +76,7 @@ export function connectDevice():Promise<void> {
 }
 export function endDeviceSession() {
   if(!deviceToken)return;
-  deviceToken="";owner="";port?.postMessage(JSON.stringify({action:"signOut"}));
+  deviceToken="";owner="";backgroundMileage=false;port?.postMessage(JSON.stringify({action:"signOut"}));
 }
 export function deviceHousehold(id:string) { if(id) port?.postMessage(JSON.stringify({action:"household",id})); }
 export function openDeviceMarkets(path:string) { port?.postMessage(JSON.stringify({action:"markets",path})); }
