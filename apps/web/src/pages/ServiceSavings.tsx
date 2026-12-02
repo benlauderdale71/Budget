@@ -5,6 +5,7 @@ import { api } from "../api.js";
 import { scoped, useAccess, useSession } from "../session.js";
 import { ErrorNote, Field, Money, Notice, useFormError, useLoad } from "../ui.js";
 import { AmountField, WorkspaceLibrary, type SavedWorkspace } from "./PlanningWorkspace.js";
+import { NegotiationDesk } from "./NegotiationDesk.js";
 
 const intents = { cancel: "Cancel a subscription", negotiate: "Request a lower rate", switch: "Compare providers and switch" } as const;
 const stages = { requested: "Requested", "followed-up": "Followed up", confirmed: "Provider confirmed", declined: "Provider declined" } as const;
@@ -17,6 +18,7 @@ export function ServiceSavingsCases() {
     horizonMonths: 12, supportLink: "", supportEmail: "", offers: [], selectedOffer: "", activity: [], effectiveDate: "", confirmedMonthlyMinor: null };
   return <details className="card" onToggle={(event) => setOpen(event.currentTarget.open)}>
     <summary>Cancel, negotiate or switch a service</summary>
+    {open && !session.offline && <NegotiationDesk/>}
     {open && <WorkspaceLibrary kind="service-savings" empty={empty} createTitle="Provider request" render={({ value, change, record, dirty }) =>
       <ServiceCase key={record?.id ?? "new"} value={value} change={change} record={record} dirty={dirty} />} />}
   </details>;
@@ -258,7 +260,7 @@ function ContactRequests({ record, value, change, dirty, finished, listing, clea
         <span>{row.sent_at.slice(0, 10)} · {row.canceled_at ? "Withdrawn" : response ? "Response received" :
           expired ? "Reply link expired" : row.transport_status === "accepted" ? "Accepted by mail provider" : row.transport_status}</span>
         {response && <p>{response.evidence}</p>}
-        {row.address_check&&<span>{response?.outcome==="offer"&&response.addressVerified?"Provider confirmed address eligibility":"Address eligibility requested"}</span>}
+        {row.address_check&&<span>{row.offer_request_id?"Verified address included for activation":response?.outcome==="offer"&&response.addressVerified?"Provider confirmed address eligibility":"Address eligibility requested"}</span>}
         {offer && <p>{offer.provider} · regular monthly price <Money minor={offer.monthlyMinor} currency={value.currency} /> · expires {offer.expires}</p>}
         {response?.outcome === "canceled" && <p>Provider reported cancellation effective {response.effectiveDate}.</p>}
         {response?.outcome === "applied" && <p>Provider reported the quoted offer was applied effective {response.effectiveDate}.</p>}
@@ -273,7 +275,7 @@ function ContactRequests({ record, value, change, dirty, finished, listing, clea
         })}>
           <p>Regular monthly price <Money minor={offer.monthlyMinor} currency={value.currency} />. Upfront fees <Money minor={offer.upfrontMinor} currency={value.currency} />. Quoted exit costs <Money minor={offer.exitMinor} currency={value.currency} />.</p>
           {offer.introductoryMonths>0&&<p>Introductory price <Money minor={offer.introductoryMinor} currency={value.currency} /> per month for {offer.introductoryMonths} months.</p>}
-          <label><input name="consent" type="checkbox" required /> I authorize {row.provider} to apply this offer under the quoted terms.</label>
+          <label><input name="consent" type="checkbox" required /> I authorize {row.provider} to apply this offer under the quoted terms{row.address_check?" at the address already shared with the provider":""}.</label>
           <p><button className="btn-secondary" disabled={busy||dirty}>Send authorized acceptance</button>{" "}
           <button type="button" className="btn-quiet" onClick={()=>setReviewing("")} disabled={busy}>Cancel</button></p>
         </form>:<button type="button" className="btn-secondary" disabled={busy||dirty} onClick={()=>setReviewing(row.id)}>Review and accept offer</button>)}

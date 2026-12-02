@@ -7,19 +7,11 @@ import type { Database } from "./db.js";
 import { ApiError, loadSpace, lockHousehold, type Actor } from "./finance.js";
 import { openProviderSecret, sealProviderSecret } from "./providers/secrets.js";
 import { mailConfigured, queueAccountMail } from "./providers/mail.js";
+import { creditBureau as bureau, creditMetrics as snapshot, creditReviewAad as aad } from "./credit-monitoring.js";
 
 const route = "/api/households/:hid/credit-reviews";
-const bureau = z.enum(["Equifax","Experian","TransUnion"]);
-const snapshot = z.object({
-  openAccounts: z.number().int().min(0).max(1000),
-  hardInquiries: z.number().int().min(0).max(1000),
-  derogatoryItems: z.number().int().min(0).max(1000),
-  collections: z.number().int().min(0).max(1000),
-  reportedBalanceMinor: z.number().int().min(0).max(1e11),
-});
 const fields = Object.keys(snapshot.shape) as (keyof z.infer<typeof snapshot>)[];
 type Review = { id: string; bureau: string; report_date: string; sealed_snapshot: string };
-const aad = (ids: string[], row: Review) => JSON.stringify(["credit-review", ...ids, row.id, row.bureau, row.report_date]);
 const scheduleScope="user_id=$1 AND household_id=$2 AND space_id=$3 AND bureau=$4";
 type Schedule={bureau:string;first_due:string;interval_days:number;last_report:string|null;email_enabled:boolean;emailed_due:string|null;reminder_mail_id:string|null};
 const dueDate=(item:Schedule)=>{

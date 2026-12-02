@@ -1494,6 +1494,51 @@ CREATE TABLE IF NOT EXISTS credit_report_reviews (
   created_at text NOT NULL,
   UNIQUE(user_id,household_id,space_id,bureau,report_date)
 );
+CREATE TABLE IF NOT EXISTS credit_monitoring_enrollments (
+  id text PRIMARY KEY,
+  user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  household_id text NOT NULL REFERENCES households(id) ON DELETE CASCADE,
+  space_id text NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+  challenge_hash text NOT NULL UNIQUE,
+  status text NOT NULL CHECK (status IN ('pending','active','closed')),
+  created_at text NOT NULL,
+  expires_at text NOT NULL,
+  enrolled_at text,
+  email_alerts boolean NOT NULL DEFAULT false
+);
+CREATE UNIQUE INDEX IF NOT EXISTS credit_monitoring_open ON credit_monitoring_enrollments(user_id,household_id,space_id)
+  WHERE status IN ('active','pending');
+CREATE TABLE IF NOT EXISTS credit_monitoring_events (
+  enrollment_id text NOT NULL REFERENCES credit_monitoring_enrollments(id) ON DELETE CASCADE,
+  event_id text NOT NULL,
+  digest text NOT NULL,
+  bureau text,
+  event_date text,
+  alert text,
+  mail_id text REFERENCES outbox(id) ON DELETE SET NULL,
+  created_at text NOT NULL,
+  PRIMARY KEY(enrollment_id,event_id)
+);
+CREATE TABLE IF NOT EXISTS lithic_card_activity (
+  mode text NOT NULL CHECK (mode IN ('sandbox','production')),
+  token text NOT NULL,
+  card_key text NOT NULL,
+  household_id text NOT NULL REFERENCES households(id) ON DELETE CASCADE,
+  space_id text NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+  user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  bucket_id text NOT NULL,
+  requested_minor bigint NOT NULL DEFAULT 0,
+  approved boolean,
+  status text,
+  hold_minor bigint NOT NULL DEFAULT 0,
+  settlement_minor bigint NOT NULL DEFAULT 0,
+  created_at text NOT NULL,
+  updated_at text,
+  transaction_id text REFERENCES transactions(id) ON DELETE SET NULL,
+  PRIMARY KEY(mode,token),
+  UNIQUE(mode,transaction_id)
+);
+CREATE INDEX IF NOT EXISTS lithic_envelope_activity ON lithic_card_activity(mode,household_id,space_id,bucket_id);
 CREATE TABLE IF NOT EXISTS encrypted_vault_access (
   user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   household_id text NOT NULL REFERENCES households(id) ON DELETE CASCADE,

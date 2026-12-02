@@ -3,6 +3,7 @@ import { api } from "../api.js";
 import { parseAmount } from "../format.js";
 import { scoped,useSession } from "../session.js";
 import { ErrorNote,Field,Money,Notice,Page,useFormError,useLoad } from "../ui.js";
+import { CreditMonitoring } from "./CreditMonitoring.js";
 
 const fields = [["openAccounts","Open accounts"],["hardInquiries","Hard inquiries"],["derogatoryItems","Derogatory items"],["collections","Collections"],
   ["reportedBalanceMinor","Reported balances in USD"]] as const;
@@ -12,7 +13,7 @@ type Schedule={bureau:string;firstDue:string;intervalDays:number;dueOn:string;em
 
 export function CreditReviews() {
   const s=useSession();
-  return <Page title="Credit report review" lede="Compare the summaries you enter from official credit reports.">
+  return <Page title="Credit report review" lede="Review bureau summaries, monitor changes and manage your reminders.">
     {s.offline||s.user?.privacyMode ? <Notice>Go online and show amounts to open this private workspace.</Notice> :
       <Reviews key={s.householdId+":"+s.spaceId}/>}
   </Page>;
@@ -24,6 +25,7 @@ function Reviews() {
   const state=useLoad(()=>api<{configured:boolean;mailAvailable:boolean;today:string;reports:Review[];schedules:Schedule[]}>(path,{cache:"no-store"}),[path,tick]);
   const data=state.data;
   return <>
+    <CreditMonitoring refreshReviews={()=>reload((n)=>n+1)}/>
     <p>Request a copy at <a href="https://www.annualcreditreport.com/" target="_blank" rel="noreferrer">AnnualCreditReport.com</a>.
       This workspace uses summaries you enter and highlights changes between reports from the same bureau.</p>
     {(state.error||form.error)&&<ErrorNote message={state.error||form.error||""}/>}

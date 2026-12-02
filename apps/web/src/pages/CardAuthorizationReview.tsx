@@ -2,6 +2,7 @@ import { useState } from "react";
 import { api } from "../api.js";
 import { scoped,useSession } from "../session.js";
 import { ErrorNote,Money,Notice,Page,useLoad } from "../ui.js";
+import { EnvelopeIssuing } from "./EnvelopeIssuing.js";
 
 export function CardAuthorizationReview() {
   const s=useSession(),[tick,refresh]=useState(0);
@@ -11,10 +12,12 @@ export function CardAuthorizationReview() {
     decisions:{authorization_id:string;amount_minor:number;approved:boolean;reason:string;created_at:string;
       network_status:string|null;provider_approved:boolean|null;captured_minor:number;refunded_minor:number}[];
     unmatched:{transaction_id:string;authorization_id:string|null;kind:"capture"|"refund";amount_minor:number;settled_at:string}[]}>(path,{cache:"no-store"}),[path,tick,hidden]);
-  return <Page title="Envelope card testing" lede="Review test authorization decisions against assigned budget envelopes.">
-    {hidden&&<Notice>Go online and show amounts to review test card activity.</Notice>}
+  return <Page title="Envelope cards" lede="Review card authorizations and settlements against assigned budget envelopes.">
+    {hidden&&<Notice>Go online and show amounts to review card activity.</Notice>}
+    {!hidden&&<EnvelopeIssuing key={s.householdId+":"+s.spaceId}/>}
     {state.error&&<ErrorNote message={state.error}/>}
     {!hidden&&state.data&&<section className="card">
+      <h2>Stripe sandbox</h2>
       <p>Stripe Issuing sandbox. See authorization decisions, issuer updates, captures and refunds for enrolled USD test cards.</p>
       {state.data.cards.map((card,index)=><p key={index}>{card.label} · per-authorization cap <Money currency="USD" minor={card.maxMinor}/></p>)}
       {!state.data.cards.length&&<Notice>An enrolled Stripe Issuing test card is required.</Notice>}

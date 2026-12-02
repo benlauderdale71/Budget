@@ -233,6 +233,12 @@ export function mountLegalDocumentCases(app: Hono, db: Database, actor: (c: Cont
         }
         if(input.draft.withholdingMinor>input.draft.wagesMinor) throw new ApiError(400,"Federal income tax withholding cannot exceed reported wages in this worksheet.");
       }
+      if(input.draft?.form==="al-40-w2-2025") {
+        if(row.kind!=="tax"||row.jurisdiction!=="AL"||row.tax_year!==2025||!["draft","prepared"].includes(row.status)) {
+          throw new ApiError(400,"This worksheet is for an open 2025 Alabama return case.");
+        }
+        if(input.draft.withholdingMinor>input.draft.wagesMinor) throw new ApiError(400,"Alabama withholding cannot exceed reported wages in this worksheet.");
+      }
       if(input.draft?.form==="al-advance-directive") {
         if(row.kind!=="estate"||row.jurisdiction!=="AL"||row.document_type!=="advance-directive"||row.status!=="draft") {
           throw new ApiError(400,"This worksheet is for a draft Alabama advance directive.");

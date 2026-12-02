@@ -11,6 +11,10 @@ on:
         type: choice
         options: [debugging, app-store-connect]
         required: true
+      upload_to_app_store_connect:
+        description: Upload the exported App Store package for Apple processing
+        type: boolean
+        default: false
       build_number:
         description: Increasing build number for this app version
         type: string
@@ -26,6 +30,9 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 25
     steps:
+      - name: Check distribution inputs
+        if: inputs.upload_to_app_store_connect && inputs.distribution != 'app-store-connect'
+        run: exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -52,3 +59,10 @@ jobs:
           path: ${{ runner.temp }}/budgethq-ios-export/*.ipa
           if-no-files-found: error
           retention-days: 14
+      - name: Upload to App Store Connect
+        if: inputs.upload_to_app_store_connect
+        env:
+          BHQ_ASC_KEY_ID: ${{ vars.IOS_ASC_KEY_ID }}
+          BHQ_ASC_ISSUER_ID: ${{ vars.IOS_ASC_ISSUER_ID }}
+          BHQ_ASC_KEY: ${{ secrets.IOS_ASC_KEY_BASE64 }}
+        run: bash ios/upload-app-store.sh

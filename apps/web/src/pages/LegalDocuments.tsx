@@ -5,7 +5,7 @@ import { todayISO } from "../format.js";
 import { useHouseholdPeople } from "../ownership.js";
 import { scoped, useAccess, useSession } from "../session.js";
 import { ErrorNote, Field, Notice, Page, useFormError, useLoad } from "../ui.js";
-import { AlabamaDirectivePreparation, FederalPreparation, type Preparation } from "./LegalPreparation.js";
+import { AlabamaDirectivePreparation, AlabamaWagePreparation, FederalPreparation, type Preparation } from "./LegalPreparation.js";
 
 type Kind = "tax" | "estate";
 type Case = { id: string; title: string; kind: Kind; jurisdiction: string; taxYear: number | null; status: string; documentType: string; version: number; revision:number };
@@ -214,6 +214,10 @@ function DocumentCase({ path, id, encryption, updated, deleted }: { path: (suffi
     <Guidance item={item} />
     {item.kind==="tax"&&item.jurisdiction==="US"&&item.taxYear===2025&&<FederalPreparation key={`federal-${item.version}`}
       value={data.preparation?.form==="us-1040-w2-2025"?data.preparation:undefined}
+      disabled={busy||!access.canWrite||!encryption||!["draft","prepared"].includes(item.status)}
+      save={(draft)=>submit("PUT","/preparation",{version:item.version,draft})}/>}
+    {item.kind==="tax"&&item.jurisdiction==="AL"&&item.taxYear===2025&&<AlabamaWagePreparation key={`alabama-${item.version}`}
+      value={data.preparation?.form==="al-40-w2-2025"?data.preparation:undefined}
       disabled={busy||!access.canWrite||!encryption||!["draft","prepared"].includes(item.status)}
       save={(draft)=>submit("PUT","/preparation",{version:item.version,draft})}/>}
     {item.kind==="estate"&&item.jurisdiction==="AL"&&item.documentType==="advance-directive"&&<AlabamaDirectivePreparation key={`estate-${item.version}`}

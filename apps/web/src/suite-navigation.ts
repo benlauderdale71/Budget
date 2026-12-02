@@ -29,9 +29,9 @@ export const suiteGroups = [
     ["/mileage","Business mileage","Record trips and export annual mileage"],
     ["/invoices","Invoices & receivables","Prepare invoices and track payments received"],
     ["/data-verification","Financial data verification","Trace reports to statements, find stale bank feeds and review overlapping imports"],
-    ["/credit-reviews","Credit report review","Compare summaries from official credit reports"],
+    ["/credit-reviews","Credit report review","Review bureau summaries and monitor credit changes"],
     ["/encrypted-vault","Encrypted vault","Keep private notes available offline and sync ciphertext across devices"],
-    ["/card-authorization-review","Envelope card testing","Review Stripe Issuing test decisions by budget envelope"],
+    ["/card-authorization-review","Envelope cards","Review authorizations and settled card purchases by budget envelope"],
     ["/reports","Reports","Spending, savings and exports"],["/statement-coverage","Statement coverage","Statement gaps and balance comparisons"],["/import","Import","Bank files, statement PDFs and merchant categories"],["/providers","Connections","Bank and other provider connections"],["/rules","Rules","Payee and category rules"],["/assistant","Assistant","Questions about your ledger"],
   ]},
   {name:"Household & settings", tools:[

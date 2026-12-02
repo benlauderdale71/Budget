@@ -21,6 +21,12 @@ private struct FinanceWallet: View {
     @EnvironmentObject private var model: AppModel
     @State private var accounts: [Account] = []
     @State private var activity: [FinanceKit.Transaction] = []
+    @State private var sourceAccount: UUID?
+    @State private var offset = 0
+    @State private var hasMore = false
+    @State private var loadID = UUID()
+    private let pageSize = 100
+    private let selectionLimit = 250
     @State private var selection = Set<UUID>()
     @State private var error: String?
     @State private var busy = false
@@ -46,11 +52,27 @@ private struct FinanceWallet: View {
             }
             Section("Available accounts") {
                 ForEach(accounts, id: \.id) { account in
-                    Button(account.displayName) { Task { await load(account.id) } }.disabled(busy)
+                    Button {
+                        Task { await load(account.id) }
+                    } label: {
+                        HStack {
+                            Text(account.displayName)
+                            if sourceAccount == account.id { Image(systemName: "checkmark") }
+                        }
+                    }
+                    .disabled(busy)
                 }
+            }
+            if let sourceAccount, hasMore {
+                Button("Load earlier transactions") { Task { await load(sourceAccount, reset: false) } }
+                    .disabled(busy)
             }
             if !activity.isEmpty {
                 Section("Posted transactions") {
+                    Text("\(selection.count) selected").foregroundStyle(.secondary)
+                    if !selection.isEmpty {
+                        Button("Clear selection") { selection.removeAll(); resetReview() }
+                    }
                     ForEach(activity) { row in
                         Toggle(row.merchantName ?? row.transactionDescription, isOn: Binding(
                             get: { selection.contains(row.id) },
@@ -58,6 +80,10 @@ private struct FinanceWallet: View {
                                 resetReview()
                                 if selected { selection.insert(row.id) } else { selection.remove(row.id) }
                             }))
+                            .disabled(selection.count >= selectionLimit && !selection.contains(row.id))
+                        if let date = row.postedDate {
+                            Text(date, format: .dateTime.year().month().day()).font(.caption).foregroundStyle(.secondary)
+                        }
                         Text("\(NSDecimalNumber(decimal: row.transactionAmount.amount).stringValue) \(row.transactionAmount.currencyCode)")
                             .font(.caption).foregroundStyle(.secondary)
                     }
@@ -104,29 +130,50 @@ private struct FinanceWallet: View {
         .onChange(of:phase) { _, state in
             if state == .active { Task { await validatePermission() } }
         }
+        .onChange(of: model.household) { _, _ in destination = ""; resetReview() }
         .onDisappear { clear() }
     }
 
     @MainActor private func authorize() async {
+        clear()
         busy = true; error = nil
+        let request = loadID
         defer { busy = false }
         do {
             guard try await store.requestAuthorization() == .authorized else { clear(); return }
-            accounts = try await store.accounts(query: AccountQuery(sortDescriptors:[],predicate:nil,limit:100,offset:0))
+            let available = try await store.accounts(query: AccountQuery(sortDescriptors:[],predicate:nil,limit:100,offset:0))
+            guard loadID == request else { return }
+            accounts = available
             if accounts.isEmpty { error = "Apple Wallet did not return any eligible accounts." }
         } catch { clear(); self.error = "Apple Wallet could not connect. Check device availability and access in Settings." }
     }
 
-    @MainActor private func load(_ account: UUID) async {
-        busy = true; error = nil; resetReview(); selection.removeAll(); activity = []
+    @MainActor private func load(_ account: UUID, reset: Bool = true) async {
+        if reset {
+            loadID = UUID()
+            sourceAccount = account
+            offset = 0
+            hasMore = false
+            resetReview()
+            selection.removeAll()
+            activity = []
+        }
+        let request = loadID
+        busy = true; error = nil
         defer { busy = false }
         do {
             guard try await store.authorizationStatus() == .authorized else { clear(); return }
             let query = TransactionQuery(sortDescriptors:[SortDescriptor(\FinanceKit.Transaction.transactionDate,order:.reverse)],
-                                         predicate:#Predicate<FinanceKit.Transaction> { $0.accountID == account },limit:250,offset:0)
-            activity = try await store.transactions(query:query).filter { $0.postedDate != nil && $0.status == .booked }
-            if activity.isEmpty { error = "Apple Wallet did not return posted transactions for this account." }
-        } catch { self.error = "Apple Wallet activity could not be loaded." }
+                                         predicate:#Predicate<FinanceKit.Transaction> { $0.accountID == account },
+                                         limit:pageSize,offset:offset)
+            let page = try await store.transactions(query:query)
+            guard loadID == request, sourceAccount == account else { return }
+            var seen = Set(activity.map(\.id))
+            activity.append(contentsOf: page.filter { $0.postedDate != nil && $0.status == .booked && seen.insert($0.id).inserted })
+            offset += page.count
+            hasMore = page.count == pageSize
+            if activity.isEmpty && !hasMore { error = "Apple Wallet did not return posted transactions for this account." }
+        } catch { self.error = "Apple Wallet activity could not be loaded. Try this page again." }
     }
 
     @MainActor private func prepareExport() async {
@@ -213,6 +260,7 @@ private struct FinanceWallet: View {
         if (try? await store.authorizationStatus()) != .authorized { clear() }
     }
     private func clear() {
+        loadID = UUID(); sourceAccount = nil; offset = 0; hasMore = false
         accounts = []; activity = []; destination = ""; selection.removeAll(); resetReview()
     }
     private func resetReview() {

@@ -8,13 +8,16 @@ import { sealProviderSecret } from "../src/providers/secrets.js";
 import { captureDuePortfolios } from "../src/portfolio-capture.js";
 import { revalueDueAssets } from "../src/scheduled-asset-values.js";
 import { queueDueCreditReviewReminders } from "../src/credit-reviews.js";
-import { federalWageLines } from "../src/legal-preparation.js";
+import { alabamaWageLines, federalWageLines } from "../src/legal-preparation.js";
+import { editPrivateLedger, mergePrivateLedgerEdits, privateLedgerEntries, type LedgerEntry, type PrivateLedger } from "../../web/src/private-ledger.js";
+import { alabamaDirectiveDocument, type Directive } from "../../web/src/alabama-directive.js";
 
 let db: Database;
-afterEach(async () => { vi.unstubAllEnvs(); vi.unstubAllGlobals(); await db?.close(); });
+let activeDatabase: Database | undefined;
+afterEach(async () => { vi.unstubAllEnvs(); vi.unstubAllGlobals(); await activeDatabase?.close(); activeDatabase=undefined; });
 
 async function fixture() {
-  db = await openMemoryDatabase();
+  db = activeDatabase = await openMemoryDatabase();
   const app = createApp(db);
   async function request(path: string, token: string, body?: unknown, method = body === undefined ? "GET" : "POST") {
     return app.request(path, { method, headers: { authorization: `Bearer ${token}`, "content-type": "application/json" }, body: body === undefined ? undefined : JSON.stringify(body) });
@@ -99,6 +102,73 @@ it("queues a private credit review reminder once and expires an unsent reminder 
   expect(rows).toEqual([{user_id:f.owner.id,to_email:"owner@example.com",body:expect.not.stringContaining("Experian"),transport_status:"queued"}]);
   expect((await f.call(`${path}/Experian`,f.owner.token,undefined,"DELETE")).status).toBe(200);
   expect(await db.query("SELECT transport_status FROM outbox WHERE subject='Budget HQ Pro review reminder'")).toEqual([{transport_status:"expired"}]);
+});
+
+it("requires scoped credit consent and accepts only authenticated, repeat-safe partner events",async()=>{
+  const f=await fixture(),secret=Buffer.alloc(32,12), path=`${f.root}/credit-reviews/monitoring?spaceId=${f.spaceId}`;
+  vi.stubEnv("BUDGETCENTS_PROVIDER_KEY","aa".repeat(32));
+  vi.stubEnv("BUDGETCENTS_CREDIT_PARTNER_WEBHOOK_SECRET",secret.toString("hex"));
+  vi.stubEnv("BUDGETCENTS_CREDIT_PARTNER_ENROLLMENT_URL","https://credit.example.test/enroll");
+  expect((await f.call(path,f.owner.token,{consent:false,emailAlerts:false})).status).toBe(400);
+  const enrolled=await f.call(path,f.owner.token,{consent:true,emailAlerts:false});
+  expect(enrolled.status).toBe(201);
+  const enrollment=new URL(enrolled.data.url).searchParams.get("enrollment");
+  const callback=async(input:object,key=secret)=>{
+    const body=JSON.stringify({enrollment,...input}),timestamp=String(Math.floor(Date.now()/1000));
+    const signature=createHmac("sha256",key).update(`${timestamp}.${body}`).digest("hex");
+    const response=await f.app.request("/api/webhooks/credit-monitoring",{method:"POST",body,
+      headers:{"x-budgethq-timestamp":timestamp,"x-budgethq-signature":signature}});
+    return { status:response.status,data:await response.json() };
+  };
+  const report={type:"report",eventId:"report-1",bureau:"Experian",date:f.today,
+    metrics:{openAccounts:1,hardInquiries:1,derogatoryItems:0,collections:0,reportedBalanceMinor:321000}};
+  expect((await callback(report,Buffer.alloc(32,32))).status).toBe(401);
+  expect((await callback(report)).status).toBe(409);
+  expect((await callback({type:"enrolled",eventId:"enrolled"})).status).toBe(200);
+  expect((await callback(report)).data.duplicate).toBe(false);
+  expect((await callback(report)).data.duplicate).toBe(true);
+  expect((await callback({...report,date:addDays(f.today,-1)})).status).toBe(409);
+  expect((await callback({type:"alert",eventId:"alert-1",alert:"hard-inquiry",bureau:"Experian",date:f.today})).status).toBe(200);
+  expect((await f.call(path,f.owner.token)).data).toMatchObject({status:"active",alerts:[{bureau:"Experian",alert:"hard-inquiry"}]});
+  expect((await f.call(path,f.helper.token)).data).toMatchObject({status:"closed",alerts:[]});
+  expect((await f.call(`${f.root}/credit-reviews`,f.owner.token)).data.reports[0].metrics).toEqual(report.metrics);
+  expect(JSON.stringify(await db.query("SELECT sealed_snapshot FROM credit_report_reviews"))).not.toContain("321000");
+  expect((await f.call(path,f.owner.token,undefined,"DELETE")).status).toBe(200);
+  expect((await callback({...report,eventId:"report-2"})).status).toBe(409);
+});
+
+it("preserves offline ledger edits and detects competing changes without losing unrelated edits",()=>{
+  const base:PrivateLedger={asOf:"2026-12-01",currency:"USD",totalEntries:0,entries:[],accounts:[],envelopes:[]};
+  const entry=(id:string,payee:string):LedgerEntry=>({id,payee,date:base.asOf,currency:"USD",amountMinor:-400,
+    accountId:null,counterAccountId:null,type:"expense",bankStatus:"private"});
+  const original=entry("rent","Rent"), another=entry("food","Food");
+  const cloud=mergePrivateLedgerEdits(base,editPrivateLedger(base,original.id,original)).ledger;
+  const local=editPrivateLedger(editPrivateLedger(cloud,original.id,{...original,payee:"Local rent"}),another.id,another);
+  const remote=mergePrivateLedgerEdits(cloud,editPrivateLedger(cloud,original.id,{...original,payee:"Remote rent"})).ledger;
+  const conflict=mergePrivateLedgerEdits(remote,local);
+  expect(conflict.conflicts).toEqual([original.id]);
+  expect(privateLedgerEntries(conflict.ledger).map(({payee})=>payee)).toEqual(["Food","Remote rent"]);
+  const resolved=mergePrivateLedgerEdits(remote,local,true).ledger;
+  expect(privateLedgerEntries(resolved).map(({payee})=>payee)).toEqual(["Food","Local rent"]);
+  expect(mergePrivateLedgerEdits(resolved,local).conflicts).toEqual([]);
+  expect(privateLedgerEntries(editPrivateLedger(resolved,original.id,null)).map(({id})=>id)).toEqual([another.id]);
+});
+
+it("checks Alabama wage table ranges and escapes private text in the printable directive",()=>{
+  const input={form:"al-40-w2-2025" as const,filingStatus:"joint" as const,wagesMinor:3_536_000,withholdingMinor:150_000,
+    federalDeductionMinor:0,useTaxMinor:1200,eligibilityReviewed:true as const};
+  expect(alabamaWageLines(input)).toMatchObject({deduction:5175,taxable:27185,incomeTax:1278,useTax:12,refund:210});
+  expect(alabamaWageLines({...input,filingStatus:"single",wagesMinor:10_400_000})).toMatchObject({taxable:100000,incomeTax:4958});
+  expect(federalWageLines({form:"us-1040-w2-2025",filingStatus:"joint",wagesMinor:4_000_000,withholdingMinor:0,
+    eligibilityReviewed:true})).toMatchObject({deduction:31500,taxable:8500,tax:853});
+  const directive:Directive={form:"al-advance-directive",declarant:"<Test>",birthDate:"2000-05-20",terminalTreatment:"no",
+    terminalNutrition:"yes",unconsciousTreatment:"no",unconsciousNutrition:"no",proxy:"",alternate:"",proxyAuthority:"no-proxy",
+    proxyNutrition:"undecided",consultWith:"",additionalDirections:"<script>alert(1)</script>"};
+  const html=alabamaDirectiveDocument(directive,"2026-12-01");
+  expect(html).toContain("&lt;script&gt;");
+  expect(html).not.toContain("<script>");
+  expect(html).toContain("Second witness signature");
+  expect(()=>alabamaDirectiveDocument({...directive,terminalTreatment:"undecided"},"2026-12-01")).toThrow();
 });
 
 it("pairs cloud vault sessions, denies revoked access and replaces lost approvals with a separate reset code",async()=>{
@@ -270,6 +340,55 @@ it("reserves the sandbox envelope once and rejects live or over-budget card requ
   expect(unmatched.unmatched).toHaveLength(2);
   expect(unmatched.decisions).toEqual(expect.arrayContaining([expect.objectContaining({authorization_id:"iauth_late",captured_minor:100})]));
   expect((await f.call(`${f.root}/issuing-sandbox`,f.helper.token)).data.unmatched).toEqual([]);
+});
+
+it("reserves approved Lithic purchases, matches settlements and ignores older network snapshots",async()=>{
+  const f=await fixture(),key=Buffer.alloc(32,52),card=randomUUID(),bucket=randomUUID(),token=randomUUID();
+  await db.query(`INSERT INTO buckets(id,household_id,space_id,name,group_name,kind,flex_role,envelope_style,rollover,created_at)
+    VALUES($1,$2,$3,'Debit envelope','Fixtures','expense','flexible','variable','none',$4)`,[bucket,f.hid,f.spaceId,new Date().toISOString()]);
+  await db.query("INSERT INTO assignments(id,household_id,space_id,bucket_id,period_key,amount_minor) VALUES($1,$2,$3,$4,$5,5000)",
+    [randomUUID(),f.hid,f.spaceId,bucket,f.today.slice(0,7)]);
+  vi.stubEnv("BUDGETCENTS_LITHIC_MODE","production");
+  for(const setting of ["ASA_SECRET","EVENTS_SECRET"]) vi.stubEnv(`BUDGETCENTS_LITHIC_${setting}`,`whsec_${key.toString("base64")}`);
+  vi.stubEnv("BUDGETCENTS_LITHIC_CARDS",JSON.stringify([{card,bucket,owner:f.owner.id,household:f.hid,space:f.spaceId,label:"Test debit",maxMinor:5000}]));
+  async function hook(path:string,value:object,secret=key) {
+    const body=JSON.stringify(value),event=randomUUID(),time=String(Math.floor(Date.now()/1000));
+    const signature=createHmac("sha256",secret).update(`${event}.${time}.${body}`).digest("base64");
+    const result=await f.app.request(`/api/webhooks/${path}`,{method:"POST",body,headers:{
+      "webhook-id":event,"webhook-timestamp":time,"webhook-signature":`v1,${signature}`,
+    }});
+    return {status:result.status,data:await result.json()};
+  }
+  const usd=(amount:number)=>({amount,currency:"USD"});
+  const auth=(id:string,amount=3500,signer=key)=>hook("lithic-authorization",{
+    event_type:"card_authorization.approval_request",token:id,card:{token:card},status:"AUTHORIZATION",cash_amount:0,
+    amounts:{cardholder:usd(-amount),hold:usd(-amount)},
+  },signer);
+  const network=(status:string,updated:string,hold:number,settlement:number)=>hook("lithic-card-events",{
+    event_type:"card_transaction.updated",token,card_token:card,status,updated,amounts:{hold:usd(hold),settlement:usd(settlement)},
+  });
+  expect((await auth(token)).status).toBe(401);
+  vi.stubEnv("BUDGETCENTS_LITHIC_CONSUMER_PROGRAM_APPROVED","true");
+  expect((await auth(token,3500,Buffer.alloc(32,76))).status).toBe(401);
+  expect((await auth(token)).data).toEqual({result:"APPROVED"});
+  expect((await auth(token)).data).toEqual({result:"APPROVED"});
+  expect((await auth(randomUUID())).data).toEqual({result:"INSUFFICIENT_FUNDS"});
+  const now=new Date().toISOString(), before=new Date(Date.now()-60_000).toISOString();
+  expect((await network("SETTLED",now,0,-3400)).status).toBe(200);
+  expect((await network("VOIDED",before,0,0)).status).toBe(200);
+  const account=await f.call(`${f.root}/accounts`,f.owner.token,{name:"Debit funding",kind:"checking",currency:"USD",spaceId:f.spaceId});
+  expect(account.status).toBe(201);
+  const expense=await f.call(`${f.root}/transactions`,f.owner.token,{date:f.today,accountId:account.data.id,spaceId:f.spaceId,
+    amountMinor:-3400,type:"expense",payee:"Test purchase",bankStatus:"posted",splits:[{bucketId:bucket,amountMinor:3400,role:"expense"}]});
+  expect(expense.status).toBe(201);
+  const page=`${f.root}/envelope-issuing`;
+  expect((await f.call(page,f.helper.token)).data.items).toEqual([]);
+  expect((await f.call(page,f.owner.token)).data.items).toEqual(expect.arrayContaining([
+    expect.objectContaining({id:token,status:"SETTLED",settlementMinor:-3400,linked:false,matches:[{id:expense.data.id,date:f.today,payee:"Test purchase"}]}),
+  ]));
+  expect((await auth(randomUUID(),1500)).data).toEqual({result:"INSUFFICIENT_FUNDS"});
+  expect((await f.call(`${page}/${token}/match`,f.owner.token,{transaction:expense.data.id,confirmed:true})).status).toBe(200);
+  expect((await auth(randomUUID(),1500)).data).toEqual({result:"APPROVED"});
 });
 
 it("saves a private investment comparison and rejects duplicated dates and a foreign benchmark currency", async () => {
@@ -662,7 +781,14 @@ it("keeps staffed negotiation assistance separate from a provider offer or accep
   await db.query("UPDATE outbox SET transport_status='accepted' WHERE id=$1",[deskMail.id]);
   const quote={provider:"Fixture utility",link:"",available:true,monthlyMinor:5000,introductoryMinor:0,introductoryMonths:0,upfrontMinor:0,exitMinor:0,expires:addDays(f.today,10)};
   const deskToken=deskMail.body.match(/service-reply#([a-zA-Z0-9_-]+)/)![1];
-  expect((await f.call("/api/public/service-reply","",{token:deskToken,response:{outcome:"staff-quote",quote,evidence:"Provider reference Q1"}})).status).toBe(200);
+  const staff=await f.person("Desk");
+  await db.query("UPDATE users SET email=$1 WHERE id=$2",["desk@example.test",staff.id]);
+  const queue="/api/service-negotiation-desk",response={outcome:"staff-quote",quote,evidence:"Provider reference Q1"};
+  expect((await f.call(queue,owner)).data).toEqual({authorized:false,requests:[]});
+  expect((await f.call(queue,staff.token)).data).toMatchObject({authorized:true,requests:[{id:quoted.data.requestId,account_reference:"Fixture reference"}]});
+  expect((await f.call(`${queue}/${quoted.data.requestId}`,owner,response)).status).toBe(404);
+  expect((await f.call(`${queue}/${quoted.data.requestId}`,staff.token,response)).status).toBe(200);
+  expect((await f.call("/api/public/service-reply","",{token:deskToken,response})).status).toBe(409);
   const payload={...withProvider,offers:[{...quote,key:quoted.data.requestId}],selectedOffer:quoted.data.requestId};
   expect((await f.call(f.base,owner,{id:saved.data.id,title:current.title,version:current.version+1,payload})).status).toBe(200);
   const accepted=await f.call(path,owner,{action:"accept-offer",opId:randomUUID(),version:current.version+2,requestId:quoted.data.requestId,consent:true});
