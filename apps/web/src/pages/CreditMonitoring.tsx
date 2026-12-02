@@ -5,7 +5,7 @@ import { ErrorNote, Notice, useFormError, useLoad } from "../ui.js";
 
 const descriptions={ "new-account":"New account", "hard-inquiry":"Hard inquiry", collection:"Collection", "derogatory-change":"Derogatory item", "report-change":"Report change" };
 type Monitoring={
-  available:boolean;mailAvailable:boolean;status:"closed"|"pending"|"active";enrolledAt:string|null;
+  available:boolean;mailAvailable:boolean;status:"closed"|"pending"|"active";enrolledAt:string|null;emailAlerts:boolean;
   alerts:{event_id:string;enrollment_id:string;bureau:string;event_date:string;alert:keyof typeof descriptions}[];
 };
 
@@ -22,6 +22,19 @@ export function CreditMonitoring({refreshReviews}:{refreshReviews:()=>void}) {
     {form.error&&<ErrorNote message={form.error}/>}
     {data&&<>
       {data.status==="active"&&<Notice>Monitoring is active since {data.enrolledAt?.slice(0,10)}.</Notice>}
+      {data.status==="active"&&<form key={String(data.emailAlerts)} onSubmit={(event)=>form.run(event,async()=>{
+        const emailAlerts=new FormData(event.currentTarget).get("email")==="on";
+        setBusy(true);
+        try {
+          await api(scoped(s.householdId,"/credit-reviews/monitoring/preferences",s.spaceId),{
+            method:"PUT",body:JSON.stringify({emailAlerts}),
+          },{queue:false});
+          update();
+        } finally {setBusy(false);}
+      })}>
+        <p><label><input type="checkbox" name="email" defaultChecked={data.emailAlerts} disabled={busy||!data.mailAvailable&&!data.emailAlerts}/> Email me when a private credit alert is ready.</label></p>
+        <button type="submit" className="btn-quiet" disabled={busy||!data.mailAvailable&&!data.emailAlerts}>Save alert preference</button>
+      </form>}
       {data.status==="pending"&&<Notice>Complete identity verification with the monitoring provider, then refresh enrollment.</Notice>}
       {data.available&&data.status!=="active"&&<form onSubmit={(event)=>form.run(event,async()=>{
         const fields=new FormData(event.currentTarget);

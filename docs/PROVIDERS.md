@@ -56,6 +56,8 @@ Set `BUDGETCENTS_STRIPE_ISSUING_TEST_SECRET` to the Stripe test webhook signing 
 
 For an issued Lithic card, enroll `/api/webhooks/lithic-authorization` as the ASA responder and subscribe `/api/webhooks/lithic-card-events` to `card_transaction.updated`. Use the separate signing secrets in `BUDGETCENTS_LITHIC_ASA_SECRET` and `BUDGETCENTS_LITHIC_EVENTS_SECRET`. Configure `BUDGETCENTS_LITHIC_MODE=sandbox` for tests and set `BUDGETCENTS_LITHIC_CARDS` to a JSON array with the issued card UUID, label, owner/household/space/bucket UUIDs, and maximum purchase cents. Production also needs `BUDGETCENTS_LITHIC_CONSUMER_PROGRAM_APPROVED=true`, production bindings and signing keys, and tested issuer-side decline and balance rules. Issue and fund cards through the approved program.
 
+To enable issuer card status, pause and resume for assigned cardholders, set `BUDGETCENTS_LITHIC_SANDBOX_CARD_KEY` or `BUDGETCENTS_LITHIC_PRODUCTION_CARD_KEY` in the corresponding environment. Use an issuer credential with the appropriate card permissions and no access to sensitive card details. Only active or paused cards can change state through the app. [Lithic card updates](https://docs.lithic.com/v1.0/reference/patchcardbytoken)
+
 The responder handles USD purchases without cash back. It reserves the greatest of the requested billing or hold amount. Network snapshots update the remaining hold and settled amount. Match a live settled debit to its exact posted expense in the card envelope to release its separate reserve. Card credits display for reconciliation and do not create extra envelope funding. [Lithic authorization](https://docs.lithic.com/docs/auth-stream-access-asa) · [Lithic transaction amounts](https://docs.lithic.com/docs/transactions)
 
 ## Service plan catalog

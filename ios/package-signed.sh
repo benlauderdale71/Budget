@@ -91,3 +91,29 @@ xcodebuild -project ios/BudgetHQ.xcodeproj -scheme "$BHQ_IOS_SCHEME" -configurat
 
 xcodebuild -exportArchive -archivePath "$work/BudgetHQ.xcarchive" \
   -exportPath "$RUNNER_TEMP/budgethq-ios-export" -exportOptionsPlist "$work/export.plist"
+
+shopt -s nullglob
+packages=("$RUNNER_TEMP/budgethq-ios-export/"*.ipa)
+if [[ ${#packages[@]} -ne 1 ]]; then
+  echo 'Expected one signed IPA from Xcode.' >&2
+  exit 2
+fi
+ditto -x -k "${packages[0]}" "$work/exported"
+apps=("$work/exported/Payload/"*.app)
+if [[ ${#apps[@]} -ne 1 ]]; then
+  echo 'Expected one app in the exported IPA.' >&2
+  exit 2
+fi
+widgets=("${apps[0]}/PlugIns/"*.appex)
+if [[ ${#widgets[@]} -ne 1 ]]; then
+  echo 'Expected one widget in the exported app.' >&2
+  exit 2
+fi
+codesign --verify --deep --strict "${apps[0]}"
+for target in "${apps[0]}" "${widgets[0]}"; do
+  codesign -dv "$target" 2>&1 | grep -Fx "TeamIdentifier=$BHQ_IOS_TEAM" >/dev/null
+  /usr/libexec/PlistBuddy -c 'Print CFBundleVersion' "$target/Info.plist" | grep -Fx "$BHQ_IOS_BUILD" >/dev/null
+  test -s "$target/embedded.mobileprovision"
+done
+/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "${apps[0]}/Info.plist" | grep -Fx 'com.budgethqpro.ios' >/dev/null
+/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "${widgets[0]}/Info.plist" | grep -Fx 'com.budgethqpro.ios.widget' >/dev/null

@@ -232,17 +232,20 @@ final class AppModel: NSObject, ObservableObject, ASWebAuthenticationPresentatio
         WidgetSnapshot.save(value)
         WidgetCenter.shared.reloadTimelines(ofKind:"BudgetOverview")
     }
-    func previewWallet(_ csv: String, accountId: String, householdId: String) async throws -> WalletImportPreview {
+    func previewWallet(_ csv: String, accountId: String, householdId: String, spaceId: String) async throws -> WalletImportPreview {
         guard let active = token, let uuid = UUID(uuidString: householdId), household == householdId,
-              let dashboard, dashboard.accounts.contains(where: { $0.id == accountId && $0.spaceId == dashboard.spaceId && !$0.archived })
+              let dashboard, dashboard.spaceId == spaceId,
+              dashboard.accounts.contains(where: { $0.id == accountId && $0.spaceId == spaceId && !$0.archived })
         else { throw AppError.unavailable }
         return try await request("api/households/\(uuid.uuidString.lowercased())/import/preview", json: [
-            "spaceId": dashboard.spaceId, "accountId": accountId, "format": "csv", "text": csv,
+            "spaceId": spaceId, "accountId": accountId, "format": "csv", "text": csv,
         ], token: active)
     }
-    func confirmWallet(_ batchId: String, accountId: String, householdId: String, rowNumbers: [Int]) async throws -> String {
+    func confirmWallet(_ batchId: String, accountId: String, householdId: String, spaceId: String, rowNumbers: [Int]) async throws -> String {
         guard let active = token, household == householdId, let home = UUID(uuidString: householdId),
-              let batch = UUID(uuidString: batchId) else { throw AppError.unavailable }
+              let batch = UUID(uuidString: batchId), let dashboard, dashboard.spaceId == spaceId,
+              dashboard.accounts.contains(where: { $0.id == accountId && $0.spaceId == spaceId && !$0.archived })
+        else { throw AppError.unavailable }
         struct Selection: Encodable { let accountId: String; let rowNumbers: [Int] }
         struct Result: Decodable { let note: String }
         let result: Result = try await request("api/households/\(home.uuidString.lowercased())/import/\(batch.uuidString.lowercased())/commit",

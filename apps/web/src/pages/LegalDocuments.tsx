@@ -6,6 +6,7 @@ import { useHouseholdPeople } from "../ownership.js";
 import { scoped, useAccess, useSession } from "../session.js";
 import { ErrorNote, Field, Notice, Page, useFormError, useLoad } from "../ui.js";
 import { AlabamaDirectivePreparation, AlabamaWagePreparation, FederalPreparation, type Preparation } from "./LegalPreparation.js";
+import { TennesseeDirectivePreparation, type TennesseeDirective } from "./TennesseeDirectivePreparation.js";
 
 type Kind = "tax" | "estate";
 type Case = { id: string; title: string; kind: Kind; jurisdiction: string; taxYear: number | null; status: string; documentType: string; version: number; revision:number };
@@ -14,7 +15,7 @@ type WitnessRequest = { id:string;revision:number;signed_on:string;expires_at:st
   answered_at:string|null;fingerprint:string };
 type Detail = { case: Case; documents: Revision[]; history: { version: number; status: string; document_revision: number | null; date: string; detail: string }[];
   checklist:{dueOn:string|null;completed:string[];revision:number}|null;witnesses:(WitnessRequest & {witness_name:string;withdrawn_at:string|null})[];
-  preparation:Preparation|null };
+  preparation:Preparation|TennesseeDirective|null };
 const states = "AL AK AZ AR CA CO CT DE DC FL GA HI ID IL IN IA KS KY LA ME MD MA MI MN MS MO MT NE NV NH NJ NM NY NC ND OH OK OR PA RI SC SD TN TX UT VT VA WA WV WI WY".split(" ");
 const terms: Record<string, string> = { draft: "Draft", prepared: "Ready to file", submitted: "Submitted outside Budget HQ", accepted: "Acceptance recorded",
   rejected: "Rejection recorded", executed: "Signed copy recorded", superseded: "Superseded", revoked: "Revocation recorded",
@@ -222,6 +223,9 @@ function DocumentCase({ path, id, encryption, updated, deleted }: { path: (suffi
       save={(draft)=>submit("PUT","/preparation",{version:item.version,draft})}/>}
     {item.kind==="estate"&&item.jurisdiction==="AL"&&item.documentType==="advance-directive"&&<AlabamaDirectivePreparation key={`estate-${item.version}`}
       value={data.preparation?.form==="al-advance-directive"?data.preparation:undefined} disabled={busy||!access.canWrite||!encryption||item.status!=="draft"}
+      save={(draft)=>submit("PUT","/preparation",{version:item.version,draft})}/>}
+    {item.kind==="estate"&&item.jurisdiction==="TN"&&item.documentType==="advance-directive"&&<TennesseeDirectivePreparation key={`estate-${item.version}`}
+      value={data.preparation?.form==="tn-advance-directive"?data.preparation:undefined} disabled={busy||!access.canWrite||!encryption||item.status!=="draft"}
       save={(draft)=>submit("PUT","/preparation",{version:item.version,draft})}/>}
     <form key={item.version} className="card" onSubmit={(event)=>form.run(event,async()=>{
       const fields=new FormData(event.currentTarget);

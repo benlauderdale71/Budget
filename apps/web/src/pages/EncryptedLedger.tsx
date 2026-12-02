@@ -2,11 +2,39 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../api.js";
 import { createVaultKey, openLedger, sealLedger, type LedgerEnvelope } from "../vault-crypto.js";
 import { ErrorNote, Field, Money, Notice } from "../ui.js";
-import { editPrivateLedger, mergePrivateLedgerEdits, readPrivateLedger, type LedgerEntry, type PrivateLedger } from "../private-ledger.js";
+import { editPrivateLedger, mergePrivateLedgerEdits, privateLedgerEntries, readPrivateLedger,
+  type LedgerConflictChoice, type LedgerEntry, type PrivateLedger } from "../private-ledger.js";
 import { PrivateLedgerEditor } from "./PrivateLedgerEditor.js";
 
 type Snapshot = {version:number;envelope:LedgerEnvelope|null;updatedAt:string|null};
 type Props = {owner:string;space:string;path:string;sourcePath:string;approved:boolean;offline:boolean};
+type ConflictReview = {
+  version:number;
+  entries:{id:string;device?:LedgerEntry;cloud?:LedgerEntry}[];
+};
+type Resolution = {version:number;choices:ReadonlyMap<string,LedgerConflictChoice>};
+
+function LedgerConflicts({review,busy,onResolve}:{review:ConflictReview;busy:boolean;onResolve:(value:Resolution)=>void}) {
+  const [choices,setChoices]=useState(new Map<string,LedgerConflictChoice>());
+  const describe=(entry?:LedgerEntry)=>entry
+    ? <>{entry.date} · {entry.payee || entry.type} · <Money minor={entry.amountMinor} currency={entry.currency}/></>
+    : "Entry removed";
+  return <form onSubmit={(event)=>{
+    event.preventDefault();
+    if(review.entries.every(({id})=>choices.has(id))) onResolve({version:review.version,choices});
+  }}>
+    <fieldset disabled={busy}>
+      <legend>Resolve changes from another device</legend>
+      {review.entries.map(({id,device,cloud})=><fieldset key={id}>
+        <legend>{device?.payee || cloud?.payee || "Private transaction"}</legend>
+        {([["device",device,"This device"],["cloud",cloud,"Cloud"]] as const).map(([choice,entry,label])=>
+          <p key={choice}><label><input type="radio" name={id} required checked={choices.get(id)===choice}
+            onChange={()=>setChoices((saved)=>new Map(saved).set(id,choice))}/> {label} · {describe(entry)}</label></p>)}
+      </fieldset>)}
+      <button className="btn-secondary" disabled={choices.size!==review.entries.length}>Sync resolved changes</button>
+    </fieldset>
+  </form>;
+}
 
 export function EncryptedLedger({owner,space,path,sourcePath,approved,offline}:Props) {
   const location=`budget-ledger:${owner}:${space}`;
@@ -20,7 +48,7 @@ export function EncryptedLedger({owner,space,path,sourcePath,approved,offline}:P
   const [secret,setSecret]=useState("");
   const [showKey,setShowKey]=useState(false);
   const [ledger,setLedger]=useState<PrivateLedger>();
-  const [conflicts, setConflicts] = useState(0);
+  const [conflicts,setConflicts]=useState<ConflictReview>();
   const [automatic,setAutomatic]=useState(false);
   const [newKey,setNewKey]=useState("");
   const [keySaved,setKeySaved]=useState(false);
@@ -56,7 +84,7 @@ export function EncryptedLedger({owner,space,path,sourcePath,approved,offline}:P
     return true;
   },[location]);
   const hasPending=Boolean(ledger && Object.keys(ledger.pending??{}).length);
-  const sync=useCallback((background=false, resolution?:"device"|"cloud")=>run(async()=>{
+  const sync=useCallback((background=false,resolution?:Resolution)=>run(async()=>{
     const remote=await api<Snapshot>(path,{cache:"no-store"});
     if(background&&!remote.envelope) {
       setAutomatic(false);setNotice("The cloud copy was removed. Sync manually to publish another copy.");return;
@@ -65,17 +93,23 @@ export function EncryptedLedger({owner,space,path,sourcePath,approved,offline}:P
     const previous=remote.envelope?await unlock(remote.envelope):undefined;
     const source=await api<PrivateLedger>(sourcePath,{cache:"no-store"});
     const base={...source,edits:previous?.edits??device?.edits??{}};
-    const merged=mergePrivateLedgerEdits(base,device,resolution==="device");
-    if(merged.conflicts.length && resolution!=="cloud") {
-      setConflicts(merged.conflicts.length);setAutomatic(false);return;
+    const merged=mergePrivateLedgerEdits(base,device,resolution?.version===remote.version?resolution.choices:undefined);
+    if(merged.conflicts.length) {
+      const localEntries=new Map(device?privateLedgerEntries(device).map((entry)=>[entry.id,entry]):[]);
+      const remoteEntries=new Map(privateLedgerEntries(base).map((entry)=>[entry.id,entry]));
+      setConflicts({version:remote.version,entries:merged.conflicts.map((id)=>({id,device:localEntries.get(id),cloud:remoteEntries.get(id)}))});
+      setAutomatic(false);
+      if(device) setLedger(device);
+      if(resolution&&resolution.version!==remote.version) setNotice("The cloud ledger changed again. Review the updated entries.");
+      return;
     }
     if(remote.envelope&&JSON.stringify(previous)===JSON.stringify(merged.ledger)) {
-      setConflicts(0);
+      setConflicts(undefined);
       setNotice(persist(remote.envelope,merged.ledger)?"This device is up to date.":"Cloud ledger opened. Device storage is unavailable.");return;
     }
     const envelope=await sealLedger(owner,space,merged.ledger,secret);
     await api(path,{method:"PUT",body:JSON.stringify({version:remote.version,envelope})},{queue:false});
-    setConflicts(0);
+    setConflicts(undefined);
     setNotice(persist(envelope,merged.ledger)?"Encrypted ledger synced.":"Cloud ledger synced. Device storage is unavailable.");
   }),[cached,ledger,path,sourcePath,owner,space,secret,run,unlock,persist]);
   async function update(id:string,entry:LedgerEntry|null) {
@@ -123,20 +157,16 @@ export function EncryptedLedger({owner,space,path,sourcePath,approved,offline}:P
     <div className="row">
       <button type="button" className="btn-secondary" disabled={busy||!online||!secret} onClick={()=>{void sync();setShowKey(false);}}>Sync encrypted ledger</button>
       {ledger&&<button type="button" className="btn-quiet" disabled={busy} onClick={()=>{
-        setLedger(undefined);setSecret("");setAutomatic(false);setNotice("");setShowKey(false);setNewKey("");setConflicts(0);
+        setLedger(undefined);setSecret("");setAutomatic(false);setNotice("");setShowKey(false);setNewKey("");setConflicts(undefined);
       }}>Lock ledger copy</button>}
     </div>
     {ledger&&<>
       <p><label><input type="checkbox" checked={automatic} disabled={!online} onChange={(event)=>setAutomatic(event.target.checked)}/> Refresh every minute while open and unlocked</label></p>
       <p>Source as of {ledger.asOf}. {ledger.entries.length} of {ledger.totalEntries} source transactions copied.</p>
       {hasPending&&<Notice>Private edits are waiting to sync.</Notice>}
-      {conflicts>0&&<div role="alert">
-        <p>{conflicts} {conflicts===1?"transaction was":"transactions were"} also changed on another device.</p>
-        <button type="button" className="btn-secondary" disabled={busy||!online} onClick={()=>void sync(false,"device")}>Keep this device’s conflicting edits</button>{" "}
-        <button type="button" className="btn-quiet" disabled={busy||!online} onClick={()=>void sync(false,"cloud")}>Keep the conflicting cloud entries</button>
-      </div>}
+      {conflicts&&<LedgerConflicts key={conflicts.version} review={conflicts} busy={busy||!online} onResolve={(value)=>void sync(false,value)}/>}
       <details><summary>Source envelope balances</summary><ul>{ledger.envelopes.map((item,index)=><li key={index}>{item.name} <Money minor={item.availableMinor} currency={ledger.currency}/></li>)}</ul></details>
-      <PrivateLedgerEditor ledger={ledger} busy={busy} canEdit={approved||offline} update={update}/>
+      <PrivateLedgerEditor ledger={ledger} busy={busy} canEdit={!conflicts&&(approved||offline)} update={update}/>
     </>}
     {online&&ledger&&(newKey?<fieldset disabled={busy}>
       <legend>Replace the ledger recovery key</legend>
@@ -160,7 +190,7 @@ export function EncryptedLedger({owner,space,path,sourcePath,approved,offline}:P
     {cached&&<p><button type="button" className="btn-quiet" disabled={busy} onClick={()=>{
       if(hasPending&&!window.confirm("Remove this device’s unsynced private edits?")) return;
       if(localStorage.getItem(location)!==rawCache.current) {setError("This device copy changed in another tab. Reopen it before removing it.");return;}
-      localStorage.removeItem(location);rawCache.current=null;setCached(null);setLedger(undefined);setSecret("");setShowKey(false);setNewKey("");setAutomatic(false);setConflicts(0);setNotice("Removed the encrypted copy from this device.");
+      localStorage.removeItem(location);rawCache.current=null;setCached(null);setLedger(undefined);setSecret("");setShowKey(false);setNewKey("");setAutomatic(false);setConflicts(undefined);setNotice("Removed the encrypted copy from this device.");
     }}>Remove this device's copy</button></p>}
     {online&&ledger&&<p><button type="button" className="btn-quiet" disabled={busy} onClick={()=>{
       if(!window.confirm("Delete the encrypted copy from the cloud? Copies saved on devices will remain.")) return;

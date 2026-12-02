@@ -65,13 +65,14 @@ export function mountCreditMonitoring(app: Hono, db: Database, actor: (c: Contex
 
   app.get(base, async (c) => {
     const scoped = await scope(c);
-    const [enrollment] = await db.query<Enrollment>(`SELECT id,status,enrolled_at,expires_at FROM credit_monitoring_enrollments
+    const [enrollment] = await db.query<Enrollment>(`SELECT id,status,enrolled_at,expires_at,email_alerts FROM credit_monitoring_enrollments
       WHERE ${owner} ORDER BY created_at DESC,id DESC LIMIT 1`, scoped.key);
     const alerts = await db.query(`SELECT a.event_id,a.enrollment_id,a.bureau,a.event_date,a.alert FROM credit_monitoring_events a
       JOIN credit_monitoring_enrollments e ON e.id=a.enrollment_id WHERE e.user_id=$1 AND e.household_id=$2 AND e.space_id=$3
         AND a.alert IS NOT NULL ORDER BY a.event_date DESC,a.created_at DESC LIMIT 80`, scoped.key);
     return c.json({ available: Boolean(settings()), mailAvailable: mailConfigured(), enrolledAt: enrollment?.enrolled_at ?? null,
-      status: !enrollment || (enrollment.status==="pending" && enrollment.expires_at<=nowIso()) ? "closed" : enrollment.status, alerts });
+      status: !enrollment || (enrollment.status==="pending" && enrollment.expires_at<=nowIso()) ? "closed" : enrollment.status,
+      emailAlerts:enrollment?.status==="active"&&enrollment.email_alerts,alerts });
   });
 
   app.post(base, bodyLimit({ maxSize:1024 }), async (c) => {
@@ -108,6 +109,26 @@ export function mountCreditMonitoring(app: Hono, db: Database, actor: (c: Contex
       await db.query(`UPDATE credit_monitoring_enrollments SET status='closed' WHERE ${owner} AND status<>'closed'`, scoped.key);
     });
     return c.json({ ok:true });
+  });
+  app.put(`${base}/preferences`,bodyLimit({maxSize:256}),async(c)=>{
+    const scoped=await scope(c);
+    const {emailAlerts}=z.object({emailAlerts:z.boolean()}).strict().parse(await c.req.json());
+    limit(`credit-monitoring-preferences:${scoped.me.id}`,20);
+    await db.tx(async()=>{
+      await lockHousehold(db,scoped.hid);
+      await loadSpace(db,scoped.me,scoped.hid,scoped.spaceId);
+      if(emailAlerts) {
+        if(!mailConfigured()) throw new ApiError(503,"Email delivery is unavailable.");
+        const [user]=await db.query("SELECT 1 FROM users WHERE id=$1 AND email_verified_at IS NOT NULL AND deleted_at IS NULL",[scoped.me.id]);
+        if(!user) throw new ApiError(403,"Verify your email before enabling alerts.");
+      }
+      const [active]=await db.query<{id:string}>(`UPDATE credit_monitoring_enrollments SET email_alerts=$4
+        WHERE ${owner} AND status='active' RETURNING id`,[...scoped.key,emailAlerts]);
+      if(!active) throw new ApiError(409,"Credit monitoring is not active for this enrollment.");
+      if(!emailAlerts) await db.query(`UPDATE outbox SET transport_status='expired' WHERE transport_status='queued' AND id IN
+        (SELECT mail_id FROM credit_monitoring_events WHERE enrollment_id=$1)`,[active.id]);
+    });
+    return c.json({emailAlerts});
   });
 
   app.post(eventPath, bodyLimit({ maxSize:8192 }), async (c) => {

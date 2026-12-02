@@ -232,6 +232,12 @@ export function mountLegalDocumentCases(app: Hono, db: Database, actor: (c: Cont
           throw new ApiError(400,"This worksheet is for an open 2025 federal return case.");
         }
         if(input.draft.withholdingMinor>input.draft.wagesMinor) throw new ApiError(400,"Federal income tax withholding cannot exceed reported wages in this worksheet.");
+        if(input.draft.wagesMinor+input.draft.interestMinor+input.draft.dividendsMinor>20_000_000) {
+          throw new ApiError(400,"The federal worksheet supports up to $200,000 of total taxable income before deductions.");
+        }
+        if(input.draft.investmentWithholdingMinor>input.draft.interestMinor+input.draft.dividendsMinor) {
+          throw new ApiError(400,"Form 1099 withholding cannot exceed the investment income reported in this worksheet.");
+        }
       }
       if(input.draft?.form==="al-40-w2-2025") {
         if(row.kind!=="tax"||row.jurisdiction!=="AL"||row.tax_year!==2025||!["draft","prepared"].includes(row.status)) {
@@ -247,6 +253,16 @@ export function mountLegalDocumentCases(app: Hono, db: Database, actor: (c: Cont
         const names=[declarant,proxy,alternate].filter(Boolean).map((name)=>name.toLowerCase());
         if(new Set(names).size!==names.length || (!proxy&&alternate) || (proxy&&proxyAuthority==="no-proxy") ||
           (!proxy&&!["no-proxy","undecided"].includes(proxyAuthority))) throw new ApiError(400,"Review the primary and alternate proxy choices.");
+      }
+      if(input.draft?.form==="tn-advance-directive") {
+        if(row.kind!=="estate"||row.jurisdiction!=="TN"||row.document_type!=="advance-directive"||row.status!=="draft") {
+          throw new ApiError(400,"This worksheet is for a draft Tennessee advance directive.");
+        }
+        const {declarant,agent,alternate,agentAuthority}=input.draft;
+        const names=[declarant,agent?.name,alternate?.name].flatMap((name)=>name?[name.toLowerCase()]:[]);
+        if(new Set(names).size!==names.length||(!agent&&(alternate||agentAuthority!=="undecided"))) {
+          throw new ApiError(400,"Review the primary and alternate agent choices.");
+        }
       }
       const sealed=input.draft?sealProviderSecret(JSON.stringify(input.draft),preparationContext(row)):null;
       await db.query("UPDATE legal_document_cases SET sealed_preparation=$1,version=version+1,updated_at=$2 WHERE id=$3",[sealed,nowIso(),row.id]);

@@ -131,6 +131,10 @@ private struct FinanceWallet: View {
             if state == .active { Task { await validatePermission() } }
         }
         .onChange(of: model.household) { _, _ in destination = ""; resetReview() }
+        .onChange(of: model.dashboard?.spaceId) { _, _ in destination = ""; resetReview() }
+        .onChange(of: model.signedIn) { _, active in
+            if !active { clear() }
+        }
         .onDisappear { clear() }
     }
 
@@ -178,9 +182,11 @@ private struct FinanceWallet: View {
 
     @MainActor private func prepareExport() async {
         busy = true; error = nil; discardExport()
+        let request = loadID, selected = selection
         defer { busy = false }
         do {
             guard try await store.authorizationStatus() == .authorized else { clear(); return }
+            guard loadID == request, selected == selection else { return }
             let file = FileManager.default.temporaryDirectory.appendingPathComponent("budget-wallet-\(UUID().uuidString).csv")
             try Data(csv(spreadsheet: true).utf8).write(to:file,options:[.atomic,.completeFileProtection])
             export = file
@@ -188,27 +194,34 @@ private struct FinanceWallet: View {
     }
 
     @MainActor private func prepareReview() async {
+        guard let space = model.dashboard?.spaceId else { return }
         busy = true; error = nil; resetReview()
-        let account = destination, home = model.household, selected = selection
+        let request = loadID, account = destination, home = model.household, selected = selection
         defer { busy = false }
         do {
             guard try await store.authorizationStatus() == .authorized else { clear(); return }
-            let review = try await model.previewWallet(csv(spreadsheet: false), accountId: account, householdId: home)
-            guard model.household == home, destination == account, selected == selection else { return }
+            guard loadID == request, model.household == home, model.dashboard?.spaceId == space,
+                  destination == account, selected == selection else { return }
+            let review = try await model.previewWallet(csv(spreadsheet: false), accountId: account, householdId: home, spaceId: space)
+            guard loadID == request, model.household == home, model.dashboard?.spaceId == space,
+                  destination == account, selected == selection else { return }
             preview = review
             chosen = Set(review.rows.filter { holdReason($0, in: review) == nil }.map(\.id))
         } catch { self.error = error.localizedDescription }
     }
 
     @MainActor private func confirm(_ review: WalletImportPreview) async {
+        guard let space = model.dashboard?.spaceId else { return }
         busy = true; error = nil
-        let account = destination, home = model.household, rows = chosen.sorted()
+        let request = loadID, account = destination, home = model.household, rows = chosen.sorted()
         defer { busy = false }
         do {
             guard try await store.authorizationStatus() == .authorized else { clear(); return }
-            guard preview?.batchId == review.batchId else { return }
-            let note = try await model.confirmWallet(review.batchId, accountId: account, householdId: home, rowNumbers: rows)
-            guard model.household == home, preview?.batchId == review.batchId else { return }
+            guard loadID == request, model.household == home, model.dashboard?.spaceId == space,
+                  destination == account, preview?.batchId == review.batchId else { return }
+            let note = try await model.confirmWallet(review.batchId, accountId: account, householdId: home, spaceId: space, rowNumbers: rows)
+            guard loadID == request, model.household == home, model.dashboard?.spaceId == space,
+                  destination == account, preview?.batchId == review.batchId else { return }
             resetReview(); selection.removeAll(); result = note
         } catch { self.error = error.localizedDescription }
     }

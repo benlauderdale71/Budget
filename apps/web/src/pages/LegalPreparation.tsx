@@ -3,10 +3,16 @@ import { parseAmount, todayISO } from "../format.js";
 import { alabamaDirectiveDocument, careChoices, directiveReady, proxyChoices, type Directive } from "../alabama-directive.js";
 import { ErrorNote, Field, useFormError } from "../ui.js";
 
-type TaxPreparation={form:"us-1040-w2-2025";wagesMinor:number;withholdingMinor:number;filingStatus:"single"|"joint";
-  lines:{wages:number;withholding:number;deduction:number;taxable:number;tax:number;refund:number;due:number}};
-type StatePreparation={form:"al-40-w2-2025";wagesMinor:number;withholdingMinor:number;filingStatus:"single"|"joint";
-  federalDeductionMinor:number;useTaxMinor:number;lines:{wages:number;withholding:number;federalDeduction:number;deduction:number;
+type ReturnAmounts={
+  wagesMinor:number;withholdingMinor:number;filingStatus:"single"|"joint";
+  interestMinor:number;dividendsMinor:number;estimatedMinor:number;exemptInterestMinor:number;
+};
+type TaxLines={wages:number;withholding:number;adjustedGross:number;estimated:number;payments:number;scheduleB:boolean};
+type TaxPreparation=ReturnAmounts & {form:"us-1040-w2-2025";investmentWithholdingMinor:number;
+  lines:TaxLines & {interest:number;dividends:number;exemptInterest:number;investmentWithholding:number;
+    deduction:number;taxable:number;tax:number;refund:number;due:number}};
+type StatePreparation=ReturnAmounts & {form:"al-40-w2-2025";federalDeductionMinor:number;useTaxMinor:number;
+  lines:TaxLines & {investmentIncome:number;federalDeduction:number;deduction:number;
     exemption:number;taxable:number;incomeTax:number;useTax:number;totalTax:number;refund:number;due:number}};
 export type Preparation=TaxPreparation|StatePreparation|Directive;
 type Props<T>={value:T|undefined;disabled:boolean;save:(value:object|null)=>Promise<void>};
@@ -14,43 +20,67 @@ type Props<T>={value:T|undefined;disabled:boolean;save:(value:object|null)=>Prom
 const alForm="https://www.alabamapublichealth.gov/cancer/assets/advdirective.pdf";
 const federalForm="https://www.irs.gov/pub/irs-prior/f1040--2025.pdf";
 const dollars=new Intl.NumberFormat("en-US",{style:"currency",currency:"USD",maximumFractionDigits:0,minimumFractionDigits:0});
+const amount=(fields:FormData,name:string)=>parseAmount(String(fields.get(name)??"").trim()||"0","USD");
+const asInput=(minor:number|undefined)=>minor===undefined?"":(minor/100).toFixed(2);
+
+function InvestmentFields({value,federal}:{value?:ReturnAmounts;federal?:boolean}) {
+  return <>
+    <Field label={federal?"Taxable interest":"Alabama taxable interest"}><input name="interest" inputMode="decimal" defaultValue={asInput(value?.interestMinor)}/></Field>
+    <Field label={federal?"Ordinary, nonqualified dividends":"Alabama taxable dividends"}><input name="dividends" inputMode="decimal" defaultValue={asInput(value?.dividendsMinor)}/></Field>
+    <Field label={federal?"Tax-exempt interest":"Alabama exempt interest"}><input name="exemptInterest" inputMode="decimal" defaultValue={asInput(value?.exemptInterestMinor)}/></Field>
+  </>;
+}
 
 export function FederalPreparation({value,disabled,save}:Props<TaxPreparation>) {
   const form=useFormError();
   const lines=value?.lines;
   const summary=lines?[
-    ["1a, 1z, 9, 11a, 11b","Wages and adjusted gross income",lines.wages],
+    ["1a, 1z","Wages",lines.wages],
+    ["2a","Tax-exempt interest",lines.exemptInterest],
+    ["2b","Taxable interest",lines.interest],
+    ["3b","Ordinary dividends",lines.dividends],
+    ["9, 11a, 11b","Total income and adjusted gross income",lines.adjustedGross],
     ["12e, 14","Standard deduction",lines.deduction],
     ["15","Taxable income",lines.taxable],
     ["16, 18, 22, 24","Federal income tax",lines.tax],
-    ["25a, 25d, 33","Federal withholding and payments",lines.withholding],
+    ["25a","W-2 federal withholding",lines.withholding],
+    ["25b","Form 1099 federal withholding",lines.investmentWithholding],
+    ["25d","Total federal withholding",lines.withholding+lines.investmentWithholding],
+    ["26","Estimated payments and prior-year amount applied",lines.estimated],
+    ["33","Total payments",lines.payments],
     ["34, 35a","Potential overpayment and refund",lines.refund],
     ["37","Potential balance due",lines.due],
   ] as const:[];
   return <section className="card">
-    <h3>2025 federal wage worksheet</h3>
-    <p>Use this worksheet for a single or married filing jointly U.S. resident return with only W‑2 wages and the regular standard deduction. Review the IRS instructions for credits, adjustments, Schedule 1-A deductions, additional taxes and penalties before using these figures.</p>
+    <h3>2025 federal income worksheet</h3>
+    <p>Use this worksheet for a single or married filing jointly U.S. resident return with the regular standard deduction. Enter W-2 wages, simple interest, and ordinary dividends with no qualified amount. Leave unused fields blank. The estimate excludes penalties.</p>
     <form onSubmit={(event)=>form.run(event,async()=>{
       const fields=new FormData(event.currentTarget);
-      await save({form:"us-1040-w2-2025",wagesMinor:parseAmount(String(fields.get("wages")),"USD"),
-        withholdingMinor:parseAmount(String(fields.get("withholding")),"USD"),filingStatus:fields.get("filingStatus"),eligibilityReviewed:fields.get("eligible")==="on"});
+      await save({form:"us-1040-w2-2025",wagesMinor:amount(fields,"wages"),withholdingMinor:amount(fields,"withholding"),
+        interestMinor:amount(fields,"interest"),dividendsMinor:amount(fields,"dividends"),exemptInterestMinor:amount(fields,"exemptInterest"),
+        investmentWithholdingMinor:amount(fields,"investmentWithholding"),estimatedMinor:amount(fields,"estimated"),
+        filingStatus:fields.get("filingStatus"),eligibilityReviewed:fields.get("eligible")==="on"});
     })}>
       {form.error&&<ErrorNote message={form.error}/>}
       <fieldset disabled={disabled}>
         <StatusField defaultValue={value?.filingStatus}/>
-        <Field label="Total W‑2 box 1 wages"><input name="wages" inputMode="decimal" defaultValue={value?(value.wagesMinor/100).toFixed(2):""} required/></Field>
-        <Field label="Total W‑2 box 2 federal withholding"><input name="withholding" inputMode="decimal" defaultValue={value?(value.withholdingMinor/100).toFixed(2):""} required/></Field>
-        <p><label><input type="checkbox" name="eligible" required defaultChecked={Boolean(value)}/> I reviewed eligibility for the selected status. Every taxpayer on this return is under 65 and eligible for the regular standard deduction. The return has no dependents, credits, additional deductions, other income, adjustments, payments or additional taxes.</label></p>
+        <Field label="Total W-2 box 1 wages"><input name="wages" inputMode="decimal" defaultValue={asInput(value?.wagesMinor)}/></Field>
+        <Field label="Total W-2 box 2 federal withholding"><input name="withholding" inputMode="decimal" defaultValue={asInput(value?.withholdingMinor)}/></Field>
+        <InvestmentFields value={value} federal/>
+        <Field label="Federal withholding on the interest and dividend statements"><input name="investmentWithholding" inputMode="decimal" defaultValue={asInput(value?.investmentWithholdingMinor)}/></Field>
+        <Field label="Estimated payments and prior-year amount applied"><input name="estimated" inputMode="decimal" defaultValue={asInput(value?.estimatedMinor)}/></Field>
+        <p><label><input type="checkbox" name="eligible" required defaultChecked={Boolean(value)}/> I reviewed eligibility for the selected status. Every taxpayer on this return is under 65 and eligible for the regular standard deduction. There are no dependents, credits, qualified dividends, other income, adjustments, additional deductions or additional taxes.</label></p>
         <button className="btn-secondary">Calculate and save worksheet</button>
       </fieldset>
     </form>
     {lines&&<>
+      {lines.scheduleB&&<p>Complete <a href="https://www.irs.gov/forms-pubs/about-schedule-b-form-1040" target="_blank" rel="noreferrer">federal Schedule B</a> with the payer details before filing.</p>}
       <table><thead><tr><th>Form 1040 lines</th><th>Description</th><th>Whole dollars</th></tr></thead><tbody>
         {summary.map(([line,label,amount])=><tr key={line}><td>{line}</td><td>{label}</td><td>{dollars.format(amount)}</td></tr>)}
       </tbody></table>
       <p><button type="button" className="btn-secondary" onClick={()=>{
         const csv=summary.map(([line,label,amount])=>`"${line}",${label},${amount}`).join("\r\n");
-        downloadBlob(new Blob(["Form 1040 lines,Description,Whole dollars\r\n",csv],{type:"text/csv;charset=utf-8"}),"2025-federal-wage-worksheet.csv");
+        downloadBlob(new Blob(["Form 1040 lines,Description,Whole dollars\r\n",csv],{type:"text/csv;charset=utf-8"}),"2025-federal-income-worksheet.csv");
       }}>Download worksheet CSV</button></p>
     </>}
     <p><a href={federalForm} target="_blank" rel="noreferrer">2025 Form 1040</a>{" · "}
@@ -68,7 +98,9 @@ export function AlabamaWagePreparation({value,disabled,save}:Props<StatePreparat
   const form=useFormError();
   const lines=value?.lines;
   const summary=lines?[
-    ["5b, 8, 10","Alabama wages and adjusted gross income",lines.wages],
+    ["5b","Alabama wages",lines.wages],
+    ["6","Alabama taxable interest and dividends",lines.investmentIncome],
+    ["8, 10","Total income and adjusted gross income",lines.adjustedGross],
     ["11B","Alabama standard deduction",lines.deduction],
     ["12","Federal income tax deduction",lines.federalDeduction],
     ["13","Personal exemption",lines.exemption],
@@ -76,39 +108,44 @@ export function AlabamaWagePreparation({value,disabled,save}:Props<StatePreparat
     ["17, 18","Alabama income tax",lines.incomeTax],
     ["19 / Schedule ATP","Alabama use tax",lines.useTax],
     ["21","Total Alabama tax",lines.totalTax],
-    ["22, 27, 29","Alabama withholding and payments",lines.withholding],
+    ["22","Alabama withholding",lines.withholding],
+    ["23","Estimated and automatic extension payments",lines.estimated],
+    ["27, 29","Total payments",lines.payments],
     ["32, 35","Potential overpayment and refund",lines.refund],
     ["30","Potential balance due",lines.due],
   ] as const:[];
-  const asInput=(minor:number|undefined)=>minor===undefined?"":(minor/100).toFixed(2);
   return <section className="card">
-    <h3>2025 Alabama wage worksheet</h3>
-    <p>For full-year residents filing single or jointly with only Alabama W‑2 wages. Complete the federal income tax deduction worksheet in the Form 40 instructions before entering that deduction here.</p>
+    <h3>2025 Alabama income worksheet</h3>
+    <p>For full-year residents filing single or jointly with Alabama W-2 wages, taxable interest or dividends. Complete the federal income tax deduction worksheet in the Form 40 instructions before entering that deduction here. Leave unused fields blank.</p>
     <form onSubmit={(event)=>form.run(event,async()=>{
       const fields=new FormData(event.currentTarget);
-      const amount=(name:string)=>parseAmount(String(fields.get(name)),"USD");
-      await save({form:"al-40-w2-2025",filingStatus:fields.get("filingStatus"),wagesMinor:amount("wages"),
-        withholdingMinor:amount("withholding"),federalDeductionMinor:amount("federalDeduction"),useTaxMinor:amount("useTax"),
+      await save({form:"al-40-w2-2025",filingStatus:fields.get("filingStatus"),wagesMinor:amount(fields,"wages"),
+        withholdingMinor:amount(fields,"withholding"),interestMinor:amount(fields,"interest"),dividendsMinor:amount(fields,"dividends"),
+        exemptInterestMinor:amount(fields,"exemptInterest"),
+        federalDeductionMinor:amount(fields,"federalDeduction"),useTaxMinor:amount(fields,"useTax"),estimatedMinor:amount(fields,"estimated"),
         eligibilityReviewed:fields.get("eligible")==="on"});
     })}>
       {form.error&&<ErrorNote message={form.error}/>}
       <fieldset disabled={disabled}>
         <StatusField defaultValue={value?.filingStatus}/>
-        <Field label="Total Alabama W‑2 box 16 wages"><input name="wages" inputMode="decimal" required defaultValue={asInput(value?.wagesMinor)}/></Field>
-        <Field label="Total Alabama W‑2 box 17 withholding"><input name="withholding" inputMode="decimal" required defaultValue={asInput(value?.withholdingMinor)}/></Field>
-        <Field label="Federal income tax deduction from the Alabama worksheet"><input name="federalDeduction" inputMode="decimal" required defaultValue={asInput(value?.federalDeductionMinor)}/></Field>
-        <Field label="Alabama use tax from the state worksheet"><input name="useTax" inputMode="decimal" required defaultValue={asInput(value?.useTaxMinor)}/></Field>
-        <p><label><input type="checkbox" name="eligible" required defaultChecked={Boolean(value)}/> This is a full-year Alabama resident return. I will take the standard deduction. The return has no dependents, other income, adjustments, credits or payments other than withholding.</label></p>
+        <Field label="Total Alabama W-2 box 16 wages"><input name="wages" inputMode="decimal" defaultValue={asInput(value?.wagesMinor)}/></Field>
+        <Field label="Total Alabama W-2 box 17 withholding"><input name="withholding" inputMode="decimal" defaultValue={asInput(value?.withholdingMinor)}/></Field>
+        <InvestmentFields value={value}/>
+        <Field label="Federal income tax deduction from the Alabama worksheet"><input name="federalDeduction" inputMode="decimal" defaultValue={asInput(value?.federalDeductionMinor)}/></Field>
+        <Field label="Alabama use tax from the state worksheet"><input name="useTax" inputMode="decimal" defaultValue={asInput(value?.useTaxMinor)}/></Field>
+        <Field label="Alabama estimated and automatic extension payments"><input name="estimated" inputMode="decimal" defaultValue={asInput(value?.estimatedMinor)}/></Field>
+        <p><label><input type="checkbox" name="eligible" required defaultChecked={Boolean(value)}/> This is a full-year Alabama resident return using the standard deduction. The return has no dependents, other income, adjustments or credits. I reviewed the treatment of exempt interest in the state instructions.</label></p>
         <button className="btn-secondary">Calculate and save worksheet</button>
       </fieldset>
     </form>
     {lines&&<>
+      {lines.scheduleB&&<p>Review <a href="https://www.revenue.alabama.gov/wp-content/uploads/2026/01/25f40schabdc_blk.pdf" target="_blank" rel="noreferrer">Alabama Schedule B</a> and list your payers and exempt interest separately before filing.</p>}
       <table><thead><tr><th>Form 40 lines</th><th>Description</th><th>Whole dollars</th></tr></thead><tbody>
         {summary.map(([line,label,amount])=><tr key={line}><td>{line}</td><td>{label}</td><td>{dollars.format(amount)}</td></tr>)}
       </tbody></table>
       <p><button type="button" className="btn-secondary" onClick={()=>{
         const csv=summary.map(([line,label,amount])=>`"${line}",${label},${amount}`).join("\r\n");
-        downloadBlob(new Blob(["Form 40 lines,Description,Whole dollars\r\n",csv],{type:"text/csv;charset=utf-8"}),"2025-alabama-wage-worksheet.csv");
+        downloadBlob(new Blob(["Form 40 lines,Description,Whole dollars\r\n",csv],{type:"text/csv;charset=utf-8"}),"2025-alabama-income-worksheet.csv");
       }}>Download worksheet CSV</button></p>
     </>}
     <p><a href="https://www.revenue.alabama.gov/wp-content/uploads/2026/01/25f40.pdf" target="_blank" rel="noreferrer">2025 Alabama Form 40</a>{" · "}

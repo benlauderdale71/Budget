@@ -63,15 +63,19 @@ export function editPrivateLedger(ledger: PrivateLedger, id: string, entry: Ledg
   return { ...ledger, pending: { ...ledger.pending, [id]: { revision: crypto.randomUUID(), base, entry } } };
 }
 
-export function mergePrivateLedgerEdits(cloud: PrivateLedger, device: PrivateLedger | undefined, preferDevice = false) {
+export type LedgerConflictChoice = "device" | "cloud";
+
+export function mergePrivateLedgerEdits(cloud: PrivateLedger, device: PrivateLedger | undefined,
+  choices: ReadonlyMap<string, LedgerConflictChoice> = new Map()) {
   const edits = { ...cloud.edits };
   const conflicts: string[] = [];
   for (const [id, item] of Object.entries(device?.pending ?? {})) {
     const current = Object.hasOwn(edits, id) ? edits[id] : undefined;
     if (current?.revision === item.revision) continue;
-    if (!preferDevice && (current?.revision ?? null) !== item.base) {
-      conflicts.push(id);
-      continue;
+    if ((current?.revision ?? null) !== item.base) {
+      const choice = choices.get(id);
+      if (!choice) conflicts.push(id);
+      if (choice !== "device") continue;
     }
     edits[id] = { revision: item.revision, entry: item.entry };
   }

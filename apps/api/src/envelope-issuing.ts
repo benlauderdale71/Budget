@@ -3,7 +3,7 @@ import type { Context, Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { z } from "zod";
 import { addDays } from "@budgetcents/domain";
-import { nowIso } from "./crypto.js";
+import { nowIso, sha256 } from "./crypto.js";
 import type { Database } from "./db.js";
 import { ApiError, assertWrite, canWrite, loadSpace, lockHousehold, type Actor } from "./finance.js";
 
@@ -19,6 +19,41 @@ const activity = z.object({event_type:z.literal("card_transaction.updated"),toke
   updated:z.iso.datetime(),status:z.enum(["DECLINED","EXPIRED","PENDING","SETTLED","VOIDED"]),
   amounts:z.object({hold:usd,settlement:usd}) });
 type Binding = z.infer<typeof binding>;
+type CardMode = "sandbox" | "production";
+const issuerCard = z.object({
+  token:z.string().uuid(),
+  state:z.enum(["OPEN","PAUSED","CLOSED","PENDING_ACTIVATION","PENDING_FULFILLMENT"]),
+});
+const cardAction = z.object({state:z.enum(["PAUSED","OPEN"]),confirmed:z.literal(true)}).strict();
+const cardHandle = (mode:CardMode,card:Binding)=>sha256(JSON.stringify([mode,card.owner,card.household,card.space,card.card]));
+
+function cardManagementKey(mode:CardMode) {
+  const key=(mode==="sandbox"?process.env.BUDGETCENTS_LITHIC_SANDBOX_CARD_KEY:process.env.BUDGETCENTS_LITHIC_PRODUCTION_CARD_KEY)?.trim();
+  return key||null;
+}
+
+async function issuerCardState(mode:CardMode,key:string,token:string,state?:z.infer<typeof cardAction>["state"]) {
+  const origin=mode==="sandbox"?"https://sandbox.lithic.com":"https://api.lithic.com";
+  let response:Response;
+  try {
+    response=await fetch(new URL(`/v1/cards/${token}`,origin),{
+      method:state?"PATCH":"GET",
+      headers:{Authorization:key,Accept:"application/json",...(state?{"Content-Type":"application/json"}:{})},
+      body:state?JSON.stringify({state}):undefined,redirect:"error",signal:AbortSignal.timeout(5500),
+    });
+  } catch {
+    throw new ApiError(502,"The issuer did not confirm the current card status. Refresh the status before retrying.");
+  }
+  if(!response.ok) {
+    await response.body?.cancel().catch(()=>{});
+    throw new ApiError(502,"The issuer could not complete the card request. Refresh the status before retrying.");
+  }
+  const parsed=issuerCard.safeParse(await response.json().catch(()=>null));
+  if(!parsed.success||parsed.data.token!==token||(state&&parsed.data.state!==state)) {
+    throw new ApiError(502,"The issuer did not confirm the requested card status. Refresh the status before retrying.");
+  }
+  return parsed.data.state;
+}
 type Review = {
   token:string;card_key:string;household_id:string;space_id:string;user_id:string;bucket_id:string;requested_minor:number;
   approved:boolean|null;status:string|null;hold_minor:number;settlement_minor:number;updated_at:string|null;created_at:string;transaction_id:string|null;
@@ -30,7 +65,7 @@ function secret(value:string|undefined) {
   return key.length>=16?key:null;
 }
 
-function config() {
+function config():{mode:CardMode;authorization:Buffer;events:Buffer;cards:Binding[]}|null {
   const mode=process.env.BUDGETCENTS_LITHIC_MODE, authorization=secret(process.env.BUDGETCENTS_LITHIC_ASA_SECRET),
     events=secret(process.env.BUDGETCENTS_LITHIC_EVENTS_SECRET);
   if((mode!=="sandbox"&&mode!=="production") || !authorization || !events ||
@@ -129,19 +164,49 @@ export function mountEnvelopeIssuing(app:Hono,db:Database,actor:(c:Context)=>Pro
     const state=await loadSpace(db,me,hid,c.req.query("spaceId"));
     return {me,hid,state};
   }
+  function assignedCards(cfg:NonNullable<ReturnType<typeof config>>,scope:Awaited<ReturnType<typeof access>>) {
+    return cfg.cards.filter((card)=>card.owner===scope.me.id&&card.household===scope.hid&&card.space===scope.state.spaceId);
+  }
+  async function cardAccess(c:Context) {
+    const scope=await access(c),cfg=config();
+    const handle=z.string().regex(/^[a-f0-9]{64}$/).parse(c.req.param("handle"));
+    if(!cfg) throw new ApiError(404,"Card unavailable.");
+    const card=assignedCards(cfg,scope).find((row)=>cardHandle(cfg.mode,row)===handle);
+    if(!card) throw new ApiError(404,"Card unavailable.");
+    const key=cardManagementKey(cfg.mode);
+    if(!key) throw new ApiError(503,"Issuer card controls are unavailable.");
+    return {...scope,mode:cfg.mode,card,key};
+  }
 
   app.get(path,async(c)=>{
-    const {me,hid,state}=await access(c),cfg=config();
-    const cards=cfg?.cards.filter((card)=>card.owner===me.id&&card.household===hid&&card.space===state.spaceId)??[];
+    const scope=await access(c),{me,hid,state}=scope,cfg=config();
     const mode=cfg?.mode??"production";
+    const canManage=Boolean(cfg&&cardManagementKey(mode));
+    const cards=cfg?assignedCards(cfg,scope).map((card)=>({
+      handle:cardHandle(mode,card),label:card.label,maxMinor:card.maxMinor,canManage,
+    })):[];
     const rows=await db.query<Review&{linked:boolean}>(`SELECT r.*,EXISTS(${matchedTransaction}) AS linked FROM lithic_card_activity r
       WHERE mode=$1 AND household_id=$2 AND space_id=$3 AND user_id=$4 ORDER BY created_at DESC LIMIT 75`,
       [mode,hid,state.spaceId,me.id]);
-    return c.json({mode:cfg?.mode??null,cards:cards.map(({label,maxMinor})=>({label,maxMinor})),items:rows.map((row)=>({
+    return c.json({mode:cfg?.mode??null,cards,items:rows.map((row)=>({
       id:row.token,status:row.status??(row.approved?"PENDING":"DECLINED"),amountMinor:Number(row.requested_minor),
       settlementMinor:Number(row.settlement_minor),heldMinor:Number(row.hold_minor),date:row.created_at.slice(0,10),linked:row.linked,
       matches:cfg?.mode==="production"&&row.status==="SETTLED"&&row.settlement_minor<0&&!row.linked?candidates(state,row):[],
     }))});
+  });
+  app.get(`${path}/cards/:handle/state`,async(c)=>{
+    const {me,mode,card,key}=await cardAccess(c);
+    limit(`envelope-card-status:${me.id}`,45);
+    return c.json({state:await issuerCardState(mode,key,card.card)});
+  });
+  app.put(`${path}/cards/:handle/state`,bodyLimit({maxSize:512}),async(c)=>{
+    const input=cardAction.parse(await c.req.json());
+    const {me,state,mode,card,key}=await cardAccess(c);
+    assertWrite(state.member);
+    limit(`envelope-card-state:${me.id}`,12);
+    const current=await issuerCardState(mode,key,card.card);
+    if(current!=="OPEN"&&current!=="PAUSED") throw new ApiError(409,"Only active or paused cards can change state here.");
+    return c.json({state:current===input.state?current:await issuerCardState(mode,key,card.card,input.state)});
   });
 
   app.post(`${path}/:token/match`,bodyLimit({maxSize:1024}),async(c)=>{
