@@ -34,6 +34,7 @@ private struct FinanceWallet: View {
     @State private var destination = ""
     @State private var preview: WalletImportPreview?
     @State private var chosen = Set<Int>()
+    @State private var submittedRows: [Int]?
     @State private var result: String?
     @Environment(\.scenePhase) private var phase
     let store = FinanceStore.shared
@@ -47,7 +48,7 @@ private struct FinanceWallet: View {
         List {
             Section {
                 Text("Choose a Wallet account and select the posted transactions you want to review.")
-                Button("Authorize Apple Wallet") { Task { await authorize() } }.disabled(busy)
+                Button("Authorize Apple Wallet") { Task { await authorize() } }.disabled(busy || submittedRows != nil)
                 if let error { Text(error).foregroundStyle(.red) }
             }
             Section("Available accounts") {
@@ -60,7 +61,7 @@ private struct FinanceWallet: View {
                             if sourceAccount == account.id { Image(systemName: "checkmark") }
                         }
                     }
-                    .disabled(busy)
+                    .disabled(busy || submittedRows != nil)
                 }
             }
             if let sourceAccount, hasMore {
@@ -88,16 +89,16 @@ private struct FinanceWallet: View {
                             .font(.caption).foregroundStyle(.secondary)
                     }
                 }
-                .disabled(busy)
+                .disabled(busy || submittedRows != nil)
                 Section("Import into Budget HQ Pro") {
                     Picker("Ledger account", selection: $destination) {
                         Text("Choose an account").tag("")
                         ForEach(destinations) { Text("\($0.name) (\($0.currency))").tag($0.id) }
                     }
                     .onChange(of: destination) { _, _ in resetReview() }
-                    .disabled(busy)
+                    .disabled(busy || submittedRows != nil)
                     Button("Preview selected transactions") { Task { await prepareReview() } }
-                        .disabled(selection.isEmpty || busy || !destinations.contains { $0.id == destination })
+                        .disabled(selection.isEmpty || busy || submittedRows != nil || !destinations.contains { $0.id == destination })
                     if let result { Text(result) }
                 }
                 if let preview {
@@ -110,10 +111,15 @@ private struct FinanceWallet: View {
                                 Text(row.payee ?? "Wallet transaction")
                                 if let amount = formattedAmount(row) { Text(amount).font(.caption) }
                                 if let detail = reason ?? row.date { Text(detail).font(.caption).foregroundStyle(.secondary) }
-                            }.disabled(reason != nil || busy)
+                            }.disabled(reason != nil || busy || submittedRows != nil)
                         }
-                        Button("Import \(chosen.count) transactions") { Task { await confirm(preview) } }
+                        Button(submittedRows == nil ? "Import \(chosen.count) transactions" : "Retry same import") { Task { await confirm(preview) } }
                             .disabled(chosen.isEmpty || busy)
+                        if submittedRows != nil && !busy {
+                            Text("Retry the same import to check whether it completed, or start a new preview to check for duplicates.")
+                                .font(.caption).foregroundStyle(.secondary)
+                            Button("Start a new preview") { Task { await prepareReview() } }
+                        }
                     }
                 }
                 Button("Prepare CSV export") { Task { await prepareExport() } }.disabled(selection.isEmpty || busy)
@@ -213,12 +219,13 @@ private struct FinanceWallet: View {
     @MainActor private func confirm(_ review: WalletImportPreview) async {
         guard let space = model.dashboard?.spaceId else { return }
         busy = true; error = nil
-        let request = loadID, account = destination, home = model.household, rows = chosen.sorted()
+        let request = loadID, account = destination, home = model.household, rows = submittedRows ?? chosen.sorted()
         defer { busy = false }
         do {
             guard try await store.authorizationStatus() == .authorized else { clear(); return }
             guard loadID == request, model.household == home, model.dashboard?.spaceId == space,
                   destination == account, preview?.batchId == review.batchId else { return }
+            submittedRows = rows
             let note = try await model.confirmWallet(review.batchId, accountId: account, householdId: home, spaceId: space, rowNumbers: rows)
             guard loadID == request, model.household == home, model.dashboard?.spaceId == space,
                   destination == account, preview?.batchId == review.batchId else { return }
@@ -277,7 +284,7 @@ private struct FinanceWallet: View {
         accounts = []; activity = []; destination = ""; selection.removeAll(); resetReview()
     }
     private func resetReview() {
-        preview = nil; chosen.removeAll(); result = nil; discardExport()
+        preview = nil; chosen.removeAll(); submittedRows = nil; result = nil; discardExport()
     }
     private func discardExport() {
         if let export { try? FileManager.default.removeItem(at:export) }

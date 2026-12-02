@@ -2,14 +2,17 @@ import { downloadBlob } from "../api.js";
 import { parseAmount, todayISO } from "../format.js";
 import { alabamaDirectiveDocument, careChoices, directiveReady, proxyChoices, type Directive } from "../alabama-directive.js";
 import { ErrorNote, Field, useFormError } from "../ui.js";
+import { investmentEntries, ScheduleBDownload, ScheduleBFields, type SchedulePayer } from "./ScheduleBPreparation.js";
 
 type ReturnAmounts={
   wagesMinor:number;withholdingMinor:number;filingStatus:"single"|"joint";
   interestMinor:number;dividendsMinor:number;estimatedMinor:number;exemptInterestMinor:number;
+  payers?:SchedulePayer[];
 };
 type TaxLines={wages:number;withholding:number;adjustedGross:number;estimated:number;payments:number;scheduleB:boolean};
-type TaxPreparation=ReturnAmounts & {form:"us-1040-w2-2025";investmentWithholdingMinor:number;
-  lines:TaxLines & {interest:number;dividends:number;exemptInterest:number;investmentWithholding:number;
+type TaxPreparation=ReturnAmounts & {form:"us-1040-w2-2025";investmentWithholdingMinor:number;qualifiedDividendsMinor:number;
+  unemploymentMinor:number;unemploymentWithholdingMinor:number;
+  lines:TaxLines & {interest:number;dividends:number;exemptInterest:number;withholding1099:number;qualifiedDividends:number;unemployment:number;
     deduction:number;taxable:number;tax:number;refund:number;due:number}};
 type StatePreparation=ReturnAmounts & {form:"al-40-w2-2025";federalDeductionMinor:number;useTaxMinor:number;
   lines:TaxLines & {investmentIncome:number;federalDeduction:number;deduction:number;
@@ -23,14 +26,6 @@ const dollars=new Intl.NumberFormat("en-US",{style:"currency",currency:"USD",max
 const amount=(fields:FormData,name:string)=>parseAmount(String(fields.get(name)??"").trim()||"0","USD");
 const asInput=(minor:number|undefined)=>minor===undefined?"":(minor/100).toFixed(2);
 
-function InvestmentFields({value,federal}:{value?:ReturnAmounts;federal?:boolean}) {
-  return <>
-    <Field label={federal?"Taxable interest":"Alabama taxable interest"}><input name="interest" inputMode="decimal" defaultValue={asInput(value?.interestMinor)}/></Field>
-    <Field label={federal?"Ordinary, nonqualified dividends":"Alabama taxable dividends"}><input name="dividends" inputMode="decimal" defaultValue={asInput(value?.dividendsMinor)}/></Field>
-    <Field label={federal?"Tax-exempt interest":"Alabama exempt interest"}><input name="exemptInterest" inputMode="decimal" defaultValue={asInput(value?.exemptInterestMinor)}/></Field>
-  </>;
-}
-
 export function FederalPreparation({value,disabled,save}:Props<TaxPreparation>) {
   const form=useFormError();
   const lines=value?.lines;
@@ -38,14 +33,16 @@ export function FederalPreparation({value,disabled,save}:Props<TaxPreparation>) 
     ["1a, 1z","Wages",lines.wages],
     ["2a","Tax-exempt interest",lines.exemptInterest],
     ["2b","Taxable interest",lines.interest],
+    ["3a","Qualified dividends included in line 3b",lines.qualifiedDividends],
     ["3b","Ordinary dividends",lines.dividends],
+    ["Schedule 1 lines 7 and 10, Form 1040 line 8","Unemployment compensation",lines.unemployment],
     ["9, 11a, 11b","Total income and adjusted gross income",lines.adjustedGross],
     ["12e, 14","Standard deduction",lines.deduction],
     ["15","Taxable income",lines.taxable],
     ["16, 18, 22, 24","Federal income tax",lines.tax],
     ["25a","W-2 federal withholding",lines.withholding],
-    ["25b","Form 1099 federal withholding",lines.investmentWithholding],
-    ["25d","Total federal withholding",lines.withholding+lines.investmentWithholding],
+    ["25b","Form 1099 federal withholding",lines.withholding1099],
+    ["25d","Total federal withholding",lines.withholding+lines.withholding1099],
     ["26","Estimated payments and prior-year amount applied",lines.estimated],
     ["33","Total payments",lines.payments],
     ["34, 35a","Potential overpayment and refund",lines.refund],
@@ -53,11 +50,12 @@ export function FederalPreparation({value,disabled,save}:Props<TaxPreparation>) 
   ] as const:[];
   return <section className="card">
     <h3>2025 federal income worksheet</h3>
-    <p>Use this worksheet for a single or married filing jointly U.S. resident return with the regular standard deduction. Enter W-2 wages, simple interest, and ordinary dividends with no qualified amount. Leave unused fields blank. The estimate excludes penalties.</p>
+    <p>Use this worksheet for a single or married filing jointly U.S. resident return with the regular standard deduction. It supports W-2 wages, simple interest, ordinary and qualified dividends, and unemployment compensation. Leave unused fields blank. The estimate excludes penalties.</p>
     <form onSubmit={(event)=>form.run(event,async()=>{
       const fields=new FormData(event.currentTarget);
       await save({form:"us-1040-w2-2025",wagesMinor:amount(fields,"wages"),withholdingMinor:amount(fields,"withholding"),
-        interestMinor:amount(fields,"interest"),dividendsMinor:amount(fields,"dividends"),exemptInterestMinor:amount(fields,"exemptInterest"),
+        ...investmentEntries(fields),qualifiedDividendsMinor:amount(fields,"qualifiedDividends"),
+        unemploymentMinor:amount(fields,"unemployment"),unemploymentWithholdingMinor:amount(fields,"unemploymentWithholding"),
         investmentWithholdingMinor:amount(fields,"investmentWithholding"),estimatedMinor:amount(fields,"estimated"),
         filingStatus:fields.get("filingStatus"),eligibilityReviewed:fields.get("eligible")==="on"});
     })}>
@@ -66,15 +64,19 @@ export function FederalPreparation({value,disabled,save}:Props<TaxPreparation>) 
         <StatusField defaultValue={value?.filingStatus}/>
         <Field label="Total W-2 box 1 wages"><input name="wages" inputMode="decimal" defaultValue={asInput(value?.wagesMinor)}/></Field>
         <Field label="Total W-2 box 2 federal withholding"><input name="withholding" inputMode="decimal" defaultValue={asInput(value?.withholdingMinor)}/></Field>
-        <InvestmentFields value={value} federal/>
+        <ScheduleBFields totals={value} payers={value?.payers} federal/>
+        <Field label="Qualified dividends included in ordinary dividends"><input name="qualifiedDividends" inputMode="decimal" defaultValue={asInput(value?.qualifiedDividendsMinor)}/></Field>
         <Field label="Federal withholding on the interest and dividend statements"><input name="investmentWithholding" inputMode="decimal" defaultValue={asInput(value?.investmentWithholdingMinor)}/></Field>
+        <Field label="Unemployment compensation from Form 1099-G box 1"><input name="unemployment" inputMode="decimal" defaultValue={asInput(value?.unemploymentMinor)}/></Field>
+        <Field label="Unemployment withholding from Form 1099-G box 4"><input name="unemploymentWithholding" inputMode="decimal" defaultValue={asInput(value?.unemploymentWithholdingMinor)}/></Field>
         <Field label="Estimated payments and prior-year amount applied"><input name="estimated" inputMode="decimal" defaultValue={asInput(value?.estimatedMinor)}/></Field>
-        <p><label><input type="checkbox" name="eligible" required defaultChecked={Boolean(value)}/> I reviewed eligibility for the selected status. Every taxpayer on this return is under 65 and eligible for the regular standard deduction. There are no dependents, credits, qualified dividends, other income, adjustments, additional deductions or additional taxes.</label></p>
+        <p><label><input type="checkbox" name="eligible" required defaultChecked={Boolean(value)}/> I reviewed eligibility for this worksheet. Every taxpayer on this return is under 65 and eligible for the regular standard deduction. There are no dependents, credits, capital gains, foreign accounts or trusts, other income, adjustments, additional deductions or additional taxes.</label></p>
         <button className="btn-secondary">Calculate and save worksheet</button>
       </fieldset>
     </form>
     {lines&&<>
       {lines.scheduleB&&<p>Complete <a href="https://www.irs.gov/forms-pubs/about-schedule-b-form-1040" target="_blank" rel="noreferrer">federal Schedule B</a> with the payer details before filing.</p>}
+      <ScheduleBDownload payers={value?.payers} federal/>
       <table><thead><tr><th>Form 1040 lines</th><th>Description</th><th>Whole dollars</th></tr></thead><tbody>
         {summary.map(([line,label,amount])=><tr key={line}><td>{line}</td><td>{label}</td><td>{dollars.format(amount)}</td></tr>)}
       </tbody></table>
@@ -120,8 +122,7 @@ export function AlabamaWagePreparation({value,disabled,save}:Props<StatePreparat
     <form onSubmit={(event)=>form.run(event,async()=>{
       const fields=new FormData(event.currentTarget);
       await save({form:"al-40-w2-2025",filingStatus:fields.get("filingStatus"),wagesMinor:amount(fields,"wages"),
-        withholdingMinor:amount(fields,"withholding"),interestMinor:amount(fields,"interest"),dividendsMinor:amount(fields,"dividends"),
-        exemptInterestMinor:amount(fields,"exemptInterest"),
+        withholdingMinor:amount(fields,"withholding"),...investmentEntries(fields),
         federalDeductionMinor:amount(fields,"federalDeduction"),useTaxMinor:amount(fields,"useTax"),estimatedMinor:amount(fields,"estimated"),
         eligibilityReviewed:fields.get("eligible")==="on"});
     })}>
@@ -130,7 +131,7 @@ export function AlabamaWagePreparation({value,disabled,save}:Props<StatePreparat
         <StatusField defaultValue={value?.filingStatus}/>
         <Field label="Total Alabama W-2 box 16 wages"><input name="wages" inputMode="decimal" defaultValue={asInput(value?.wagesMinor)}/></Field>
         <Field label="Total Alabama W-2 box 17 withholding"><input name="withholding" inputMode="decimal" defaultValue={asInput(value?.withholdingMinor)}/></Field>
-        <InvestmentFields value={value}/>
+        <ScheduleBFields totals={value} payers={value?.payers}/>
         <Field label="Federal income tax deduction from the Alabama worksheet"><input name="federalDeduction" inputMode="decimal" defaultValue={asInput(value?.federalDeductionMinor)}/></Field>
         <Field label="Alabama use tax from the state worksheet"><input name="useTax" inputMode="decimal" defaultValue={asInput(value?.useTaxMinor)}/></Field>
         <Field label="Alabama estimated and automatic extension payments"><input name="estimated" inputMode="decimal" defaultValue={asInput(value?.estimatedMinor)}/></Field>
@@ -140,6 +141,7 @@ export function AlabamaWagePreparation({value,disabled,save}:Props<StatePreparat
     </form>
     {lines&&<>
       {lines.scheduleB&&<p>Review <a href="https://www.revenue.alabama.gov/wp-content/uploads/2026/01/25f40schabdc_blk.pdf" target="_blank" rel="noreferrer">Alabama Schedule B</a> and list your payers and exempt interest separately before filing.</p>}
+      <ScheduleBDownload payers={value?.payers}/>
       <table><thead><tr><th>Form 40 lines</th><th>Description</th><th>Whole dollars</th></tr></thead><tbody>
         {summary.map(([line,label,amount])=><tr key={line}><td>{line}</td><td>{label}</td><td>{dollars.format(amount)}</td></tr>)}
       </tbody></table>

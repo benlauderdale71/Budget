@@ -114,8 +114,14 @@ it("requires scoped credit consent and accepts only authenticated, repeat-safe p
   vi.stubEnv("RESEND_FROM","notices@example.test");
   const preferences=path.replace("?","/preferences?");
   expect((await f.call(path,f.owner.token,{consent:false,emailAlerts:false})).status).toBe(400);
+  const originalLink=await f.call(path,f.owner.token,{consent:true,emailAlerts:false});
+  expect((await f.call(path,f.owner.token)).data.pending).toEqual({id:originalLink.data.id,expiresAt:originalLink.data.expiresAt});
+  expect((await f.call(path,f.helper.token)).data.pending).toBeNull();
+  await db.query("UPDATE credit_monitoring_enrollments SET expires_at=$1 WHERE id=$2",["2000-01-01T00:00:00.000Z",originalLink.data.id]);
+  expect((await f.call(path,f.owner.token)).data).toMatchObject({status:"closed",pending:null});
   const enrolled=await f.call(path,f.owner.token,{consent:true,emailAlerts:false});
   expect(enrolled.status).toBe(201);
+  expect(enrolled.data.id).not.toBe(originalLink.data.id);
   const enrollment=new URL(enrolled.data.url).searchParams.get("enrollment");
   const callback=async(input:object,key=secret)=>{
     const body=JSON.stringify({enrollment,...input}),timestamp=String(Math.floor(Date.now()/1000));
@@ -394,11 +400,14 @@ it("reserves approved Lithic purchases, matches settlements and ignores older ne
   expect(expense.status).toBe(201);
   const page=`${f.root}/envelope-issuing`;
   vi.stubEnv("BUDGETCENTS_LITHIC_PRODUCTION_CARD_KEY","test-card-management-key");
-  let issuerState="OPEN";
+  let issuerState="OPEN",dropReply=true;
   const issuer=vi.fn(async(url:URL,init:RequestInit)=>{
     expect(url.toString()).toBe(`https://api.lithic.com/v1/cards/${card}`);
     expect(new Headers(init.headers).get("Authorization")).toBe("test-card-management-key");
-    if(init.method==="PATCH") issuerState=JSON.parse(String(init.body)).state;
+    if(init.method==="PATCH") {
+      issuerState=JSON.parse(String(init.body)).state;
+      if(dropReply) {dropReply=false;throw new Error("Dropped issuer response");}
+    }
     return Response.json({token:card,state:issuerState,pan:"fixture-redacted"});
   });
   vi.stubGlobal("fetch",issuer);
@@ -930,6 +939,13 @@ it("stores limited federal and Alabama preparation details privately and rejects
     interest:1501,dividends:250,exemptInterest:800,adjustedGross:42801,taxable:27051,tax:3011,payments:3900,refund:889,scheduleB:true,
   });
   expect((await f.call(`${federal}/preparation`,owner,{version:3,draft:{...investments,wagesMinor:20_000_000}},"PUT")).status).toBe(400);
+  const payerReturn={...draft,wagesMinor:6_400_000,dividendsMinor:1,qualifiedDividendsMinor:500_000,
+    payers:[{payer:"Private Brokerage",kind:"dividend",minor:500_000}]};
+  expect((await f.call(`${federal}/preparation`,owner,{version:3,draft:{...payerReturn,qualifiedDividendsMinor:500_001}},"PUT")).status).toBe(400);
+  expect((await f.call(`${federal}/preparation`,owner,{version:3,draft:payerReturn},"PUT")).status).toBe(200);
+  expect((await f.call(federal,owner)).data.preparation).toMatchObject({
+    payers:payerReturn.payers,dividendsMinor:500_000,lines:{taxable:53250,tax:6290,scheduleB:true,qualifiedDividends:5000},
+  });
   const alabama=await f.call(path,owner,{kind:"tax",title:"Alabama worksheet",jurisdiction:"AL",taxYear:2025});
   const state=`${path}/${alabama.data.id}`;
   const alabamaDraft={form:"al-40-w2-2025",filingStatus:"single",wagesMinor:2_590_000,withholdingMinor:0,
@@ -942,6 +958,9 @@ it("stores limited federal and Alabama preparation details privately and rejects
   expect(federalWageLines({...draft,wagesMinor:1_575_500}).tax).toBe(1);
   expect(federalWageLines({...draft,wagesMinor:1_875_000}).tax).toBe(303);
   expect(federalWageLines({...draft,wagesMinor:11_575_000}).tax).toBe(16914);
+  expect(federalWageLines({...draft,unemploymentMinor:300_000,unemploymentWithholdingMinor:30_000})).toMatchObject({
+    unemployment:3000,adjustedGross:44050,withholding1099:300,payments:3800,tax:3161,
+  });
   const care={form:"al-advance-directive",declarant:"Private test declarant",terminalTreatment:"yes",terminalNutrition:"undecided",
     unconsciousTreatment:"no",unconsciousNutrition:"no",proxy:"Different person",alternate:"Third person",proxyAuthority:"follow-directions",
     proxyNutrition:"no",consultWith:"Another person",additionalDirections:"Private treatment choices"};
@@ -959,7 +978,16 @@ it("stores limited federal and Alabama preparation details privately and rejects
   expect((await f.call(`${tn}/preparation`,owner,{version:1,draft:tnDraft},"PUT")).status).toBe(200);
   expect((await f.call(tn,owner)).data.preparation).toEqual(tnDraft);
   expect((await f.call(tn,f.helper.token)).status).toBe(404);
-  expect(JSON.stringify(await db.query("SELECT sealed_preparation FROM legal_document_cases"))).not.toMatch(/Private test declarant|Private Tennessee declarant|wagesMinor/);
+  const poa=await f.call(path,owner,{kind:"estate",title:"Private authority",jurisdiction:"AL",documentType:"power-of-attorney"});
+  const poaPath=`${path}/${poa.data.id}`;
+  const principal={name:"Private Principal",address:"",phone:""},agent={name:"Private Agent",address:"",phone:""};
+  const power={form:"al-financial-poa",principal,agent,successor:null,secondSuccessor:null,conservator:null,guardian:null,
+    general:["banks","taxes"],specific:[],instructions:"Private authority instructions"};
+  expect((await f.call(`${poaPath}/preparation`,owner,{version:1,draft:{...power,secondSuccessor:agent}},"PUT")).status).toBe(400);
+  expect((await f.call(`${poaPath}/preparation`,owner,{version:1,draft:power},"PUT")).status).toBe(200);
+  expect((await f.call(poaPath,owner)).data.preparation).toEqual(power);
+  expect((await f.call(poaPath,f.helper.token)).status).toBe(404);
+  expect(JSON.stringify(await db.query("SELECT sealed_preparation FROM legal_document_cases"))).not.toMatch(/Private test declarant|Private Tennessee declarant|wagesMinor|Private Brokerage|Private Principal/);
 });
 
 it("lets an eligible nonmember confirm a signed revision using a one-use witness code",async()=>{

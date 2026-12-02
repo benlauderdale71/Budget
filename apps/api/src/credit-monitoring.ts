@@ -70,8 +70,10 @@ export function mountCreditMonitoring(app: Hono, db: Database, actor: (c: Contex
     const alerts = await db.query(`SELECT a.event_id,a.enrollment_id,a.bureau,a.event_date,a.alert FROM credit_monitoring_events a
       JOIN credit_monitoring_enrollments e ON e.id=a.enrollment_id WHERE e.user_id=$1 AND e.household_id=$2 AND e.space_id=$3
         AND a.alert IS NOT NULL ORDER BY a.event_date DESC,a.created_at DESC LIMIT 80`, scoped.key);
+    const pending=enrollment?.status==="pending"&&enrollment.expires_at>nowIso()?enrollment:null;
+    const status=pending?"pending":enrollment?.status==="active"?"active":"closed";
     return c.json({ available: Boolean(settings()), mailAvailable: mailConfigured(), enrolledAt: enrollment?.enrolled_at ?? null,
-      status: !enrollment || (enrollment.status==="pending" && enrollment.expires_at<=nowIso()) ? "closed" : enrollment.status,
+      status,pending:pending?{id:pending.id,expiresAt:pending.expires_at}:null,
       emailAlerts:enrollment?.status==="active"&&enrollment.email_alerts,alerts });
   });
 
@@ -82,6 +84,7 @@ export function mountCreditMonitoring(app: Hono, db: Database, actor: (c: Contex
     limit(`credit-monitoring-enroll:${scoped.me.id}`, 8);
     const challenge = randomBytes(32).toString("base64url");
     const at = nowIso();
+    const enrollmentId=id(),expiresAt=new Date(Date.parse(at)+30*60_000).toISOString();
     await db.tx(async () => {
       await lockHousehold(db, scoped.hid);
       await loadSpace(db, scoped.me, scoped.hid, scoped.spaceId);
@@ -91,11 +94,11 @@ export function mountCreditMonitoring(app: Hono, db: Database, actor: (c: Contex
       if (active) throw new ApiError(409, "Credit monitoring is already active here.");
       await db.query(`UPDATE credit_monitoring_enrollments SET status='closed' WHERE ${owner} AND status='pending'`, scoped.key);
       await db.query(`INSERT INTO credit_monitoring_enrollments(id,user_id,household_id,space_id,challenge_hash,status,created_at,expires_at,email_alerts)
-        VALUES($1,$2,$3,$4,$5,'pending',$6,$7,$8)`,[id(),...scoped.key,sha256(challenge),at,
-        new Date(Date.parse(at)+30*60_000).toISOString(),input.emailAlerts&&mailConfigured()]);
+        VALUES($1,$2,$3,$4,$5,'pending',$6,$7,$8)`,[enrollmentId,...scoped.key,sha256(challenge),at,
+        expiresAt,input.emailAlerts&&mailConfigured()]);
     });
     config.url.searchParams.set("enrollment", challenge);
-    return c.json({ url:config.url.toString() },201);
+    return c.json({ url:config.url.toString(),id:enrollmentId,expiresAt },201);
   });
 
   app.delete(base, async (c) => {

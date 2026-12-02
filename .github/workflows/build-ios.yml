@@ -18,6 +18,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Validate release scripts
+        run: |
+          bash -n ios/package-signed.sh
+          bash -n ios/upload-app-store.sh
       - name: Generate the Xcode project
         id: generate
         working-directory: ios

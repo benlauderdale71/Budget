@@ -206,7 +206,16 @@ export function mountEnvelopeIssuing(app:Hono,db:Database,actor:(c:Context)=>Pro
     limit(`envelope-card-state:${me.id}`,12);
     const current=await issuerCardState(mode,key,card.card);
     if(current!=="OPEN"&&current!=="PAUSED") throw new ApiError(409,"Only active or paused cards can change state here.");
-    return c.json({state:current===input.state?current:await issuerCardState(mode,key,card.card,input.state)});
+    if(current===input.state) return c.json({state:current});
+    try {
+      return c.json({state:await issuerCardState(mode,key,card.card,input.state)});
+    } catch(error) {
+      if(!(error instanceof ApiError)||error.status!==502) throw error;
+      // A dropped response can follow a successful issuer update. Read back once instead of sending another write.
+      const verified=await issuerCardState(mode,key,card.card).catch(()=>null);
+      if(verified===input.state) return c.json({state:verified});
+      throw error;
+    }
   });
 
   app.post(`${path}/:token/match`,bodyLimit({maxSize:1024}),async(c)=>{

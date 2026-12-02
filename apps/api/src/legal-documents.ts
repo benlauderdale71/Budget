@@ -7,7 +7,7 @@ import { id, nowIso, randomToken, sha256 } from "./crypto.js";
 import type { Database } from "./db.js";
 import { ApiError, assertWrite, loadSpace, lockHousehold, requireMember, type Actor } from "./finance.js";
 import { openProviderSecret, sealProviderSecret } from "./providers/secrets.js";
-import { preparation, preparationDetails } from "./legal-preparation.js";
+import { preparation, preparationDetails, taxInvestmentAmounts } from "./legal-preparation.js";
 
 const base = "/api/households/:hid/legal-documents";
 const witnessInbox = "/api/households/:hid/estate-witnesses";
@@ -219,7 +219,7 @@ export function mountLegalDocumentCases(app: Hono, db: Database, actor: (c: Cont
     const draft=row.sealed_preparation?preparationDetails(preparation.parse(JSON.parse(openProviderSecret(row.sealed_preparation,preparationContext(row))))):null;
     return c.json({ case: summary(row), documents, history, checklist:current, witnesses, preparation:draft });
   });
-  app.put(`${base}/:id/preparation`,bodyLimit({maxSize:8192}),async(c)=>{
+  app.put(`${base}/:id/preparation`,bodyLimit({maxSize:65536}),async(c)=>{
     const input=z.object({version,draft:preparation.nullable()}).parse(await c.req.json());
     const {hid}=await access(c);
     return c.json(await db.tx(async()=>{
@@ -232,11 +232,18 @@ export function mountLegalDocumentCases(app: Hono, db: Database, actor: (c: Cont
           throw new ApiError(400,"This worksheet is for an open 2025 federal return case.");
         }
         if(input.draft.withholdingMinor>input.draft.wagesMinor) throw new ApiError(400,"Federal income tax withholding cannot exceed reported wages in this worksheet.");
-        if(input.draft.wagesMinor+input.draft.interestMinor+input.draft.dividendsMinor>20_000_000) {
+        const {interestMinor,dividendsMinor,exemptInterestMinor}=taxInvestmentAmounts(input.draft);
+        if(input.draft.wagesMinor+interestMinor+dividendsMinor+input.draft.unemploymentMinor>20_000_000) {
           throw new ApiError(400,"The federal worksheet supports up to $200,000 of total taxable income before deductions.");
         }
-        if(input.draft.investmentWithholdingMinor>input.draft.interestMinor+input.draft.dividendsMinor) {
+        if(input.draft.qualifiedDividendsMinor>dividendsMinor) {
+          throw new ApiError(400,"Qualified dividends cannot exceed total ordinary dividends.");
+        }
+        if(input.draft.investmentWithholdingMinor>interestMinor+dividendsMinor+exemptInterestMinor) {
           throw new ApiError(400,"Form 1099 withholding cannot exceed the investment income reported in this worksheet.");
+        }
+        if(input.draft.unemploymentWithholdingMinor>input.draft.unemploymentMinor) {
+          throw new ApiError(400,"Unemployment withholding cannot exceed reported unemployment compensation.");
         }
       }
       if(input.draft?.form==="al-40-w2-2025") {
@@ -262,6 +269,17 @@ export function mountLegalDocumentCases(app: Hono, db: Database, actor: (c: Cont
         const names=[declarant,agent?.name,alternate?.name].flatMap((name)=>name?[name.toLowerCase()]:[]);
         if(new Set(names).size!==names.length||(!agent&&(alternate||agentAuthority!=="undecided"))) {
           throw new ApiError(400,"Review the primary and alternate agent choices.");
+        }
+      }
+      if(input.draft?.form==="al-financial-poa") {
+        if(row.kind!=="estate"||row.jurisdiction!=="AL"||row.document_type!=="power-of-attorney"||row.status!=="draft") {
+          throw new ApiError(400,"This worksheet is for a draft Alabama power of attorney.");
+        }
+        const {principal,agent,successor,secondSuccessor,general,specific}=input.draft;
+        const names=[principal,agent,successor,secondSuccessor].flatMap((person)=>person?[person.name.toLowerCase()]:[]);
+        if(new Set(names).size!==names.length||(!successor&&secondSuccessor)||
+          new Set(general).size!==general.length||new Set(specific).size!==specific.length) {
+          throw new ApiError(400,"Review the agent order and authority selections.");
         }
       }
       const sealed=input.draft?sealProviderSecret(JSON.stringify(input.draft),preparationContext(row)):null;

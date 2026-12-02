@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { api } from "../api.js";
-import { createVaultKey, openLedger, sealLedger, type LedgerEnvelope } from "../vault-crypto.js";
+import { api, downloadBlob } from "../api.js";
+import { createVaultKey, openLedger, readLedgerBackup, sealLedger, type LedgerEnvelope } from "../vault-crypto.js";
 import { ErrorNote, Field, Money, Notice } from "../ui.js";
 import { editPrivateLedger, mergePrivateLedgerEdits, privateLedgerEntries, readPrivateLedger,
   type LedgerConflictChoice, type LedgerEntry, type PrivateLedger } from "../private-ledger.js";
@@ -153,6 +153,20 @@ export function EncryptedLedger({owner,space,path,sourcePath,approved,offline}:P
           setShowKey(false);
         })}>Open cloud copy</button>
       </div>
+      {!cached&&(approved||offline)&&<Field label="Restore an encrypted ledger backup to this device">
+        <input type="file" accept=".bhqledger,application/json" disabled={busy||!secret} onChange={(event)=>{
+          const file=event.currentTarget.files?.[0];
+          event.currentTarget.value="";
+          if(!file) return;
+          void run(async()=>{
+            const envelope=await readLedgerBackup(file);
+            const restored=await unlock(envelope);
+            persist(envelope,restored,true);
+            setShowKey(false);
+            setNotice("Restored to this device. Review the entries before syncing.");
+          });
+        }}/>
+      </Field>}
     </>}
     <div className="row">
       <button type="button" className="btn-secondary" disabled={busy||!online||!secret} onClick={()=>{void sync();setShowKey(false);}}>Sync encrypted ledger</button>
@@ -163,6 +177,11 @@ export function EncryptedLedger({owner,space,path,sourcePath,approved,offline}:P
     {ledger&&<>
       <p><label><input type="checkbox" checked={automatic} disabled={!online} onChange={(event)=>setAutomatic(event.target.checked)}/> Refresh every minute while open and unlocked</label></p>
       <p>Source as of {ledger.asOf}. {ledger.entries.length} of {ledger.totalEntries} source transactions copied.</p>
+      <button type="button" className="btn-quiet" disabled={busy} onClick={()=>void run(async()=>{
+        const envelope=await sealLedger(owner,space,ledger,secret);
+        downloadBlob(new Blob([JSON.stringify(envelope)],{type:"application/json"}),"budget-hq-pro-backup.bhqledger");
+        setNotice("Encrypted backup downloaded. Keep its recovery key in a separate place.");
+      })}>Download encrypted ledger backup</button>
       {hasPending&&<Notice>Private edits are waiting to sync.</Notice>}
       {conflicts&&<LedgerConflicts key={conflicts.version} review={conflicts} busy={busy||!online} onResolve={(value)=>void sync(false,value)}/>}
       <details><summary>Source envelope balances</summary><ul>{ledger.envelopes.map((item,index)=><li key={index}>{item.name} <Money minor={item.availableMinor} currency={ledger.currency}/></li>)}</ul></details>
@@ -188,7 +207,7 @@ export function EncryptedLedger({owner,space,path,sourcePath,approved,offline}:P
       setAutomatic(false);setNewKey(createVaultKey());setKeySaved(false);
     }}>Replace ledger recovery key</button></p>)}
     {cached&&<p><button type="button" className="btn-quiet" disabled={busy} onClick={()=>{
-      if(hasPending&&!window.confirm("Remove this device’s unsynced private edits?")) return;
+      if(!window.confirm("Remove this device's encrypted copy? This also removes any unsynced private edits saved on this device.")) return;
       if(localStorage.getItem(location)!==rawCache.current) {setError("This device copy changed in another tab. Reopen it before removing it.");return;}
       localStorage.removeItem(location);rawCache.current=null;setCached(null);setLedger(undefined);setSecret("");setShowKey(false);setNewKey("");setAutomatic(false);setConflicts(undefined);setNotice("Removed the encrypted copy from this device.");
     }}>Remove this device's copy</button></p>}

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { backupForDevice,createVaultKey,openBackup,openLedger,openVault,sealBackup,sealLedger,sealVault } from "../src/vault-crypto.ts";
+import { backupForDevice,createVaultKey,openBackup,openLedger,openVault,readLedgerBackup,sealBackup,sealLedger,sealVault } from "../src/vault-crypto.ts";
 
 test("private vault uses a fresh nonce and rejects corrupted, wrong-key and cross-space copies", async()=>{
   const secret=createVaultKey();
@@ -24,6 +24,10 @@ test("ledger snapshots use their own authenticated format and can be opened on a
   await assert.rejects(openLedger({...first,space:"another"},"owner","another",key));
   await assert.rejects(openVault({...first,format:1},"owner","space",key));
   await assert.rejects(sealLedger("owner","space","a".repeat(600_000),key),/600 KB/);
+  const restored=await readLedgerBackup(new Blob([JSON.stringify(first)]));
+  assert.deepEqual(await openLedger(restored,"owner","space",key),source);
+  await assert.rejects(readLedgerBackup(new Blob([JSON.stringify({...first,iv:"Invalid"})])),/invalid|expected size/);
+  await assert.rejects(readLedgerBackup(new Blob([new Uint8Array(805_001)])),/expected size/);
 });
 
 test("household backups authenticate the file and use an independent key and fresh nonce",async()=>{

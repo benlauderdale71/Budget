@@ -54,6 +54,21 @@ export async function openLedger(envelope:LedgerEnvelope,owner:string,space:stri
   } catch {throw new Error("Could not unlock the ledger copy. Check its separate recovery key.");}
 }
 
+export async function readLedgerBackup(file:Blob):Promise<LedgerEnvelope> {
+  if(file.size<100||file.size>805_000) throw new Error("Choose an encrypted Budget HQ Pro ledger backup of the expected size.");
+  let value:unknown;
+  try { value=JSON.parse(await file.text()); }
+  catch { throw new Error("The encrypted ledger backup is invalid."); }
+  if(!value||typeof value!=="object") throw new Error("The encrypted ledger backup is invalid.");
+  const envelope=value as Partial<LedgerEnvelope>;
+  if(envelope.format!==2||typeof envelope.owner!=="string"||typeof envelope.space!=="string"||
+    typeof envelope.iv!=="string"||!/^[-\w]{16}$/.test(envelope.iv)||
+    typeof envelope.ciphertext!=="string"||!/^[-\w]{22,800022}$/.test(envelope.ciphertext)) {
+    throw new Error("The encrypted ledger backup is invalid.");
+  }
+  return {format:2,owner:envelope.owner,space:envelope.space,iv:envelope.iv,ciphertext:envelope.ciphertext};
+}
+
 export const backupMaxBytes = 150_000_000;
 const backupHeader = codec.encode("BHQBACKUP1");
 const textBackupPrefix="BHQBACKUP-TEXT-1\n";
