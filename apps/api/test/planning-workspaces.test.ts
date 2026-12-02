@@ -7,6 +7,8 @@ import { pollBankHistory } from "../src/providers/bank-sync.js";
 import { sealProviderSecret } from "../src/providers/secrets.js";
 import { captureDuePortfolios } from "../src/portfolio-capture.js";
 import { revalueDueAssets } from "../src/scheduled-asset-values.js";
+import { queueDueCreditReviewReminders } from "../src/credit-reviews.js";
+import { federalWageLines } from "../src/legal-preparation.js";
 
 let db: Database;
 afterEach(async () => { vi.unstubAllEnvs(); vi.unstubAllGlobals(); await db?.close(); });
@@ -76,22 +78,46 @@ it("versions encrypted vault writes and keeps credit comparisons private", async
   const options={bureau:"Equifax",firstDue:f.today,intervalDays:14};
   expect((await f.call(alerts,f.owner.token,{...options,intervalDays:1},"PUT")).status).toBe(400);
   expect((await f.call(alerts,f.owner.token,options,"PUT")).status).toBe(200);
-  expect((await f.call(reports,f.owner.token)).data.schedules).toEqual([{...options,dueOn:addDays(f.today,14)}]);
+  expect((await f.call(reports,f.owner.token)).data.schedules).toEqual([{...options,dueOn:addDays(f.today,14),email:false}]);
   expect((await f.call(reports,f.helper.token)).data.schedules).toEqual([]);
   expect((await f.call(`${f.root}/credit-reviews/schedule/Equifax?spaceId=${f.spaceId}`,f.owner.token,undefined,"DELETE")).status).toBe(200);
   expect((await f.call(reports,f.owner.token)).data.schedules).toEqual([]);
 });
 
+it("queues a private credit review reminder once and expires an unsent reminder when removed",async()=>{
+  const f=await fixture();
+  vi.stubEnv("BUDGETCENTS_MAIL_ENABLED","true");
+  vi.stubEnv("RESEND_API_KEY","fixture-mail-key");
+  vi.stubEnv("RESEND_FROM","notices@example.test");
+  const path=`${f.root}/credit-reviews/schedule`;
+  const schedule={bureau:"Experian",firstDue:f.today,intervalDays:30,email:true};
+  expect((await f.call(path,f.owner.token,schedule,"PUT")).status).toBe(200);
+  expect((await f.call(path,f.helper.token,{...schedule,email:false},"PUT")).status).toBe(200);
+  await queueDueCreditReviewReminders(db);
+  await queueDueCreditReviewReminders(db);
+  const rows=await db.query("SELECT user_id,to_email,body,transport_status FROM outbox WHERE subject='Budget HQ Pro review reminder'");
+  expect(rows).toEqual([{user_id:f.owner.id,to_email:"owner@example.com",body:expect.not.stringContaining("Experian"),transport_status:"queued"}]);
+  expect((await f.call(`${path}/Experian`,f.owner.token,undefined,"DELETE")).status).toBe(200);
+  expect(await db.query("SELECT transport_status FROM outbox WHERE subject='Budget HQ Pro review reminder'")).toEqual([{transport_status:"expired"}]);
+});
+
 it("pairs cloud vault sessions, denies revoked access and replaces lost approvals with a separate reset code",async()=>{
   const f=await fixture(),owner=f.owner.token;
   const vault=`${f.root}/encrypted-vault?spaceId=${f.spaceId}`,devices=`${f.root}/encrypted-vault/devices?spaceId=${f.spaceId}`;
+  const ledger=`${f.root}/encrypted-vault/ledger?spaceId=${f.spaceId}`,source=`${f.root}/encrypted-vault/ledger/source?spaceId=${f.spaceId}`;
   const second=(await f.call("/api/auth/login","",{email:"owner@example.com",password:"test-passphrase"})).data.token;
   const third=(await f.call("/api/auth/login","",{email:"owner@example.com",password:"test-passphrase"})).data.token;
   const enable={action:"enable",label:"Primary browser",resetCode:"r".repeat(43)};
   const envelope={format:1,owner:f.owner.id,space:f.spaceId,iv:"A".repeat(16),ciphertext:"A".repeat(50)};
+  const copy={...envelope,format:2};
+  expect((await f.call(ledger,owner)).status).toBe(403);
   expect((await f.call(vault,owner,{version:0,envelope},"PUT")).status).toBe(200);
   expect((await f.call(vault,second)).status).toBe(200);
   expect((await f.call(devices,owner,enable)).status).toBe(200);
+  expect((await f.call(ledger,owner,{version:0,envelope},"PUT")).status).toBe(400);
+  expect((await f.call(ledger,owner,{version:0,envelope:copy},"PUT")).data.version).toBe(1);
+  expect((await f.call(ledger,owner,{version:0,envelope:copy},"PUT")).status).toBe(409);
+  expect((await f.call(source,owner)).data).toMatchObject({currency:"USD",entries:[],totalEntries:0});
   expect((await f.call(devices,owner,enable)).status).toBe(200);
   expect((await f.call(vault,second)).status).toBe(403);
   expect((await f.call(vault,second,{version:1,envelope:null},"PUT")).status).toBe(403);
@@ -105,8 +131,11 @@ it("pairs cloud vault sessions, denies revoked access and replaces lost approval
   expect((await f.call(devices,owner,{...approve,pairingCode:"x".repeat(16)})).status).toBe(409);
   expect((await f.call(devices,owner,approve)).status).toBe(200);
   expect((await f.call(vault,second)).data).toMatchObject({version:1,envelope});
+  expect((await f.call(ledger,second)).data).toMatchObject({version:1,envelope:copy});
   expect((await f.call(devices,owner,{action:"revoke",sessionId:pending.id})).status).toBe(200);
   expect((await f.call(vault,second)).status).toBe(403);
+  expect((await f.call(ledger,second)).status).toBe(403);
+  expect((await f.call(source,second)).status).toBe(403);
   expect((await f.call(devices,second,{action:"request",label:"Secondary browser",pairingCode:pair})).status).toBe(403);
   const reset={action:"reset",label:"Recovered browser",resetCode:enable.resetCode,newResetCode:"n".repeat(43)};
   expect((await f.call(devices,third,{...reset,resetCode:"x".repeat(43)})).status).toBe(403);
@@ -201,9 +230,9 @@ it("reserves the sandbox envelope once and rejects live or over-budget card requ
     return stripe({type:"issuing_authorization.updated",livemode:live,created,data:{object:{id,status,object:"issuing_authorization",
       card:"ic_fixture",currency:"usd",approved:true,amount:status==="pending"?3500:0}}});
   }
-  function transaction(id:string,type:string,amount:number,live=false) {
+  function transaction(id:string,type:string,amount:number,live=false,authorization:string|null="iauth_reused") {
     return stripe({type:"issuing_transaction.created",livemode:live,created:now,data:{object:{id,type,amount,object:"issuing.transaction",
-      authorization:"iauth_reused",card:"ic_fixture",currency:"usd"}}});
+      authorization,card:"ic_fixture",currency:"usd"}}});
   }
   expect((await event(false,"invalid")).status).toBe(400);
   expect(await (await event(true)).json()).toEqual({approved:false});
@@ -231,6 +260,16 @@ it("reserves the sandbox envelope once and rejects live or over-budget card requ
   const reused=settled.data.decisions.find((row:{authorization_id:string})=>row.authorization_id==="iauth_reused");
   expect([reused.network_status,Number(reused.captured_minor),Number(reused.refunded_minor)]).toEqual(["closed",2400,1000]);
   expect(await (await event(false,secret,"iauth_refunded")).json()).toEqual({approved:true});
+  await update("iauth_refunded","reversed");
+  await transaction("ipi_unlinked","capture",-500,false,null);
+  await transaction("ipi_unlinked","capture",-500,false,null);
+  await transaction("ipi_unlinkedRefund","refund",500,false,null);
+  await transaction("ipi_beforeAuth","capture",-100,false,"iauth_late");
+  expect(await (await event(false,secret,"iauth_late")).json()).toEqual({approved:false});
+  const unmatched=(await f.call(`${f.root}/issuing-sandbox`,f.owner.token)).data;
+  expect(unmatched.unmatched).toHaveLength(2);
+  expect(unmatched.decisions).toEqual(expect.arrayContaining([expect.objectContaining({authorization_id:"iauth_late",captured_minor:100})]));
+  expect((await f.call(`${f.root}/issuing-sandbox`,f.helper.token)).data.unmatched).toEqual([]);
 });
 
 it("saves a private investment comparison and rejects duplicated dates and a foreign benchmark currency", async () => {
@@ -612,7 +651,24 @@ it("keeps staffed negotiation assistance separate from a provider offer or accep
   const plan={outcome:"staff-plan",evidence:"Ask for a comparable twelve-month rate."};
   expect((await post(plan)).status).toBe(200);
   expect((await f.call(path,owner)).data.history[0]).toMatchObject({staff_review:true,response:plan});
-  expect((await f.call(f.base,owner)).data.records[0].payload.offers).toEqual([]);
+  const current=(await f.call(f.base,owner)).data.records[0];
+  expect(current.payload.offers).toEqual([]);
+  const provider="official@utility.example.test";
+  const withProvider={...current.payload,supportEmail:provider};
+  expect((await f.call(f.base,owner,{id:saved.data.id,title:current.title,version:current.version,payload:withProvider})).status).toBe(200);
+  const quoted=await f.call(path,owner,{...input,opId:randomUUID(),version:current.version+1,accountReference:"Fixture reference"});
+  expect(quoted.status).toBe(200);
+  const [deskMail]=await db.query<{id:string;body:string}>(`SELECT o.id,o.body FROM outbox o JOIN service_contact_requests r ON r.mail_id=o.id WHERE r.id=$1`,[quoted.data.requestId]);
+  await db.query("UPDATE outbox SET transport_status='accepted' WHERE id=$1",[deskMail.id]);
+  const quote={provider:"Fixture utility",link:"",available:true,monthlyMinor:5000,introductoryMinor:0,introductoryMonths:0,upfrontMinor:0,exitMinor:0,expires:addDays(f.today,10)};
+  const deskToken=deskMail.body.match(/service-reply#([a-zA-Z0-9_-]+)/)![1];
+  expect((await f.call("/api/public/service-reply","",{token:deskToken,response:{outcome:"staff-quote",quote,evidence:"Provider reference Q1"}})).status).toBe(200);
+  const payload={...withProvider,offers:[{...quote,key:quoted.data.requestId}],selectedOffer:quoted.data.requestId};
+  expect((await f.call(f.base,owner,{id:saved.data.id,title:current.title,version:current.version+1,payload})).status).toBe(200);
+  const accepted=await f.call(path,owner,{action:"accept-offer",opId:randomUUID(),version:current.version+2,requestId:quoted.data.requestId,consent:true});
+  expect(accepted.status).toBe(200);
+  const [acceptance]=await db.query(`SELECT recipient,message FROM service_contact_requests WHERE id=$1`,[accepted.data.requestId]);
+  expect(acceptance).toMatchObject({recipient:provider,message:expect.stringContaining("Provider reference Q1")});
 });
 
 it("lists recently checked marketplace offers only in their configured ZIP and service",async()=>{
@@ -631,7 +687,7 @@ it("lists recently checked marketplace offers only in their configured ZIP and s
   expect((await lookup("1234")).status).toBe(400);
   expect((await lookup("01234","internet","")).status).toBe(401);
   const key=generateKeyPairSync("ed25519");
-  const body=JSON.stringify({version:1,publishedAt:new Date().toISOString(),offers:[{...entry,provider:"Partner Fiber"}]});
+  const body=JSON.stringify({version:1,publishedAt:new Date().toISOString(),offers:[{...entry,provider:"Partner Fiber",quoteEmail:"quotes@partner.example.test"}]});
   const signature=signPayload(null,Buffer.from(body),key.privateKey).toString("base64url");
   const fetchCatalog=vi.fn(async(input:URL,init:RequestInit)=>{
     expect(input.href).toMatch(/^https:\/\/feeds\.example\.test\/catalog/);
@@ -643,11 +699,76 @@ it("lists recently checked marketplace offers only in their configured ZIP and s
   vi.stubGlobal("fetch",fetchCatalog);
   vi.stubEnv("BUDGETCENTS_SERVICE_CATALOG_PUBLIC_KEY",key.publicKey.export({type:"spki",format:"der"}).toString("base64"));
   vi.stubEnv("BUDGETCENTS_SERVICE_CATALOG_URL","https://feeds.example.test/catalog");
-  expect((await lookup("01234")).data).toMatchObject({catalogSource:"partner",offers:[{provider:"Partner Fiber"}]});
+  const partner=await lookup("01234");
+  expect(partner.data).toMatchObject({catalogSource:"partner",offers:[{provider:"Partner Fiber",addressQuote:true}]});
+  expect(JSON.stringify(partner.data)).not.toContain("quotes@partner.example.test");
   expect((await lookup("01235")).data.offers).toEqual([]);
   expect(fetchCatalog).toHaveBeenCalledTimes(1);
+  vi.stubEnv("BUDGETCENTS_PUBLIC_URL","https://budgethq.example.test");
+  vi.stubEnv("BUDGETCENTS_MAIL_ENABLED","true");
+  vi.stubEnv("RESEND_API_KEY","fixture-mail-key");
+  vi.stubEnv("RESEND_FROM","notices@example.test");
+  vi.stubEnv("BUDGETCENTS_PROVIDER_KEY","ab".repeat(32));
+  const request=await f.call(f.base,f.owner.token,{title:"Find fiber",payload:{kind:"service-savings",intent:"switch",provider:"Current",
+    currency:"USD",currentMonthlyMinor:6200,horizonMonths:12,supportLink:"",supportEmail:"",offers:[],selectedOffer:"",activity:[],effectiveDate:"",confirmedMonthlyMinor:null}});
+  const contact=`${f.root}/service-contacts/${request.data.id}`;
+  const address={street:"4 Private Road",city:"City",region:"MA",zip:"01234"};
+  const quoteRequest={action:"catalog-quote",opId:randomUUID(),version:request.data.version,listing:entry.id,note:"",consent:true,
+    eligibility:{address,shareAddress:true}};
+  expect((await f.call(contact,f.owner.token,{...quoteRequest,eligibility:{address:{...address,zip:"01235"},shareAddress:true}})).status).toBe(409);
+  const sent=await f.call(contact,f.owner.token,quoteRequest);
+  expect(sent.status).toBe(200);
+  const [mail]=await db.query(`SELECT o.to_email,o.body FROM outbox o JOIN service_contact_requests r ON r.mail_id=o.id WHERE r.id=$1`,[sent.data.requestId]);
+  expect(mail).toMatchObject({to_email:"quotes@partner.example.test",body:expect.not.stringContaining(address.street)});
   vi.stubEnv("BUDGETCENTS_SERVICE_CATALOG_URL","https://feeds.example.test/catalog-tampered");
   expect((await lookup("01234")).data).toMatchObject({catalogSource:"configured",offers:[{provider:entry.provider}]});
+});
+
+it("stores limited federal and Alabama preparation details privately and rejects a stale edit",async()=>{
+  const f=await fixture(),owner=f.owner.token,path=`${f.root}/legal-documents`;
+  vi.stubEnv("BUDGETCENTS_PROVIDER_KEY","37".repeat(32));
+  const tax=await f.call(path,owner,{kind:"tax",title:"Federal worksheet",jurisdiction:"US",taxYear:2025});
+  const estate=await f.call(path,owner,{kind:"estate",title:"Care worksheet",jurisdiction:"AL",documentType:"advance-directive"});
+  const draft={form:"us-1040-w2-2025" as const,wagesMinor:4_105_000,withholdingMinor:350000,eligibilityReviewed:true as const};
+  const federal=`${path}/${tax.data.id}`,directive=`${path}/${estate.data.id}`;
+  expect((await f.call(`${federal}/preparation`,owner,{version:1,draft},"PUT")).status).toBe(200);
+  expect((await f.call(`${federal}/preparation`,owner,{version:1,draft},"PUT")).status).toBe(409);
+  expect((await f.call(`${directive}/preparation`,owner,{version:1,draft},"PUT")).status).toBe(400);
+  expect((await f.call(federal,owner)).data.preparation.lines).toMatchObject({wages:41050,deduction:15750,taxable:25300,tax:2801,refund:699});
+  expect(federalWageLines({...draft,wagesMinor:1_575_500}).tax).toBe(1);
+  expect(federalWageLines({...draft,wagesMinor:1_875_000}).tax).toBe(303);
+  expect(federalWageLines({...draft,wagesMinor:11_575_000}).tax).toBe(16914);
+  const care={form:"al-advance-directive",declarant:"Private test declarant",terminalTreatment:"yes",terminalNutrition:"undecided",
+    unconsciousTreatment:"no",unconsciousNutrition:"no",proxy:"Different person",alternate:"Third person",proxyAuthority:"follow-directions",
+    proxyNutrition:"no",consultWith:"Another person",additionalDirections:"Private treatment choices"};
+  expect((await f.call(`${directive}/preparation`,owner,{version:1,draft:care},"PUT")).status).toBe(200);
+  expect((await f.call(directive,owner)).data.preparation).toEqual(care);
+  expect((await f.call(directive,f.helper.token)).status).toBe(404);
+  expect(JSON.stringify(await db.query("SELECT sealed_preparation FROM legal_document_cases"))).not.toMatch(/Private test declarant|wagesMinor/);
+});
+
+it("lets an eligible nonmember confirm a signed revision using a one-use witness code",async()=>{
+  const f=await fixture(),owner=f.owner.token,external=await f.person("External"),path=`${f.root}/legal-documents`;
+  vi.stubEnv("BUDGETCENTS_PROVIDER_KEY","49".repeat(32));
+  const estate=await f.call(path,owner,{kind:"estate",title:"Private directive title",jurisdiction:"AL",documentType:"advance-directive"});
+  const item=`${path}/${estate.data.id}`;
+  const pdf=Buffer.from("%PDF-1.4\nPrivate signed revision\n%%EOF\n").toString("base64");
+  expect((await f.call(`${item}/revisions`,owner,{version:1,purpose:"signed",filename:"signed.pdf",data:pdf})).status).toBe(201);
+  const delivered=await f.call("/api/estate-witness-code",external.token,{});
+  expect(delivered.status).toBe(201);
+  const input={action:"request",version:2,contactCode:delivered.data.code,signedOn:f.today,consent:true};
+  const sent=await f.call(`${item}/witnesses`,owner,input);
+  expect(sent.status).toBe(200);
+  expect((await f.call(`${item}/witnesses`,owner,input)).data).toEqual({id:sent.data.id,duplicate:true});
+  expect(await db.query("SELECT 1 FROM estate_witness_codes WHERE user_id=$1",[external.id])).toEqual([]);
+  expect((await f.call(`${f.root}/estate-witnesses`,external.token)).status).toBe(404);
+  const inbox=await f.call("/api/estate-witnesses",external.token);
+  expect(inbox.data.requests).toEqual([expect.objectContaining({id:sent.data.id,revision:1,document_type:"advance-directive"})]);
+  expect(JSON.stringify(inbox.data)).not.toMatch(/Private directive title|signed.pdf/);
+  const response={decision:"confirmed",witnessedInPerson:true};
+  expect((await f.call(`/api/estate-witnesses/${sent.data.id}`,f.helper.token,response)).status).toBe(404);
+  expect((await f.call(`/api/estate-witnesses/${sent.data.id}`,external.token,response)).data).toEqual({decision:"confirmed"});
+  expect((await f.request(`${item}/revisions/1`,external.token)).status).toBe(404);
 });
 
 it("keeps estate revisions and federal acknowledgments encrypted, private and tied to status history", async () => {

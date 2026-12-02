@@ -1370,6 +1370,7 @@ CREATE TABLE IF NOT EXISTS service_contact_requests (
 ALTER TABLE service_contact_requests ADD COLUMN IF NOT EXISTS offer_request_id text;
 ALTER TABLE service_contact_requests ADD COLUMN IF NOT EXISTS sealed_service_address text;
 ALTER TABLE service_contact_requests ADD COLUMN IF NOT EXISTS staff_review boolean NOT NULL DEFAULT false;
+ALTER TABLE service_contact_requests ADD COLUMN IF NOT EXISTS provider_reply_email text;
 CREATE UNIQUE INDEX IF NOT EXISTS service_contact_offer_acceptance ON service_contact_requests(offer_request_id)
   WHERE offer_request_id IS NOT NULL AND canceled_at IS NULL;
 CREATE TABLE IF NOT EXISTS legal_document_cases (
@@ -1390,6 +1391,7 @@ CREATE TABLE IF NOT EXISTS legal_document_cases (
 CREATE UNIQUE INDEX IF NOT EXISTS legal_one_return_per_authority ON legal_document_cases(household_id,space_id,owner_user_id,jurisdiction,tax_year)
   WHERE kind='tax';
 ALTER TABLE legal_document_cases ADD COLUMN IF NOT EXISTS sealed_checklist text;
+ALTER TABLE legal_document_cases ADD COLUMN IF NOT EXISTS sealed_preparation text;
 CREATE TABLE IF NOT EXISTS legal_document_revisions (
   case_id text NOT NULL REFERENCES legal_document_cases(id) ON DELETE CASCADE,
   revision integer NOT NULL,
@@ -1428,6 +1430,12 @@ CREATE TABLE IF NOT EXISTS estate_witness_requests (
 CREATE UNIQUE INDEX IF NOT EXISTS estate_witness_open_request ON estate_witness_requests(case_id,revision,witness_user_id)
   WHERE withdrawn_at IS NULL;
 CREATE INDEX IF NOT EXISTS estate_witness_inbox ON estate_witness_requests(witness_user_id,expires_at);
+ALTER TABLE estate_witness_requests ADD COLUMN IF NOT EXISTS contact_code_hash text;
+CREATE TABLE IF NOT EXISTS estate_witness_codes (
+  user_id text PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+  code_hash text UNIQUE NOT NULL,
+  expires_at text NOT NULL
+);
 CREATE TABLE IF NOT EXISTS external_bank_payments (
   id text PRIMARY KEY,
   household_id text NOT NULL REFERENCES households(id) ON DELETE CASCADE,
@@ -1458,6 +1466,15 @@ CREATE TABLE IF NOT EXISTS external_bank_payments (
 );
 CREATE INDEX IF NOT EXISTS external_bank_payments_due ON external_bank_payments(status,due_date,lease_until);
 CREATE TABLE IF NOT EXISTS encrypted_workspace_vaults (
+  user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  household_id text NOT NULL REFERENCES households(id) ON DELETE CASCADE,
+  space_id text NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+  version integer NOT NULL,
+  envelope text,
+  updated_at text NOT NULL,
+  PRIMARY KEY(user_id,household_id,space_id)
+);
+CREATE TABLE IF NOT EXISTS encrypted_ledger_copies (
   user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   household_id text NOT NULL REFERENCES households(id) ON DELETE CASCADE,
   space_id text NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
@@ -1524,6 +1541,19 @@ CREATE TABLE IF NOT EXISTS issuer_test_transactions (
   amount_minor bigint NOT NULL
 );
 CREATE INDEX IF NOT EXISTS issuer_test_transactions_authorization ON issuer_test_transactions(authorization_id);
+CREATE TABLE IF NOT EXISTS issuer_test_unmatched_settlements (
+  transaction_id text PRIMARY KEY,
+  authorization_id text,
+  household_id text NOT NULL REFERENCES households(id) ON DELETE CASCADE,
+  space_id text NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+  user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  bucket_id text NOT NULL REFERENCES buckets(id) ON DELETE CASCADE,
+  card_key text NOT NULL,
+  kind text NOT NULL CHECK(kind IN ('capture','refund')),
+  amount_minor bigint NOT NULL,
+  settled_at text NOT NULL
+);
+CREATE INDEX IF NOT EXISTS issuer_test_unmatched_envelope ON issuer_test_unmatched_settlements(household_id,space_id,bucket_id);
 CREATE TABLE IF NOT EXISTS credit_review_schedules (
   user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   household_id text NOT NULL REFERENCES households(id) ON DELETE CASCADE,
@@ -1533,6 +1563,9 @@ CREATE TABLE IF NOT EXISTS credit_review_schedules (
   interval_days integer NOT NULL CHECK(interval_days BETWEEN 7 AND 366),
   PRIMARY KEY(user_id,household_id,space_id,bureau)
 );
+ALTER TABLE credit_review_schedules ADD COLUMN IF NOT EXISTS email_enabled boolean NOT NULL DEFAULT false;
+ALTER TABLE credit_review_schedules ADD COLUMN IF NOT EXISTS emailed_due text;
+ALTER TABLE credit_review_schedules ADD COLUMN IF NOT EXISTS reminder_mail_id text REFERENCES outbox(id) ON DELETE SET NULL;
 CREATE TABLE IF NOT EXISTS external_bank_payment_events (
   id text PRIMARY KEY,
   payment_id text NOT NULL REFERENCES external_bank_payments(id) ON DELETE CASCADE,

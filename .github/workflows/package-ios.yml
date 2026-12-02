@@ -1,0 +1,54 @@
+name: Package signed iOS app
+
+on:
+  workflow_dispatch:
+    inputs:
+      scheme:
+        type: choice
+        options: [BudgetHQ, BudgetHQ-FinanceKit]
+        required: true
+      distribution:
+        type: choice
+        options: [debugging, app-store-connect]
+        required: true
+      build_number:
+        description: Increasing build number for this app version
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    if: github.ref_name == github.event.repository.default_branch
+    environment: ios-signing
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Generate the project
+        working-directory: ios
+        run: |
+          brew install xcodegen
+          xcodegen generate
+      - name: Sign and export the app and widget
+        env:
+          BHQ_IOS_SCHEME: ${{ inputs.scheme }}
+          BHQ_IOS_METHOD: ${{ inputs.distribution }}
+          BHQ_IOS_BUILD: ${{ inputs.build_number }}
+          BHQ_IOS_TEAM: ${{ vars.IOS_TEAM_ID }}
+          BHQ_IOS_CERTIFICATE: ${{ secrets.IOS_CERTIFICATE_BASE64 }}
+          BHQ_IOS_CERTIFICATE_PASSWORD: ${{ secrets.IOS_CERTIFICATE_PASSWORD }}
+          BHQ_IOS_APP_PROFILE: ${{ secrets.IOS_APP_PROFILE_BASE64 }}
+          BHQ_IOS_WIDGET_PROFILE: ${{ secrets.IOS_WIDGET_PROFILE_BASE64 }}
+        run: bash ios/package-signed.sh
+      - name: Save the signed package
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: BudgetHQ-iOS-${{ inputs.scheme }}-${{ inputs.distribution }}
+          path: ${{ runner.temp }}/budgethq-ios-export/*.ipa
+          if-no-files-found: error
+          retention-days: 14

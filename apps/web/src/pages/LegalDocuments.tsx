@@ -5,6 +5,7 @@ import { todayISO } from "../format.js";
 import { useHouseholdPeople } from "../ownership.js";
 import { scoped, useAccess, useSession } from "../session.js";
 import { ErrorNote, Field, Notice, Page, useFormError, useLoad } from "../ui.js";
+import { AlabamaDirectivePreparation, FederalPreparation, type Preparation } from "./LegalPreparation.js";
 
 type Kind = "tax" | "estate";
 type Case = { id: string; title: string; kind: Kind; jurisdiction: string; taxYear: number | null; status: string; documentType: string; version: number; revision:number };
@@ -12,7 +13,8 @@ type Revision = { revision: number; purpose: string; filename: string };
 type WitnessRequest = { id:string;revision:number;signed_on:string;expires_at:string;decision:"confirmed"|"declined"|null;
   answered_at:string|null;fingerprint:string };
 type Detail = { case: Case; documents: Revision[]; history: { version: number; status: string; document_revision: number | null; date: string; detail: string }[];
-  checklist:{dueOn:string|null;completed:string[];revision:number}|null;witnesses:(WitnessRequest & {witness_name:string;withdrawn_at:string|null})[] };
+  checklist:{dueOn:string|null;completed:string[];revision:number}|null;witnesses:(WitnessRequest & {witness_name:string;withdrawn_at:string|null})[];
+  preparation:Preparation|null };
 const states = "AL AK AZ AR CA CO CT DE DC FL GA HI ID IL IN IA KS KY LA ME MD MA MI MN MS MO MT NE NV NH NJ NM NY NC ND OH OK OR PA RI SC SD TN TX UT VT VA WA WV WI WY".split(" ");
 const terms: Record<string, string> = { draft: "Draft", prepared: "Ready to file", submitted: "Submitted outside Budget HQ", accepted: "Acceptance recorded",
   rejected: "Rejection recorded", executed: "Signed copy recorded", superseded: "Superseded", revoked: "Revocation recorded",
@@ -94,14 +96,24 @@ function DocumentCases({ kind }: { kind: Kind }) {
 }
 
 function WitnessInbox() {
-  const session=useSession(),form=useFormError();
+  const form=useFormError();
   const [tick,reload]=useState(0),[busy,setBusy]=useState(false);
-  const path=scoped(session.householdId,"/estate-witnesses");
+  const [code,setCode]=useState<{code:string;expiresAt:string}>();
+  const path="/api/estate-witnesses";
   const state=useLoad(()=>api<{requests:(WitnessRequest & {requested_by:string;document_type:string;jurisdiction:string})[]}>(path,
     {cache:"no-store"}),[path,tick]);
   return <details className="card"><summary>Witness requests{state.data?.requests.length?` (${state.data.requests.filter((row)=>!row.decision).length} open)`:""}</summary>
     {(state.error||form.error)&&<ErrorNote message={state.error||form.error}/>}
     <p>Confirm only a signing you personally witnessed and signed in person. The confirmation records what happened at the signing and does not sign the document.</p>
+    <p><button type="button" className="btn-quiet" disabled={busy} onClick={async()=>{
+      setBusy(true);form.setError("");
+      try {setCode(await api("/api/estate-witness-code",{method:"POST"},{queue:false}));}
+      catch(caught) {form.setError(caught instanceof Error?caught.message:"Could not create a witness code.");}
+      finally {setBusy(false);}
+    }}>{code?"Replace witness code":"Create a witness code"}</button></p>
+    {code&&<Field label={`Share this one-use witness code with the signer. Expires ${code.expiresAt.slice(0,10)}.`}>
+      <input readOnly value={code.code} onFocus={(event)=>event.currentTarget.select()}/>
+    </Field>}
     {!state.data?.requests.length&&<p>No witness requests.</p>}
     {state.data?.requests.map((row)=><div key={row.id} className="card">
       <strong>{row.requested_by} · {row.jurisdiction} {row.document_type.replaceAll("-"," ")}</strong>
@@ -128,20 +140,26 @@ function WitnessInbox() {
 function RequestWitness({item,submit,busy}:{item:Case;submit:(body:object)=>Promise<void>;busy:boolean}) {
   const session=useSession(),people=useHouseholdPeople(),form=useFormError();
   const others=people.data?.people.filter((person)=>person.id!==session.user?.id)??[];
+  const [useCode,setUseCode]=useState(item.jurisdiction==="AL"&&item.documentType==="advance-directive");
   return <details><summary>Request an in-person witness confirmation</summary>
-    <p>Choose someone who already witnessed and signed the current revision in person. Eligible witnesses can respond in their Estate documents workspace. The PDF remains private.</p>
+    <p>Choose someone who witnessed and signed the current revision in person. They can respond in their Estate documents workspace. The request shares only the signing date, revision, document type and fingerprint suffix.</p>
     {(people.error||form.error)&&<ErrorNote message={people.error||form.error}/>}
     <form onSubmit={(event)=>form.run(event,async()=>{
       const form=event.currentTarget, fields=new FormData(form);
-      await submit({action:"request",version:item.version,signedOn:fields.get("signedOn"),witness:fields.get("witness"),consent:fields.get("consent")==="on"});
+      const witness=useCode?{contactCode:String(fields.get("contactCode")??"").trim()}:{witness:fields.get("witness")};
+      await submit({action:"request",version:item.version,signedOn:fields.get("signedOn"),...witness,consent:fields.get("consent")==="on"});
       form.reset();
     })}>
+      <Field label="Find witness by"><select value={useCode?"code":"household"} onChange={(event)=>setUseCode(event.target.value==="code")}>
+        <option value="code">Witness code</option><option value="household">Household membership</option>
+      </select></Field>
+      {useCode?<Field label="Code from your witness"><input name="contactCode" minLength={43} maxLength={43} required autoComplete="off"/></Field>:
       <Field label="Witness"><select name="witness" required defaultValue=""><option value="">Choose a member</option>
         {others.map((person)=><option key={person.id} value={person.id}>{person.displayName}</option>)}
-      </select></Field>
+      </select></Field>}
       <Field label="In-person signing date"><input name="signedOn" type="date" max={todayISO()} defaultValue={todayISO()} required /></Field>
       <label><input name="consent" type="checkbox" required /> Share the signing date, revision and fingerprint suffix with this witness.</label>
-      <p><button className="btn-secondary" disabled={busy||!others.length}>Request confirmation</button></p>
+      <p><button className="btn-secondary" disabled={busy||(!useCode&&!others.length)}>Request confirmation</button></p>
     </form>
   </details>;
 }
@@ -149,7 +167,7 @@ function RequestWitness({item,submit,busy}:{item:Case;submit:(body:object)=>Prom
 function Guidance({ item }: { item: Case }) {
   if (item.kind === "tax") return <div className="card">
     <h2>File with the authority</h2>
-    <p>Use your filing provider to prepare, sign and transmit the return. Bring its status acknowledgment back to this workspace. Keep tax IDs, filing PINs and login details in the official provider's portal.</p>
+    <p>Review the completed return with your filing provider before signing and transmitting it. Save the filing acknowledgment here. Keep tax IDs, filing PINs and login details in the official provider's portal.</p>
     {item.jurisdiction === "US" ? <p><a href="https://www.irs.gov/filing/irs-free-file-do-your-taxes-for-free" target="_blank" rel="noreferrer">IRS filing options</a>{" · "}
       <a href="https://www.irs.gov/faqs/electronic-filing-e-file" target="_blank" rel="noreferrer">IRS e-file acceptance and rejection guidance</a>{" · "}
       <a href="https://www.irs.gov/refunds" target="_blank" rel="noreferrer">IRS refund status</a></p> : item.jurisdiction === "AL" ?
@@ -194,6 +212,13 @@ function DocumentCase({ path, id, encryption, updated, deleted }: { path: (suffi
     {(form.error || state.error) && <ErrorNote message={form.error || state.error || ""} />}
     {uploadNote && <Notice>{uploadNote}</Notice>}
     <Guidance item={item} />
+    {item.kind==="tax"&&item.jurisdiction==="US"&&item.taxYear===2025&&<FederalPreparation key={`federal-${item.version}`}
+      value={data.preparation?.form==="us-1040-w2-2025"?data.preparation:undefined}
+      disabled={busy||!access.canWrite||!encryption||!["draft","prepared"].includes(item.status)}
+      save={(draft)=>submit("PUT","/preparation",{version:item.version,draft})}/>}
+    {item.kind==="estate"&&item.jurisdiction==="AL"&&item.documentType==="advance-directive"&&<AlabamaDirectivePreparation key={`estate-${item.version}`}
+      value={data.preparation?.form==="al-advance-directive"?data.preparation:undefined} disabled={busy||!access.canWrite||!encryption||item.status!=="draft"}
+      save={(draft)=>submit("PUT","/preparation",{version:item.version,draft})}/>}
     <form key={item.version} className="card" onSubmit={(event)=>form.run(event,async()=>{
       const fields=new FormData(event.currentTarget);
       await submit("PUT","/checklist",{version:item.version,revision:item.revision,dueOn:fields.get("dueOn")||null,completed:fields.getAll("completed")});

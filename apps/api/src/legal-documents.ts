@@ -3,13 +3,15 @@ import type { Context, Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { z } from "zod";
 import { isIsoDate } from "@budgetcents/domain";
-import { id, nowIso } from "./crypto.js";
+import { id, nowIso, randomToken, sha256 } from "./crypto.js";
 import type { Database } from "./db.js";
 import { ApiError, assertWrite, loadSpace, lockHousehold, requireMember, type Actor } from "./finance.js";
 import { openProviderSecret, sealProviderSecret } from "./providers/secrets.js";
+import { preparation, preparationDetails } from "./legal-preparation.js";
 
 const base = "/api/households/:hid/legal-documents";
 const witnessInbox = "/api/households/:hid/estate-witnesses";
+const witnessCode=z.string().regex(/^[A-Za-z0-9_-]{43}$/);
 const kind = z.enum(["tax", "estate"]);
 const version = z.number().int().positive();
 const taxState = z.string().regex(/^(US|AL|AK|AZ|AR|CA|CO|CT|DE|DC|FL|GA|HI|ID|IL|IN|IA|KS|KY|LA|ME|MD|MA|MI|MN|MS|MO|MT|NE|NV|NH|NJ|NM|NY|NC|ND|OH|OK|OR|PA|RI|SC|SD|TN|TX|UT|VT|VA|WA|WV|WI|WY)$/);
@@ -37,13 +39,14 @@ const transitions: Record<string, readonly string[]> = {
 };
 type RecordRow = { id: string; owner_user_id: string; household_id: string; space_id: string; title: string; kind: "tax" | "estate";
   jurisdiction: string; tax_year: number | null; document_type: string; status: string; revision: number; version: number; updated_at: string;
-  sealed_checklist: string | null };
+  sealed_checklist: string | null; sealed_preparation:string|null };
 
 const metadata = "revision,purpose,filename,media_type,sha256,byte_count,created_at";
 const summary = (row: RecordRow) => ({ id: row.id, title: row.title, kind: row.kind, jurisdiction: row.jurisdiction, taxYear: row.tax_year,
   documentType: row.document_type, status: row.status, revision: row.revision, version: row.version, updatedAt: row.updated_at });
 const aad = (row: RecordRow, rev: number) => `legal-doc:${row.household_id}:${row.owner_user_id}:${row.id}:${rev}`;
 const checklistContext = (row:RecordRow)=>`legal-checklist:${row.household_id}:${row.owner_user_id}:${row.id}`;
+const preparationContext=(row:RecordRow)=>`legal-preparation:${row.household_id}:${row.owner_user_id}:${row.id}`;
 
 export function mountLegalDocumentCases(app: Hono, db: Database, actor: (c: Context) => Promise<Actor>, limit: (key: string, max: number) => void) {
   async function access(c: Context) {
@@ -62,9 +65,9 @@ export function mountLegalDocumentCases(app: Hono, db: Database, actor: (c: Cont
   }
 
   async function witnessAccess(c: Context) {
-    const me=await actor(c),hid=c.req.param("hid")!;
+    const me=await actor(c),hid=c.req.param("hid")??null;
     if(me.privacyMode) throw new ApiError(403,"Show private records before reviewing witness requests.");
-    await requireMember(db,me.id,hid);
+    if(hid) await requireMember(db,me.id,hid);
     c.header("Cache-Control","no-store");
     return {me,hid};
   }
@@ -74,18 +77,29 @@ export function mountLegalDocumentCases(app: Hono, db: Database, actor: (c: Cont
     JOIN memberships m ON m.household_id=c.household_id AND m.user_id=c.owner_user_id
     JOIN legal_document_revisions d ON d.case_id=c.id AND d.revision=r.revision
     JOIN users w ON w.id=r.witness_user_id AND w.email_verified_at IS NOT NULL AND w.deleted_at IS NULL
-    WHERE c.household_id=$1 AND r.witness_user_id=$2 AND c.status IN ('draft','executed')
+    WHERE ($1::text IS NULL OR c.household_id=$1) AND r.witness_user_id=$2 AND c.status IN ('draft','executed')
       AND r.withdrawn_at IS NULL AND c.revision=r.revision`;
 
-  app.get(witnessInbox,async(c)=>{
+  app.post("/api/estate-witness-code",async(c)=>{
+    const {me}=await witnessAccess(c);
+    limit(`estate-witness-code:${me.id}`,8);
+    const [user]=await db.query("SELECT 1 FROM users WHERE id=$1 AND email_verified_at IS NOT NULL AND deleted_at IS NULL",[me.id]);
+    if(!user) throw new ApiError(403,"Verify your email before creating a witness code.");
+    const code=randomToken(),expiresAt=new Date(Date.now()+7*86400000).toISOString();
+    await db.query(`INSERT INTO estate_witness_codes(user_id,code_hash,expires_at) VALUES($1,$2,$3)
+      ON CONFLICT(user_id) DO UPDATE SET code_hash=excluded.code_hash,expires_at=excluded.expires_at`,[me.id,sha256(code),expiresAt]);
+    return c.json({code,expiresAt},201);
+  });
+
+  async function listWitnessRequests(c:Context) {
     const {me,hid}=await witnessAccess(c);
     const requests=await db.query(`SELECT r.id,r.revision,r.signed_on,r.expires_at,r.decision,r.answered_at,
       c.jurisdiction,c.document_type,u.display_name AS requested_by,right(d.sha256,12) AS fingerprint
       ${witnessInboxFrom} AND (r.expires_at>$3 OR r.answered_at IS NOT NULL) ORDER BY r.requested_at DESC LIMIT 40`,[hid,me.id,nowIso()]);
     return c.json({requests});
-  });
+  }
 
-  app.post(`${witnessInbox}/:requestId`,bodyLimit({maxSize:1024}),async(c)=>{
+  async function answerWitnessRequest(c:Context) {
     const input=z.discriminatedUnion("decision",[
       z.object({decision:z.literal("declined")}),
       z.object({decision:z.literal("confirmed"),witnessedInPerson:z.literal(true)}),
@@ -94,9 +108,11 @@ export function mountLegalDocumentCases(app: Hono, db: Database, actor: (c: Cont
     const requestId=z.string().uuid().parse(c.req.param("requestId"));
     limit(`estate-witness-response:${me.id}`,20);
     return c.json(await db.tx(async()=>{
-      await lockHousehold(db,hid);
-      await requireMember(db,me.id,hid);
-      const [current]=await db.query<{decision:string|null;expires_at:string}>(`SELECT r.decision,r.expires_at ${witnessInboxFrom} AND r.id=$3`,[hid,me.id,requestId]);
+      const [match]=await db.query<{household_id:string}>(`SELECT c.household_id ${witnessInboxFrom} AND r.id=$3`,[hid,me.id,requestId]);
+      if(!match) throw new ApiError(404,"Witness request unavailable.");
+      await lockHousehold(db,match.household_id);
+      if(hid) await requireMember(db,me.id,hid);
+      const [current]=await db.query<{decision:string|null;expires_at:string}>(`SELECT r.decision,r.expires_at ${witnessInboxFrom} AND r.id=$3`,[match.household_id,me.id,requestId]);
       if(!current) throw new ApiError(404,"Witness request unavailable.");
       if(current.decision===input.decision) return {decision:current.decision};
       const at=nowIso();
@@ -104,11 +120,16 @@ export function mountLegalDocumentCases(app: Hono, db: Database, actor: (c: Cont
       await db.query("UPDATE estate_witness_requests SET decision=$1,answered_at=$2 WHERE id=$3",[input.decision,at,requestId]);
       return {decision:input.decision};
     }));
-  });
+  }
+  for(const path of [witnessInbox,"/api/estate-witnesses"]) {
+    app.get(path,listWitnessRequests);
+    app.post(`${path}/:requestId`,bodyLimit({maxSize:1024}),answerWitnessRequest);
+  }
 
   app.post(`${base}/:id/witnesses`,bodyLimit({maxSize:1024}),async(c)=>{
     const input=z.discriminatedUnion("action",[
-      z.object({action:z.literal("request"),version,witness:z.string().uuid(),signedOn:z.string().refine(isIsoDate),consent:z.literal(true)}),
+      z.object({action:z.literal("request"),version,witness:z.string().uuid().optional(),contactCode:witnessCode.optional(),
+        signedOn:z.string().refine(isIsoDate),consent:z.literal(true)}).refine((item)=>Boolean(item.witness)!==Boolean(item.contactCode)),
       z.object({action:z.literal("withdraw"),requestId:z.string().uuid()}),
     ]).parse(await c.req.json());
     const {me,hid}=await access(c);
@@ -126,14 +147,25 @@ export function mountLegalDocumentCases(app: Hono, db: Database, actor: (c: Cont
         return {withdrawn:true};
       }
       if(input.version!==row.version || !["draft","executed"].includes(row.status)) throw new ApiError(409,"Reload the current estate case.");
-      if(input.signedOn>loaded.input.asOf || input.witness===me.id) throw new ApiError(400,"Choose a different witness and a past or current signing date.");
+      if(input.signedOn>loaded.input.asOf) throw new ApiError(400,"Use a past or current signing date.");
       const [doc]=await db.query("SELECT 1 FROM legal_document_revisions WHERE case_id=$1 AND revision=$2 AND purpose='signed'",[row.id,row.revision]);
       if(!doc) throw new ApiError(409,"Upload the signed copy as the current revision first.");
-      const [witness]=await db.query(`SELECT 1 FROM memberships m JOIN users u ON u.id=m.user_id
+      const codeHash=input.contactCode?sha256(input.contactCode):null;
+      if(codeHash) {
+        const [used]=await db.query<{id:string;signed_on:string}>(`SELECT id,signed_on FROM estate_witness_requests
+          WHERE case_id=$1 AND revision=$2 AND contact_code_hash=$3 AND withdrawn_at IS NULL`,[row.id,row.revision,codeHash]);
+        if(used) {
+          if(used.signed_on!==input.signedOn) throw new ApiError(409,"This witness code was used for a different signing date.");
+          return {id:used.id,duplicate:true};
+        }
+      }
+      const [witness]=codeHash?await db.query<{user_id:string}>(`DELETE FROM estate_witness_codes k USING users u
+        WHERE k.code_hash=$1 AND k.expires_at>$2 AND u.id=k.user_id AND u.email_verified_at IS NOT NULL AND u.deleted_at IS NULL
+        RETURNING k.user_id`,[codeHash,at]):await db.query<{user_id:string}>(`SELECT m.user_id FROM memberships m JOIN users u ON u.id=m.user_id
         WHERE m.household_id=$1 AND m.user_id=$2 AND u.email_verified_at IS NOT NULL AND u.deleted_at IS NULL`,[hid,input.witness]);
-      if(!witness) throw new ApiError(400,"Choose a verified household member who witnessed the signing.");
+      if(!witness||witness.user_id===me.id) throw new ApiError(400,"Choose a different verified witness or enter their valid, unused witness code.");
       const [prior]=await db.query<{id:string;signed_on:string;decision:string|null;expires_at:string}>(`SELECT id,signed_on,decision,expires_at FROM estate_witness_requests
-        WHERE case_id=$1 AND revision=$2 AND witness_user_id=$3 AND withdrawn_at IS NULL`,[row.id,row.revision,input.witness]);
+        WHERE case_id=$1 AND revision=$2 AND witness_user_id=$3 AND withdrawn_at IS NULL`,[row.id,row.revision,witness.user_id]);
       if(prior && (prior.decision || prior.expires_at>at)) {
         if(prior.signed_on!==input.signedOn) throw new ApiError(409,"An open or answered request already uses a different signing date.");
         return {id:prior.id,duplicate:true};
@@ -142,8 +174,8 @@ export function mountLegalDocumentCases(app: Hono, db: Database, actor: (c: Cont
       const [count]=await db.query<{count:number}>("SELECT count(*)::int AS count FROM estate_witness_requests WHERE case_id=$1 AND revision=$2",[row.id,row.revision]);
       if(count.count>=20) throw new ApiError(409,"This signed revision has reached its witness request limit.");
       const requestId=id();
-      await db.query(`INSERT INTO estate_witness_requests(id,case_id,revision,witness_user_id,signed_on,requested_at,expires_at)
-        VALUES($1,$2,$3,$4,$5,$6,$7)`,[requestId,row.id,row.revision,input.witness,input.signedOn,at,new Date(Date.parse(at)+14*86400000).toISOString()]);
+      await db.query(`INSERT INTO estate_witness_requests(id,case_id,revision,witness_user_id,signed_on,requested_at,expires_at,contact_code_hash)
+        VALUES($1,$2,$3,$4,$5,$6,$7,$8)`,[requestId,row.id,row.revision,witness.user_id,input.signedOn,at,new Date(Date.parse(at)+14*86400000).toISOString(),codeHash]);
       return {id:requestId,duplicate:false};
     }));
   });
@@ -184,7 +216,36 @@ export function mountLegalDocumentCases(app: Hono, db: Database, actor: (c: Cont
       FROM estate_witness_requests r JOIN users u ON u.id=r.witness_user_id
       JOIN legal_document_revisions d ON d.case_id=r.case_id AND d.revision=r.revision WHERE r.case_id=$1
       ORDER BY r.requested_at DESC LIMIT 60`,[row.id]):[];
-    return c.json({ case: summary(row), documents, history, checklist:current, witnesses });
+    const draft=row.sealed_preparation?preparationDetails(preparation.parse(JSON.parse(openProviderSecret(row.sealed_preparation,preparationContext(row))))):null;
+    return c.json({ case: summary(row), documents, history, checklist:current, witnesses, preparation:draft });
+  });
+  app.put(`${base}/:id/preparation`,bodyLimit({maxSize:8192}),async(c)=>{
+    const input=z.object({version,draft:preparation.nullable()}).parse(await c.req.json());
+    const {hid}=await access(c);
+    return c.json(await db.tx(async()=>{
+      await lockHousehold(db,hid);
+      const {row,loaded}=await read(c);
+      assertWrite(loaded.member);
+      if(input.version!==row.version) throw new ApiError(409,"Reload the current case before saving preparation details.");
+      if(input.draft?.form==="us-1040-w2-2025") {
+        if(row.kind!=="tax"||row.jurisdiction!=="US"||row.tax_year!==2025||!["draft","prepared"].includes(row.status)) {
+          throw new ApiError(400,"This worksheet is for an open 2025 federal return case.");
+        }
+        if(input.draft.withholdingMinor>input.draft.wagesMinor) throw new ApiError(400,"Federal income tax withholding cannot exceed reported wages in this worksheet.");
+      }
+      if(input.draft?.form==="al-advance-directive") {
+        if(row.kind!=="estate"||row.jurisdiction!=="AL"||row.document_type!=="advance-directive"||row.status!=="draft") {
+          throw new ApiError(400,"This worksheet is for a draft Alabama advance directive.");
+        }
+        const {declarant,proxy,alternate,proxyAuthority}=input.draft;
+        const names=[declarant,proxy,alternate].filter(Boolean).map((name)=>name.toLowerCase());
+        if(new Set(names).size!==names.length || (!proxy&&alternate) || (proxy&&proxyAuthority==="no-proxy") ||
+          (!proxy&&!["no-proxy","undecided"].includes(proxyAuthority))) throw new ApiError(400,"Review the primary and alternate proxy choices.");
+      }
+      const sealed=input.draft?sealProviderSecret(JSON.stringify(input.draft),preparationContext(row)):null;
+      await db.query("UPDATE legal_document_cases SET sealed_preparation=$1,version=version+1,updated_at=$2 WHERE id=$3",[sealed,nowIso(),row.id]);
+      return {ok:true};
+    }));
   });
   app.put(`${base}/:id/checklist`,bodyLimit({maxSize:2048}),async(c)=>{
     const input=checklist.extend({version}).parse(await c.req.json());

@@ -3,6 +3,7 @@ import { api } from "../api.js";
 import { scoped, useSession } from "../session.js";
 import { createVaultKey, openVault, sealVault, type VaultEnvelope } from "../vault-crypto.js";
 import { ErrorNote, Field, Notice, Page, useFormError, useLoad } from "../ui.js";
+import { EncryptedLedger } from "./EncryptedLedger.js";
 
 type Snapshot = { version: number; envelope: VaultEnvelope | null };
 type Devices = { protected:boolean;current:"unrestricted"|"approved"|"unregistered"|"pending"|"revoked";
@@ -48,7 +49,7 @@ function Vault({owner,space}: {owner:string;space:string}) {
     finally { setBusy(false); }
   }
   const seal = () => sealVault(owner,space,text,recovery);
-  return <section className="card">
+  return <><section className="card">
     <p>Save your recovery key securely. You’ll need it to open your notes on another device. The server keeps an encrypted copy when you sync.</p>
     {error && <ErrorNote message={error} />}{notice && <Notice>{notice}</Notice>}
     {!s.offline&&<DeviceManagement policy={policy.data} error={policy.error} path={devicesUrl} refresh={()=>refreshDevices((n)=>n+1)} />}
@@ -115,7 +116,10 @@ function Vault({owner,space}: {owner:string;space:string}) {
         });
       }}>Delete cloud copy</button>}
     </div>}
-  </section>;
+  </section>
+    <EncryptedLedger owner={owner} space={space} path={scoped(s.householdId,"/encrypted-vault/ledger",space)}
+      sourcePath={scoped(s.householdId,"/encrypted-vault/ledger/source",space)} approved={policy.data?.current==="approved"} offline={s.offline}/>
+  </>;
 }
 
 function DeviceManagement({policy,error,path,refresh}:{policy?:Devices;error?:string;path:string;refresh:()=>void}) {

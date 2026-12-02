@@ -1,4 +1,5 @@
 export type VaultEnvelope = { format: 1; owner: string; space: string; iv: string; ciphertext: string };
+export type LedgerEnvelope = Omit<VaultEnvelope,"format"> & { format:2 };
 const codec = new TextEncoder();
 function encode(bytes: Uint8Array) {
   let raw = "";
@@ -32,6 +33,25 @@ export async function openVault(envelope: VaultEnvelope, owner: string, space: s
       await key(recovery),decode(envelope.ciphertext));
     return new TextDecoder("utf-8",{fatal:true}).decode(plain);
   } catch { throw new Error("Could not unlock the vault. Check its recovery key and encrypted file."); }
+}
+
+const ledgerContext=(owner:string,space:string)=>codec.encode(JSON.stringify(["budget-ledger",2,owner,space]));
+
+export async function sealLedger(owner:string,space:string,source:unknown,recovery:string):Promise<LedgerEnvelope> {
+  const plain=codec.encode(JSON.stringify(source));
+  if(plain.length>600000) throw new Error("This ledger copy exceeds the 600 KB sync limit.");
+  const iv=crypto.getRandomValues(new Uint8Array(12));
+  const ciphertext=await crypto.subtle.encrypt({name:"AES-GCM",iv,additionalData:ledgerContext(owner,space)},await key(recovery),plain);
+  return {format:2,owner,space,iv:encode(iv),ciphertext:encode(new Uint8Array(ciphertext))};
+}
+
+export async function openLedger(envelope:LedgerEnvelope,owner:string,space:string,recovery:string):Promise<unknown> {
+  if(envelope.format!==2||envelope.owner!==owner||envelope.space!==space) throw new Error("This copy belongs to a different ledger.");
+  try {
+    const plain=await crypto.subtle.decrypt({name:"AES-GCM",iv:decode(envelope.iv),additionalData:ledgerContext(owner,space)},
+      await key(recovery),decode(envelope.ciphertext));
+    return JSON.parse(new TextDecoder("utf-8",{fatal:true}).decode(plain));
+  } catch {throw new Error("Could not unlock the ledger copy. Check its separate recovery key.");}
 }
 
 export const backupMaxBytes = 150_000_000;

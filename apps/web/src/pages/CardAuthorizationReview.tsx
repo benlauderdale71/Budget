@@ -9,7 +9,8 @@ export function CardAuthorizationReview() {
   const path=scoped(s.householdId,"/issuing-sandbox",s.spaceId);
   const state=useLoad(()=>hidden?Promise.resolve(undefined):api<{cards:{label:string;maxMinor:number}[];
     decisions:{authorization_id:string;amount_minor:number;approved:boolean;reason:string;created_at:string;
-      network_status:string|null;provider_approved:boolean|null;captured_minor:number;refunded_minor:number}[]}>(path,{cache:"no-store"}),[path,tick,hidden]);
+      network_status:string|null;provider_approved:boolean|null;captured_minor:number;refunded_minor:number}[];
+    unmatched:{transaction_id:string;authorization_id:string|null;kind:"capture"|"refund";amount_minor:number;settled_at:string}[]}>(path,{cache:"no-store"}),[path,tick,hidden]);
   return <Page title="Envelope card testing" lede="Review test authorization decisions against assigned budget envelopes.">
     {hidden&&<Notice>Go online and show amounts to review test card activity.</Notice>}
     {state.error&&<ErrorNote message={state.error}/>}
@@ -25,6 +26,13 @@ export function CardAuthorizationReview() {
         {Number(row.captured_minor)>0&&<span>Captured <Money currency="USD" minor={Number(row.captured_minor)}/></span>}
         {Number(row.refunded_minor)>0&&<span>Refunded <Money currency="USD" minor={Number(row.refunded_minor)}/></span>}
       </li>)}</ul>
+      {Boolean(state.data.unmatched?.length)&&<section><h2>Unmatched test settlements</h2>
+        <p>Unmatched captures reduce the test envelope balance. Refunds restore test spending capacity after they match a recorded authorization.</p>
+        <ul className="workspace-list">{state.data.unmatched.map((row)=><li key={row.transaction_id}>
+          <strong>{row.kind==="capture"?"Capture":"Refund"} <Money minor={Number(row.amount_minor)} currency="USD"/></strong>
+          <span>{new Date(row.settled_at).toLocaleString()} · {row.authorization_id?"Waiting for matching authorization":"Issuer supplied no authorization"}</span>
+        </li>)}</ul>
+      </section>}
     </section>}
   </Page>;
 }

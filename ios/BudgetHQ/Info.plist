@@ -5,7 +5,7 @@
 <key>CFBundleExecutable</key><string>$(EXECUTABLE_NAME)</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleDisplayName</key><string>Budget HQ Pro</string>
-<key>CFBundleVersion</key><string>1</string>
+<key>CFBundleVersion</key><string>$(CURRENT_PROJECT_VERSION)</string>
 <key>CFBundleShortVersionString</key><string>1.0.0</string>
 <key>UILaunchScreen</key><dict/>
 <key>CFBundleURLTypes</key><array><dict><key>CFBundleURLSchemes</key><array><string>com.budgethqpro.ios</string></array></dict></array>

@@ -10,6 +10,7 @@ settings:
   base:
     SWIFT_VERSION: "5.0"
     TARGETED_DEVICE_FAMILY: "1,2"
+    CURRENT_PROJECT_VERSION: "1"
 targets:
   BudgetHQ:
     type: application
@@ -22,6 +23,7 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.budgethqpro.ios
         INFOPLIST_FILE: BudgetHQ/Info.plist
         CODE_SIGN_ENTITLEMENTS: BudgetHQ/BudgetHQ.entitlements
+        PROVISIONING_PROFILE_SPECIFIER: $(BHQ_APP_PROFILE)
       configs:
         FinanceKit:
           CODE_SIGN_ENTITLEMENTS: BudgetHQ/FinanceKit.entitlements
@@ -35,6 +37,7 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.budgethqpro.ios.widget
         INFOPLIST_FILE: BudgetWidget/Info.plist
         CODE_SIGN_ENTITLEMENTS: BudgetWidget/BudgetWidget.entitlements
+        PROVISIONING_PROFILE_SPECIFIER: $(BHQ_WIDGET_PROFILE)
         APPLICATION_EXTENSION_API_ONLY: YES
 schemes:
   BudgetHQ:

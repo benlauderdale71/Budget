@@ -14,6 +14,7 @@ import { runRemoteAlerts } from "./alerts.js";
 import { mountMarketPulse } from "./market-session.js";
 import { captureDuePortfolios } from "./portfolio-capture.js";
 import { revalueDueAssets } from "./scheduled-asset-values.js";
+import { queueDueCreditReviewReminders } from "./credit-reviews.js";
 
 const db = await openDatabase();
 if (process.env.SEED_DEMO !== "false") await ensureDemo(db);
@@ -103,7 +104,10 @@ serve({ fetch: app.fetch, port, hostname: process.env.HOST }, () => {
     const pollAlerts = async () => {
       if (alertPollRunning) return;
       alertPollRunning = true;
-      try { await runRemoteAlerts(db); } catch { console.error("Remote alert check could not finish."); }
+      try {
+        const checks=await Promise.allSettled([runRemoteAlerts(db),queueDueCreditReviewReminders(db)]);
+        if(checks.some((result)=>result.status==="rejected")) console.error("A scheduled alert check could not finish.");
+      }
       finally { alertPollRunning = false; }
     };
     void pollAlerts(); setInterval(pollAlerts, 60000).unref();

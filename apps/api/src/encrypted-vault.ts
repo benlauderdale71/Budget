@@ -4,7 +4,7 @@ import { z } from "zod";
 import { timingSafeEqual } from "node:crypto";
 import { nowIso, sha256 } from "./crypto.js";
 import type { Database } from "./db.js";
-import { ApiError, loadSpace, lockHousehold, type Actor } from "./finance.js";
+import { ApiError, loadSpace, lockHousehold, requireMember, type Actor, type Loaded } from "./finance.js";
 
 const deviceKey=z.string().regex(/^[A-Za-z0-9_-]{43}$/);
 const label=z.string().trim().min(1).max(50);
@@ -25,9 +25,9 @@ const keyWhere="user_id=$1 AND household_id=$2 AND space_id=$3";
 
 export function mountEncryptedVault(app: Hono, db: Database, actor: (c: Context) => Promise<Actor>, limit:(key:string,max:number)=>void) {
   const route = "/api/households/:hid/encrypted-vault";
+  const ledgerRoute = `${route}/ledger`;
   const envelope = z.object({ format: z.literal(1), owner: z.string().uuid(), space: z.string().uuid(), iv: z.string().regex(/^[\w-]{16}$/),
     ciphertext: z.string().min(23).max(900000).regex(/^[\w-]+$/) });
-  app.use(route, bodyLimit({ maxSize: 920000 }));
   async function scope(c: Context) {
     const me = await actor(c);
     const hid = c.req.param("hid")!;
@@ -52,8 +52,9 @@ export function mountEncryptedVault(app: Hono, db: Database, actor: (c: Context)
     return device;
   }
   const approved=(device:Device|undefined)=>!!device?.approved_at&&!device.revoked_at;
-  async function checkCloud(c:Context,key:string[]) {
-    if(await protection(key) && !approved(await currentDevice(key,await activeSession(c,key[0])))) {
+  async function checkCloud(c:Context,key:string[],required=false) {
+    const rule=await protection(key);
+    if((required&&!rule) || (rule&&!approved(await currentDevice(key,await activeSession(c,key[0]))))) {
       throw new ApiError(403,"Approve this device before accessing the encrypted cloud vault.");
     }
   }
@@ -134,33 +135,60 @@ export function mountEncryptedVault(app: Hono, db: Database, actor: (c: Context)
       return {ok:true};
     }));
   });
-  app.get(route, async (c) => {
-    return c.json(await db.tx(async()=>{
-      const {key,hid,me,loaded}=await scope(c);
-      await lockHousehold(db,hid);
-      await loadSpace(db,me,hid,loaded.spaceId);
-      await checkCloud(c,key);
-      const [row] = await db.query<{version:number;envelope:string|null;updated_at:string}>(
-        `SELECT version,envelope,updated_at FROM encrypted_workspace_vaults WHERE ${keyWhere}`,key);
+  async function authorizeCloud(c:Context,ledger:boolean) {
+    const me=await actor(c),hid=c.req.param("hid")!;
+    if(ledger&&me.privacyMode) throw new ApiError(403,"Show private records before opening the encrypted ledger copy.");
+    await requireMember(db,me.id,hid);
+    await lockHousehold(db,hid);
+    const loaded=await loadSpace(db,me,hid,c.req.query("spaceId"));
+    const key=[me.id,hid,loaded.spaceId];
+    await checkCloud(c,key,ledger);
+    c.header("Cache-Control","no-store");
+    return {key,owner:me.id,loaded};
+  }
+  app.get(`${ledgerRoute}/source`,async(c)=>c.json(await db.tx(async()=>{
+    const {loaded}=await authorizeCloud(c,true);
+    return ledgerSource(loaded);
+  })));
+  for (const [path,table,ledger] of [[route,"encrypted_workspace_vaults",false],[ledgerRoute,"encrypted_ledger_copies",true]] as const) {
+    const payload=ledger?envelope.extend({format:z.literal(2)}):envelope;
+    app.get(path,async(c)=>c.json(await db.tx(async()=>{
+      const {key}=await authorizeCloud(c,ledger);
+      const [row]=await db.query<{version:number;envelope:string|null;updated_at:string}>(
+        `SELECT version,envelope,updated_at FROM ${table} WHERE ${keyWhere}`,key);
       return {version:row?.version??0,envelope:row?.envelope?JSON.parse(row.envelope):null,updatedAt:row?.updated_at??null};
-    }));
-  });
-  app.put(route, async (c) => {
-    const body = z.object({ version: z.number().int().min(0).max(2147483646), envelope: envelope.nullable() }).parse(await c.req.json());
-    return c.json(await db.tx(async () => {
-      const { hid, me, loaded, key } = await scope(c);
-      await lockHousehold(db,hid);
-      await loadSpace(db,me,hid,loaded.spaceId);
-      await checkCloud(c,key);
-      if (body.envelope && (body.envelope.owner !== me.id || body.envelope.space !== loaded.spaceId)) {
-        throw new ApiError(400,"The encrypted vault belongs to another budget space or user.");
-      }
-      const [prior] = await db.query<{ version: number }>("SELECT version FROM encrypted_workspace_vaults WHERE user_id=$1 AND household_id=$2 AND space_id=$3",key);
-      if ((prior?.version ?? 0) !== body.version) throw new ApiError(409,"The cloud vault changed on another device. Load its current version before saving.");
-      const [stored] = await db.query<{ version: number }>(`INSERT INTO encrypted_workspace_vaults(user_id,household_id,space_id,version,envelope,updated_at)
-        VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(user_id,household_id,space_id) DO UPDATE SET version=EXCLUDED.version,envelope=EXCLUDED.envelope,
-        updated_at=EXCLUDED.updated_at RETURNING version`, [...key,body.version+1,body.envelope ? JSON.stringify(body.envelope) : null,nowIso()]);
-      return stored;
-    }));
-  });
+    })));
+    app.put(path,bodyLimit({maxSize:920000}),async(c)=>{
+      const body=z.object({version:z.number().int().min(0).max(2147483646),envelope:payload.nullable()}).parse(await c.req.json());
+      return c.json(await db.tx(async()=>{
+        const {key,owner,loaded}=await authorizeCloud(c,ledger);
+        if(body.envelope&&(body.envelope.owner!==owner||body.envelope.space!==loaded.spaceId)) {
+          throw new ApiError(400,"This encrypted copy belongs to another budget space or user.");
+        }
+        const [prior]=await db.query<{version:number}>(`SELECT version FROM ${table} WHERE ${keyWhere}`,key);
+        if((prior?.version??0)!==body.version) throw new ApiError(409,"The cloud copy changed on another device. Load its current version before saving.");
+        const [stored]=await db.query<{version:number}>(`INSERT INTO ${table}(user_id,household_id,space_id,version,envelope,updated_at)
+          VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(user_id,household_id,space_id) DO UPDATE SET version=EXCLUDED.version,envelope=EXCLUDED.envelope,
+          updated_at=EXCLUDED.updated_at RETURNING version`,[...key,body.version+1,body.envelope?JSON.stringify(body.envelope):null,nowIso()]);
+        return stored;
+      }));
+    });
+  }
+}
+
+function ledgerSource({input,spaceId,budget}:Loaded) {
+  const accounts=input.accounts.filter((account)=>account.spaceId===spaceId&&!account.hidden).sort((left,right)=>left.id.localeCompare(right.id));
+  const visible=new Set(accounts.map((account)=>account.id));
+  const names=new Map(input.buckets.filter((bucket)=>!bucket.hidden).map((bucket)=>[bucket.id,bucket.name]));
+  const entries=input.transactions.filter((entry)=>visible.has(entry.accountId)||visible.has(entry.counterAccountId??""))
+    .sort((left,right)=>right.date.localeCompare(left.date)||right.id.localeCompare(left.id));
+  return {asOf:input.asOf,currency:input.currency,totalEntries:entries.length,
+    accounts:accounts.map(({id,name,currency})=>({id,name,currency})),
+    envelopes:budget.buckets.filter(({bucketId})=>names.has(bucketId)).sort((left,right)=>left.bucketId.localeCompare(right.bucketId))
+      .map(({bucketId,availableMinor})=>({name:names.get(bucketId),availableMinor})),
+    entries:entries.slice(0,1000).map(({id,date,payee,amountMinor,currency,accountId,counterAccountId,type,bankStatus})=>({
+      id,date,payee:visible.has(accountId)?payee:"Transfer",amountMinor,currency,accountId:visible.has(accountId)?accountId:null,
+      counterAccountId:visible.has(counterAccountId??"")?counterAccountId:null,type,bankStatus,
+    })),
+  };
 }

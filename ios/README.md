@@ -1,5 +1,16 @@
 # Budget HQ Pro for iOS
 
+## Signed packages
+
+After merging to the default branch, run **Package signed iOS app** with the standard or FinanceKit scheme, distribution method, and next build number. Configure the `ios-signing` GitHub environment with `IOS_TEAM_ID` as a variable and the following secrets.
+
+- `IOS_CERTIFICATE_BASE64` and `IOS_CERTIFICATE_PASSWORD` for the signing identity exported as a password-protected PKCS#12 file.
+- `IOS_APP_PROFILE_BASE64` for `com.budgethqpro.ios` and `IOS_WIDGET_PROFILE_BASE64` for `com.budgethqpro.ios.widget`. Both profiles must include `group.com.budgethqpro.ios`. The FinanceKit scheme also needs an app profile with Apple's managed entitlement.
+
+Use a development certificate and profiles containing registered devices for `debugging`. Use an Apple Distribution certificate and App Store Connect profiles for `app-store-connect`. The workflow exports a signed IPA artifact. Upload the distribution package to App Store Connect to make it available in TestFlight. [Apple device distribution](https://developer.apple.com/documentation/Xcode/distributing-apps-to-your-development-devices) · [Apple beta distribution](https://developer.apple.com/documentation/Xcode/distributing-your-app-for-beta-testing-and-releases)
+
+## Local development
+
 Generate the project on macOS with XcodeGen using `xcodegen generate --spec ios/project.yml`. The `BudgetHQ` scheme builds the native overview and WidgetKit extension. Configure an Apple development team for both targets and register the App Group `group.com.budgethqpro.ios`. The dashboard uses the existing website account and saves its mobile session in the device-only Keychain.
 
 The `BudgetHQ-FinanceKit` scheme adds Apple Wallet access after Apple grants the managed FinanceKit capability for `com.budgethqpro.ios`. On a supported iPhone, authorize Wallet, choose a source and ledger account, preview the posted rows, then confirm which to import. Export as CSV and use web Import to resolve possible matches or transfers. The widget uses account and review counts only, and clears its snapshot when the app hides details, changes households or signs out.

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { backupForDevice,createVaultKey,openBackup,openVault,sealBackup,sealVault } from "../src/vault-crypto.ts";
+import { backupForDevice,createVaultKey,openBackup,openLedger,openVault,sealBackup,sealLedger,sealVault } from "../src/vault-crypto.ts";
 
 test("private vault uses a fresh nonce and rejects corrupted, wrong-key and cross-space copies", async()=>{
   const secret=createVaultKey();
@@ -13,6 +13,17 @@ test("private vault uses a fresh nonce and rejects corrupted, wrong-key and cros
   await assert.rejects(openVault(first,"owner","space",createVaultKey()));
   await assert.rejects(openVault({...first,space:"other"},"owner","other",secret));
   await assert.rejects(openVault({...first,ciphertext:(first.ciphertext[0]==="A"?"B":"A")+first.ciphertext.slice(1)},"owner","space",secret));
+});
+
+test("ledger snapshots use their own authenticated format and can be opened on another approved device",async()=>{
+  const key=createVaultKey(),source={entries:[{payee:"Private fixture"}]};
+  const first=await sealLedger("owner","space",source,key),second=await sealLedger("owner","space",source,key);
+  assert.notEqual(first.iv,second.iv);
+  assert.deepEqual(await openLedger(first,"owner","space",key),source);
+  await assert.rejects(openLedger(first,"owner","space",createVaultKey()));
+  await assert.rejects(openLedger({...first,space:"another"},"owner","another",key));
+  await assert.rejects(openVault({...first,format:1},"owner","space",key));
+  await assert.rejects(sealLedger("owner","space","a".repeat(600_000),key),/600 KB/);
 });
 
 test("household backups authenticate the file and use an independent key and fresh nonce",async()=>{

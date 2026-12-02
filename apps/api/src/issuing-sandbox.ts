@@ -12,6 +12,7 @@ const authorization = z.object({id:authorizationId,object:z.literal("issuing_aut
   card:z.object({id:cardId}),
   pending_request:z.object({amount:z.number().int().positive().max(1e9),currency:z.literal("usd"),merchant_currency:z.literal("usd")})});
 const issuerCard = z.union([cardId,z.object({id:cardId}).transform((card)=>card.id)]);
+const issuerAuthorization=z.union([authorizationId,z.object({id:authorizationId}).transform((item)=>item.id)]).nullable();
 const lifecycle = z.discriminatedUnion("type", [
   z.object({type:z.enum(["issuing_authorization.created","issuing_authorization.updated"]),data:z.object({object:z.object({
     id:authorizationId,object:z.literal("issuing_authorization"),card:issuerCard,currency:z.literal("usd"),
@@ -19,7 +20,7 @@ const lifecycle = z.discriminatedUnion("type", [
   })})}),
   z.object({type:z.literal("issuing_transaction.created"),data:z.object({object:z.object({
     id:z.string().regex(/^ipi_[A-Za-z0-9]{1,100}$/),object:z.literal("issuing.transaction"),card:issuerCard,currency:z.literal("usd"),
-    authorization:authorizationId,type:z.enum(["capture","refund"]),amount:z.number().int().min(-1e9).max(1e9),
+    authorization:issuerAuthorization,type:z.enum(["capture","refund"]),amount:z.number().int().min(-1e9).max(1e9),
   })})}),
 ]);
 const testEvent = z.object({livemode:z.literal(false),created:z.number().int().positive().max(4102444800)});
@@ -41,6 +42,16 @@ const amounts = `LEFT JOIN issuer_authorization_states s ON s.authorization_id=r
     FROM issuer_test_transactions WHERE authorization_id=r.authorization_id) t ON true`;
 const netCaptured = `GREATEST(COALESCE(t.captured,0)-COALESCE(t.refunded,0),0)`;
 
+async function matchLateSettlements(db:Database,policy:z.infer<typeof rule>,authorization:string) {
+  await db.query(`WITH moved AS (
+    DELETE FROM issuer_test_unmatched_settlements WHERE authorization_id=$1 AND card_key=$2 AND household_id=$3
+      AND space_id=$4 AND user_id=$5 AND bucket_id=$6
+    RETURNING transaction_id,authorization_id,kind,amount_minor
+  ) INSERT INTO issuer_test_transactions(transaction_id,authorization_id,kind,amount_minor)
+    SELECT transaction_id,authorization_id,kind,amount_minor FROM moved ON CONFLICT(transaction_id) DO NOTHING`,
+  [authorization,policy.card,policy.household,policy.space,policy.owner,policy.bucket]);
+}
+
 async function applyLifecycle(db:Database, rules:z.infer<typeof rule>[], event:unknown) {
   const envelope=testEvent.safeParse(event), parsed=lifecycle.safeParse(event);
   if(!envelope.success || !parsed.success) return;
@@ -53,13 +64,22 @@ async function applyLifecycle(db:Database, rules:z.infer<typeof rule>[], event:u
     const [review]=await db.query(`SELECT authorization_id FROM issuer_authorization_reviews
       WHERE authorization_id=$1 AND card_key=$2 AND household_id=$3 AND space_id=$4 AND user_id=$5 AND bucket_id=$6`,
     [id,policy.card,policy.household,policy.space,policy.owner,policy.bucket]);
-    if(!review) return;
     if(object.object==="issuing.transaction") {
       if(object.type==="capture" ? object.amount>=0 : object.amount<=0) return;
-      await db.query(`INSERT INTO issuer_test_transactions(transaction_id,authorization_id,kind,amount_minor)
-        VALUES($1,$2,$3,$4) ON CONFLICT(transaction_id) DO NOTHING`,[object.id,id,object.type,Math.abs(object.amount)]);
+      if(review) {
+        await db.query(`INSERT INTO issuer_test_transactions(transaction_id,authorization_id,kind,amount_minor)
+          VALUES($1,$2,$3,$4) ON CONFLICT(transaction_id) DO NOTHING`,[object.id,id,object.type,Math.abs(object.amount)]);
+      } else {
+        await db.query(`INSERT INTO issuer_test_unmatched_settlements(transaction_id,authorization_id,kind,amount_minor,
+          household_id,space_id,user_id,bucket_id,card_key,settled_at) SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$10
+          WHERE NOT EXISTS (SELECT 1 FROM issuer_test_transactions WHERE transaction_id=$1)
+            AND EXISTS (SELECT 1 FROM buckets WHERE id=$8 AND household_id=$5 AND space_id=$6)
+          ON CONFLICT(transaction_id) DO NOTHING`,[object.id,id,object.type,Math.abs(object.amount),policy.household,policy.space,
+          policy.owner,policy.bucket,policy.card,new Date(envelope.data.created*1000).toISOString()]);
+      }
       return;
     }
+    if(!review) return;
     await db.query(`INSERT INTO issuer_authorization_states(authorization_id,status,provider_approved,remaining_minor,event_time)
       VALUES($1,$2,$3,$4,$5) ON CONFLICT(authorization_id) DO UPDATE SET status=excluded.status,
       provider_approved=excluded.provider_approved,remaining_minor=excluded.remaining_minor,event_time=excluded.event_time
@@ -114,11 +134,15 @@ export function mountIssuingSandbox(app:Hono,db:Database,actor:(c:Context)=>Prom
           ELSE 0 END),0) AS held_minor FROM issuer_authorization_reviews r ${amounts}
         WHERE r.household_id=$1 AND r.space_id=$2 AND r.bucket_id=$3`,[policy.household,policy.space,policy.bucket,cutoff]);
       const amount=auth.pending_request.amount;
+      const [unmatched]=await db.query<{held_minor:number}>(`SELECT COALESCE(sum(amount_minor),0) AS held_minor
+        FROM issuer_test_unmatched_settlements WHERE household_id=$1 AND space_id=$2 AND bucket_id=$3 AND kind='capture'`,
+      [policy.household,policy.space,policy.bucket]);
       const within=Date.now()-start<1400;
-      const approved=within && amount<=policy.maxMinor && amount<=available-(holds?.held_minor ?? 0);
+      const approved=within && amount<=policy.maxMinor && amount<=available-Number(holds?.held_minor??0)-Number(unmatched.held_minor);
       if(!within) reason="Authorization deadline exceeded";
       await db.query(`INSERT INTO issuer_authorization_reviews(authorization_id,household_id,space_id,user_id,bucket_id,card_key,amount_minor,approved,reason,created_at)
         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,[auth.id,policy.household,policy.space,policy.owner,policy.bucket,policy.card,amount,approved,approved?"Envelope funds reserved in test mode":reason,nowIso()]);
+      await matchLateSettlements(db,policy,auth.id);
       return {approved};
     }));
   });
@@ -133,6 +157,8 @@ export function mountIssuingSandbox(app:Hono,db:Database,actor:(c:Context)=>Prom
       s.status AS network_status,s.provider_approved,COALESCE(t.captured,0) AS captured_minor,COALESCE(t.refunded,0) AS refunded_minor
       FROM issuer_authorization_reviews r ${amounts}
       WHERE r.household_id=$1 AND r.space_id=$2 AND r.user_id=$3 ORDER BY r.created_at DESC LIMIT 75`,[hid,state.spaceId,me.id]);
-    return c.json({cards:cards.map(({label,maxMinor})=>({label,maxMinor})),decisions});
+    const unmatched=await db.query(`SELECT transaction_id,authorization_id,kind,amount_minor,settled_at FROM issuer_test_unmatched_settlements
+      WHERE household_id=$1 AND space_id=$2 AND user_id=$3 ORDER BY settled_at DESC,transaction_id LIMIT 75`,[hid,state.spaceId,me.id]);
+    return c.json({cards:cards.map(({label,maxMinor})=>({label,maxMinor})),decisions,unmatched});
   });
 }
