@@ -90,7 +90,7 @@ function serviceCatalog() {
 
 function catalogFeeds() {
   const legacyUrl=process.env.BUDGETCENTS_SERVICE_CATALOG_URL,legacyKey=process.env.BUDGETCENTS_SERVICE_CATALOG_PUBLIC_KEY;
-  const schema=z.array(z.object({url:z.string().max(1500),publicKey:z.string().max(200)})).max(8);
+  const schema=z.array(z.object({url:z.string().min(1).max(1500),publicKey:z.string().min(1).max(200)})).max(8);
   let feeds:{url:string;publicKey:string}[]=[];
   try { feeds=schema.parse(JSON.parse(process.env.BUDGETCENTS_SERVICE_CATALOG_FEEDS??"[]")); }
   catch { /* A malformed feed list does not disable the existing source. */ }
@@ -125,7 +125,7 @@ function negotiationDesk() {
 export function mountServiceContacts(app: Hono, db: Database, actor: (c: Context) => Promise<Actor>, limit: (key: string, max: number) => void) {
   const feedCache=new Map<string,{refreshAt:number;pending:ReturnType<typeof partnerCatalog>}>();
   function remoteFeed(address:string,key:string) {
-    if(!serviceContactUrl(address)) return null;
+    if(!address || !serviceContactUrl(address)) return null;
     const url=new URL(address);
     if(url.port||url.search||url.hash||url.hostname.split(".").length<2||isIP(url.hostname)) return null;
     const config=JSON.stringify([address,key]);
@@ -141,11 +141,11 @@ export function mountServiceContacts(app: Hono, db: Database, actor: (c: Context
   }
   async function remoteCatalog() {
     const feeds=(await Promise.all(catalogFeeds().map(({url,publicKey})=>remoteFeed(url,publicKey))))
-      .filter((feed)=>feed&&feed.validThrough>Date.now());
+      .filter((feed)=>feed!==null).filter((feed)=>feed.validThrough>Date.now());
     if(!feeds.length) return null;
     const listings=new Map<string,z.infer<typeof catalogEntry>>();
     const ambiguous=new Set<string>();
-    for(const feed of feeds) for(const offer of feed!.offers) {
+    for(const feed of feeds) for(const offer of feed.offers) {
       const prior=listings.get(offer.id);
       if(prior&&JSON.stringify(prior)!==JSON.stringify(offer)) ambiguous.add(offer.id);
       else listings.set(offer.id,offer);

@@ -743,6 +743,21 @@ it("queues a delegated service request once, accepts one private response and re
   expect((await f.call(marketplace.path,owner)).data.history).toEqual(expect.arrayContaining([
     expect.objectContaining({id:checked.id,address_check:true,response:expect.objectContaining({addressVerified:true})}),
   ]));
+  const selected={...marketplace.payload,offers:[{...quote.quote,key:checked.id}],selectedOffer:checked.id};
+  const selectedCase=await f.call(f.base,owner,{id:marketplace.id,version:marketplace.version,title:"Switch with address check",payload:selected});
+  expect(selectedCase.status).toBe(200);
+  const afterRateWindow=Date.now()+61_000;
+  const timer=vi.spyOn(Date,"now").mockReturnValue(afterRateWindow);
+  const accepted=await f.call(marketplace.path,owner,{action:"accept-offer",opId:randomUUID(),version:selectedCase.data.version,requestId:checked.id,consent:true})
+    .finally(()=>timer.mockRestore());
+  expect(accepted.status).toBe(200);
+  const [activation]=await db.query<{id:string;body:string;to_email:string}>(`SELECT o.id,o.body,o.to_email FROM outbox o
+    JOIN service_contact_requests s ON s.mail_id=o.id WHERE s.id=$1`,[accepted.data.requestId]);
+  expect(activation.to_email).toBe("sales@isp.example.test");
+  expect(activation.body).not.toContain(address.street);
+  await db.query("UPDATE outbox SET transport_status='accepted' WHERE id=$1",[activation.id]);
+  const activationToken=activation.body.match(/service-reply#([a-zA-Z0-9_-]+)/)![1];
+  expect((await f.call("/api/public/service-reply","",{token:activationToken})).data).toMatchObject({acceptance:true,address});
 });
 
 it("keeps staffed negotiation assistance separate from a provider offer or acceptance",async()=>{
@@ -848,6 +863,18 @@ it("lists recently checked marketplace offers only in their configured ZIP and s
   expect(mail).toMatchObject({to_email:"quotes@partner.example.test",body:expect.not.stringContaining(address.street)});
   vi.stubEnv("BUDGETCENTS_SERVICE_CATALOG_URL","https://feeds.example.test/catalog-tampered");
   expect((await lookup("01234")).data).toMatchObject({catalogSource:"configured",offers:[{provider:entry.provider}]});
+  const otherId=randomUUID(),otherKey=generateKeyPairSync("ed25519");
+  const otherFeed=JSON.stringify({version:1,publishedAt:new Date().toISOString(),offers:[
+    {...entry,id:otherId,provider:"Second partner"}, {...entry,provider:"Conflicting listing"},
+  ]});
+  const otherSignature=signPayload(null,Buffer.from(otherFeed),otherKey.privateKey).toString("base64url");
+  vi.stubGlobal("fetch",vi.fn(async(input:URL,init:RequestInit)=>input.hostname==="other.example.test"
+    ? new Response(otherFeed,{headers:{"x-budgethq-catalog-signature":otherSignature}}):fetchCatalog(input,init)));
+  vi.stubEnv("BUDGETCENTS_SERVICE_CATALOG_FEEDS",JSON.stringify([
+    {url:"https://feeds.example.test/catalog",publicKey:key.publicKey.export({type:"spki",format:"der"}).toString("base64")},
+    {url:"https://other.example.test/catalog",publicKey:otherKey.publicKey.export({type:"spki",format:"der"}).toString("base64")},
+  ]));
+  expect((await lookup("01234")).data).toMatchObject({catalogSource:"partner",offers:[{key:otherId,provider:"Second partner"}]});
 });
 
 it("stores limited federal and Alabama preparation details privately and rejects a stale edit",async()=>{
