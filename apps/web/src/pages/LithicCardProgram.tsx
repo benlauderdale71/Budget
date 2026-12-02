@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { api } from "../api.js";
+import { isDeviceSuite } from "../device-suite.js";
 import { parseAmount } from "../format.js";
 import { scoped, useSession } from "../session.js";
 import { ErrorNote, Field, Money, Notice, useFormError, useLoad } from "../ui.js";
@@ -62,7 +63,7 @@ export function LithicCardProgram({ onCardIssued }:{onCardIssued:()=>void}) {
         setBalance(await api(path("/balance"),{cache:"no-store"}));
       })}>Check available card balance</button>
       {balance&&<p>Available <Money minor={balance.availableMinor} currency="USD"/> · Pending <Money minor={balance.pendingMinor} currency="USD"/></p>}
-      <div>
+      {isDeviceSuite()?<p>Open Card authorization review on budgethqpro.com in your browser to view the issuer-hosted card details.</p>:<div>
         <button type="button" className="btn-quiet" disabled={busy} onClick={()=>void run(async()=>{
           if(details) {setDetails(undefined);return;}
           const received=await api<Details>(path("/details"),{method:"POST"},{queue:false});
@@ -74,7 +75,7 @@ export function LithicCardProgram({ onCardIssued }:{onCardIssued:()=>void}) {
           return <div key={type}><p>{label}</p><iframe src={src.href} title={label} width={250} height={48}
             sandbox="allow-same-origin allow-scripts" referrerPolicy="origin"/></div>;
         })}</div>}
-      </div>
+      </div>}
       {data.canWrite&&!waiting&&<form onSubmit={(event)=>form.run(event,async()=>{
         const fields=new FormData(event.currentTarget),amountMinor=parseAmount(amount,"USD");
         await run(async()=>{
