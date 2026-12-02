@@ -1539,6 +1539,40 @@ CREATE TABLE IF NOT EXISTS lithic_card_activity (
   UNIQUE(mode,transaction_id)
 );
 CREATE INDEX IF NOT EXISTS lithic_envelope_activity ON lithic_card_activity(mode,household_id,space_id,bucket_id);
+CREATE TABLE IF NOT EXISTS lithic_envelope_cards (
+  mode text NOT NULL CHECK (mode IN ('sandbox','production')),
+  user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  household_id text NOT NULL REFERENCES households(id) ON DELETE CASCADE,
+  space_id text NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+  issuer_account text NOT NULL,
+  issue_token text NOT NULL UNIQUE,
+  card_token text,
+  bucket_id text NOT NULL,
+  max_minor integer NOT NULL,
+  terms_url text NOT NULL,
+  terms_revision text NOT NULL,
+  created_at text NOT NULL,
+  PRIMARY KEY(mode,user_id,household_id,space_id),
+  UNIQUE(mode,issuer_account),
+  UNIQUE(mode,card_token)
+);
+CREATE TABLE IF NOT EXISTS lithic_envelope_funding (
+  mode text NOT NULL,
+  token text NOT NULL,
+  user_id text NOT NULL,
+  household_id text NOT NULL,
+  space_id text NOT NULL,
+  financial_account text NOT NULL,
+  bank_account text NOT NULL,
+  amount_minor integer NOT NULL,
+  status text NOT NULL DEFAULT 'UNCONFIRMED',
+  created_at text NOT NULL,
+  submitted_at text,
+  issuer_updated_at text,
+  PRIMARY KEY(mode,token),
+  FOREIGN KEY(mode,user_id,household_id,space_id) REFERENCES lithic_envelope_cards(mode,user_id,household_id,space_id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS lithic_envelope_funding_scope ON lithic_envelope_funding(mode,user_id,household_id,space_id,created_at);
 CREATE TABLE IF NOT EXISTS encrypted_vault_access (
   user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   household_id text NOT NULL REFERENCES households(id) ON DELETE CASCADE,

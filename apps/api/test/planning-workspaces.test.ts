@@ -435,6 +435,117 @@ it("reserves approved Lithic purchases, matches settlements and ignores older ne
   expect((await auth(randomUUID(),1500)).data).toEqual({result:"APPROVED"});
 });
 
+it("issues and funds a managed envelope card once, verifies funds and protects issuer details",async()=>{
+  const f=await fixture(),issuerAccount=randomUUID(),financial=randomUUID(),bank=randomUUID(),card=randomUUID(),bucket=randomUUID();
+  const key=Buffer.alloc(32,71),owner=f.owner.token,base=`${f.root}/envelope-issuing`,program=`${base}/program`;
+  vi.stubEnv("BUDGETCENTS_LITHIC_MODE","sandbox");
+  vi.stubEnv("BUDGETCENTS_LITHIC_CARDS","");
+  for(const name of ["ASA_SECRET","EVENTS_SECRET"]) vi.stubEnv(`BUDGETCENTS_LITHIC_${name}`,`whsec_${key.toString("base64")}`);
+  vi.stubEnv("BUDGETCENTS_LITHIC_SANDBOX_CARD_KEY","fixture-program-key");
+  vi.stubEnv("BUDGETCENTS_LITHIC_SANDBOX_TERMS_URL","https://issuer.example.test/card-terms");
+  vi.stubEnv("BUDGETCENTS_LITHIC_SANDBOX_TERMS_REVISION","2026-12");
+  vi.stubEnv("BUDGETCENTS_PUBLIC_URL","https://budgethqpro.com");
+  vi.stubEnv("BUDGETCENTS_LITHIC_SANDBOX_ENROLLMENTS",JSON.stringify([{owner:f.owner.id,household:f.hid,space:f.spaceId,
+    account:issuerAccount,financial,bank,last4:"1234",maxPurchase:5000,maxLoad:20000}]));
+  await db.query(`INSERT INTO buckets(id,household_id,space_id,name,group_name,kind,flex_role,envelope_style,rollover,created_at)
+    VALUES($1,$2,$3,'Card groceries','Fixtures','expense','flexible','variable','none',$4)`,[bucket,f.hid,f.spaceId,new Date().toISOString()]);
+  await db.query("INSERT INTO assignments(id,household_id,space_id,bucket_id,period_key,amount_minor) VALUES($1,$2,$3,$4,$5,5000)",
+    [randomUUID(),f.hid,f.spaceId,bucket,f.today.slice(0,7)]);
+  const cardWrites:string[]=[],paymentWrites:string[]=[];
+  const payments=new Map<string,{amount:number;status:"PENDING"|"SETTLED"}>();
+  let dropCard=true,dropFunding=true,bankVerified=false;
+  const issuer=vi.fn(async(url:URL,init:RequestInit)=>{
+    expect(url.origin).toBe("https://sandbox.lithic.com");
+    const request=init.body?JSON.parse(String(init.body)):undefined;
+    const requestId=new Headers(init.headers).get("Idempotency-Key");
+    if(url.pathname==="/v1/financial_accounts") {
+      expect(url.searchParams.get("account_token")).toBe(issuerAccount);
+      return Response.json({data:[{token:financial,account_token:issuerAccount,type:"ISSUING",status:"OPEN",credit_configuration:null}]});
+    }
+    if(url.pathname==="/v1/cards") {
+      expect(init.method).toBe("POST");
+      expect(request).toMatchObject({account_token:issuerAccount,type:"VIRTUAL",state:"PAUSED",spend_limit:5000});
+      cardWrites.push(requestId!);
+      if(dropCard){dropCard=false;throw new Error("Lost issuance response");}
+      return Response.json({token:card,account_token:issuerAccount,type:"VIRTUAL",state:"PAUSED",pan:"private fixture PAN"});
+    }
+    if(url.pathname===`/v1/external_bank_accounts/${bank}`) return Response.json({token:bank,account_token:issuerAccount,last_four:"1234",
+      currency:"USD",state:"ENABLED",verification_state:bankVerified?"ENABLED":"PENDING"});
+    if(url.pathname==="/v1/payments") {
+      expect(request).toMatchObject({financial_account_token:financial,external_bank_account_token:bank,type:"COLLECTION",
+        method:"ACH_NEXT_DAY",method_attributes:{sec_code:"WEB"},amount:4500,token:requestId});
+      paymentWrites.push(requestId!);
+      payments.set(request.token,{amount:request.amount,status:"PENDING"});
+      if(dropFunding){dropFunding=false;throw new Error("Lost funding response");}
+    }
+    if(url.pathname.startsWith("/v1/payments/")) {
+      const token=url.pathname.split("/").at(-1)!;
+      const payment=payments.get(token);
+      if(!payment) return new Response(null,{status:404});
+      return Response.json({token,financial_account_token:financial,external_bank_account_token:bank,category:"ACH",
+        direction:"DEBIT",source:"CUSTOMER",method:"ACH_NEXT_DAY",currency:"USD",
+        pending_amount:payment.status==="PENDING"?payment.amount:0,settled_amount:payment.status==="SETTLED"?payment.amount:0,
+        status:payment.status,updated:payment.status==="SETTLED"?"2026-12-03T12:00:00Z":"2026-12-02T12:00:00Z"});
+    }
+    if(url.pathname===`/v1/financial_accounts/${financial}/balances`) return Response.json({data:[{
+      financial_account_token:financial,financial_account_type:"ISSUING",currency:"USD",available_amount:4500,pending_amount:0,
+    }]});
+    if(url.pathname===`/v1/cards/${card}/embed`) {
+      expect(request).toMatchObject({type:"CARD_EMBED",target_origin:"https://budgethqpro.com"});
+      return Response.json({session:"opaque-fixture-card-embed-session"});
+    }
+    throw new Error("Unexpected issuer request");
+  });
+  vi.stubGlobal("fetch",issuer);
+  expect((await f.call(program,f.helper.token)).status).toBe(404);
+  const offer=await f.call(program,owner);
+  expect(offer.data).toMatchObject({bankLast4:"1234",termsRevision:"2026-12",card:null});
+  expect(JSON.stringify(offer.data)).not.toContain(issuerAccount);
+  const issue={bucket,accepted:true,termsRevision:"2026-12"};
+  expect((await f.call(`${program}/issue`,owner,{...issue,accepted:false})).status).toBe(400);
+  expect((await f.call(`${program}/issue`,owner,issue)).status).toBe(502);
+  expect((await f.call(`${program}/issue`,owner,issue)).data).toEqual({issued:true});
+  expect((await f.call(`${program}/issue`,owner,issue)).data).toEqual({issued:true});
+  expect(cardWrites).toHaveLength(2);
+  expect(new Set(cardWrites).size).toBe(1);
+  const cards=await f.call(base,owner);
+  expect(cards.data).toMatchObject({program:true,cards:[{label:"Virtual envelope debit card",maxMinor:5000}]});
+  expect(JSON.stringify(cards.data)).not.toMatch(/private fixture PAN/);
+
+  async function authorize(amount:number) {
+    const body=JSON.stringify({event_type:"card_authorization.approval_request",token:randomUUID(),card:{token:card},
+      status:"AUTHORIZATION",cash_amount:0,amounts:{cardholder:{amount:-amount,currency:"USD"},hold:{amount:-amount,currency:"USD"}}});
+    const event=randomUUID(),time=String(Math.floor(Date.now()/1000));
+    const signature=createHmac("sha256",key).update(`${event}.${time}.${body}`).digest("base64");
+    return (await f.app.request("/api/webhooks/lithic-authorization",{method:"POST",body,headers:{
+      "webhook-id":event,"webhook-timestamp":time,"webhook-signature":`v1,${signature}`,
+    }})).json();
+  }
+  expect(await authorize(3500)).toEqual({result:"APPROVED"});
+  expect(await authorize(2000)).toEqual({result:"INSUFFICIENT_FUNDS"});
+  const funding={token:randomUUID(),amountMinor:4500,bankLast4:"1234",confirmed:true};
+  const saved=await f.call(`${program}/funding`,owner,funding);
+  expect(saved.data).toMatchObject({status:"UNCONFIRMED",canCancel:true});
+  const next=`${program}/funding/${funding.token}`;
+  expect((await f.call(`${next}/submit`,f.helper.token,{})).status).toBe(404);
+  expect((await f.call(`${next}/submit`,owner,{})).status).toBe(409);
+  expect(paymentWrites).toHaveLength(0);
+  bankVerified=true;
+  expect((await f.call(`${next}/submit`,owner,{})).status).toBe(502);
+  expect((await f.call(`${next}/cancel`,owner,{})).status).toBe(409);
+  expect((await f.call(`${next}/submit`,owner,{})).data).toMatchObject({status:"PENDING",canCancel:false});
+  expect(paymentWrites).toEqual([funding.token]);
+  payments.set(funding.token,{status:"SETTLED",amount:4500});
+  expect((await f.call(next,owner)).data).toMatchObject({status:"SETTLED"});
+  expect((await f.call(`${program}/balance`,owner)).data).toEqual({availableMinor:4500,pendingMinor:0});
+  const canceled={...funding,token:randomUUID()};
+  expect((await f.call(`${program}/funding`,owner,canceled)).status).toBe(201);
+  expect((await f.call(`${program}/funding/${canceled.token}/cancel`,owner,{})).data).toMatchObject({status:"CANCELED"});
+  const details=await f.request(`${program}/details`,owner,{});
+  expect(details.headers.get("cache-control")).toMatch(/no-store/);
+  expect(await details.json()).toMatchObject({session:"opaque-fixture-card-embed-session",origin:"https://sandbox.lithic.com"});
+});
+
 it("saves a private investment comparison and rejects duplicated dates and a foreign benchmark currency", async () => {
   const f = await fixture();
   const values = [

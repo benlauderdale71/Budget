@@ -2,6 +2,7 @@ import { useState } from "react";
 import { api } from "../api.js";
 import { scoped, useAccess, useSession } from "../session.js";
 import { ErrorNote, Field, Money, Notice, useFormError, useLoad } from "../ui.js";
+import { LithicCardProgram } from "./LithicCardProgram.js";
 
 type CardActivity = {
   id:string;status:string;amountMinor:number;settlementMinor:number;heldMinor:number;date:string;linked:boolean;
@@ -50,15 +51,16 @@ export function EnvelopeIssuing() {
   const s=useSession(),access=useAccess(),form=useFormError();
   const [refresh,setRefresh]=useState(0),[busy,setBusy]=useState(false);
   const path=scoped(s.householdId,"/envelope-issuing",s.spaceId);
-  const state=useLoad(()=>api<{mode:"sandbox"|"production"|null;cards:IssuedCard[];items:CardActivity[]}>(path,{cache:"no-store"}),[path,refresh]);
+  const state=useLoad(()=>api<{mode:"sandbox"|"production"|null;program:boolean;cards:IssuedCard[];items:CardActivity[]}>(path,{cache:"no-store"}),[path,refresh]);
   if(state.error) return <ErrorNote message={state.error}/>;
   if(!state.data) return null;
-  const {mode,cards,items}=state.data;
+  const {mode,cards,items,program}=state.data;
   return <section className="card">
     <h2>Envelope debit cards</h2>
     {!mode&&<Notice>No card program connection is configured.</Notice>}
     {mode==="sandbox"&&<Notice>Lithic sandbox card activity.</Notice>}
     {mode==="production"&&!cards.length&&<Notice>No issued card is assigned to this budget space.</Notice>}
+    {program&&<LithicCardProgram key={path} onCardIssued={()=>setRefresh((n)=>n+1)}/>}
     {cards.map(({handle,label,maxMinor,canManage})=><div key={handle} className="card">
       <p>{label} · purchase limit <Money currency="USD" minor={maxMinor}/></p>
       {canManage&&<CardControls path={scoped(s.householdId,`/envelope-issuing/cards/${handle}/state`,s.spaceId)} canWrite={access.canWrite}/>}

@@ -6,6 +6,8 @@ import { addDays } from "@budgetcents/domain";
 import { nowIso, sha256 } from "./crypto.js";
 import type { Database } from "./db.js";
 import { ApiError, assertWrite, canWrite, loadSpace, lockHousehold, type Actor } from "./finance.js";
+import { findLithicManagedCard, lithicEnrollment, lithicOrigin, managedBinding, mountLithicEnvelopeProgram,
+  scopedLithicManagedCard, type LithicMode } from "./lithic-envelope-program.js";
 
 const path = "/api/households/:hid/envelope-issuing";
 const integer = z.number().int().min(-1e9).max(1e9);
@@ -19,7 +21,7 @@ const activity = z.object({event_type:z.literal("card_transaction.updated"),toke
   updated:z.iso.datetime(),status:z.enum(["DECLINED","EXPIRED","PENDING","SETTLED","VOIDED"]),
   amounts:z.object({hold:usd,settlement:usd}) });
 type Binding = z.infer<typeof binding>;
-type CardMode = "sandbox" | "production";
+type CardMode = LithicMode;
 const issuerCard = z.object({
   token:z.string().uuid(),
   state:z.enum(["OPEN","PAUSED","CLOSED","PENDING_ACTIVATION","PENDING_FULFILLMENT"]),
@@ -33,7 +35,7 @@ function cardManagementKey(mode:CardMode) {
 }
 
 async function issuerCardState(mode:CardMode,key:string,token:string,state?:z.infer<typeof cardAction>["state"]) {
-  const origin=mode==="sandbox"?"https://sandbox.lithic.com":"https://api.lithic.com";
+  const origin=lithicOrigin(mode);
   let response:Response;
   try {
     response=await fetch(new URL(`/v1/cards/${token}`,origin),{
@@ -70,8 +72,8 @@ function config():{mode:CardMode;authorization:Buffer;events:Buffer;cards:Bindin
     events=secret(process.env.BUDGETCENTS_LITHIC_EVENTS_SECRET);
   if((mode!=="sandbox"&&mode!=="production") || !authorization || !events ||
     (mode==="production"&&process.env.BUDGETCENTS_LITHIC_CONSUMER_PROGRAM_APPROVED!=="true")) return null;
-  const cards=z.array(binding).min(1).max(1000).refine((rows)=>new Set(rows.map(({card})=>card)).size===rows.length);
-  try { return {mode,authorization,events,cards:cards.parse(JSON.parse(process.env.BUDGETCENTS_LITHIC_CARDS??"[]"))}; }
+  const cards=z.array(binding).max(1000).refine((rows)=>new Set(rows.map(({card})=>card)).size===rows.length);
+  try { return {mode,authorization,events,cards:cards.parse(JSON.parse(process.env.BUDGETCENTS_LITHIC_CARDS||"[]"))}; }
   catch { return null; }
 }
 
@@ -102,7 +104,10 @@ export function mountEnvelopeIssuing(app:Hono,db:Database,actor:(c:Context)=>Pro
     if(!cfg || !signed(c,raw,cfg.authorization)) throw new ApiError(401,"Invalid card authorization signature.");
     const parsed=request.safeParse(safeParse(raw));
     if(!parsed.success) return c.json(unavailable);
-    const auth=parsed.data, card=cfg.cards.find((row)=>row.card===auth.card.token);
+    const auth=parsed.data;
+    const managed=await findLithicManagedCard(db,cfg.mode,auth.card.token);
+    if(managed&&lithicEnrollment(cfg.mode,managed.user_id,managed.household_id,managed.space_id)?.account!==managed.issuer_account) return c.json(decline);
+    const card=managedBinding(managed)??cfg.cards.find((row)=>row.card===auth.card.token);
     const amount=Math.max(Math.abs(auth.amounts.cardholder.amount),Math.abs(auth.amounts.hold.amount));
     if(!card || amount===0 || amount>card.maxMinor) return c.json(decline);
     return c.json(await db.tx(async()=>{
@@ -138,7 +143,8 @@ export function mountEnvelopeIssuing(app:Hono,db:Database,actor:(c:Context)=>Pro
     if(!cfg || !signed(c,raw,cfg.events)) throw new ApiError(401,"Invalid card transaction signature.");
     const parsed=activity.safeParse(safeParse(raw));
     if(!parsed.success) throw new ApiError(400,"Unsupported card transaction payload.");
-    const event=parsed.data,card=cfg.cards.find((row)=>row.card===event.card_token);
+    const event=parsed.data;
+    const card=managedBinding(await findLithicManagedCard(db,cfg.mode,event.card_token))??cfg.cards.find((row)=>row.card===event.card_token);
     if(!card) return c.json({received:true});
     await db.tx(async()=>{
       await lockHousehold(db,card.household);
@@ -164,31 +170,38 @@ export function mountEnvelopeIssuing(app:Hono,db:Database,actor:(c:Context)=>Pro
     const state=await loadSpace(db,me,hid,c.req.query("spaceId"));
     return {me,hid,state};
   }
-  function assignedCards(cfg:NonNullable<ReturnType<typeof config>>,scope:Awaited<ReturnType<typeof access>>) {
-    return cfg.cards.filter((card)=>card.owner===scope.me.id&&card.household===scope.hid&&card.space===scope.state.spaceId);
+  async function assignedCards(cfg:NonNullable<ReturnType<typeof config>>,scope:Awaited<ReturnType<typeof access>>) {
+    const managed=managedBinding(await scopedLithicManagedCard(db,cfg.mode,scope));
+    const cards=cfg.cards.filter((card)=>card.owner===scope.me.id&&card.household===scope.hid&&card.space===scope.state.spaceId&&card.card!==managed?.card);
+    return managed?[managed,...cards]:cards;
   }
   async function cardAccess(c:Context) {
     const scope=await access(c),cfg=config();
     const handle=z.string().regex(/^[a-f0-9]{64}$/).parse(c.req.param("handle"));
     if(!cfg) throw new ApiError(404,"Card unavailable.");
-    const card=assignedCards(cfg,scope).find((row)=>cardHandle(cfg.mode,row)===handle);
+    const card=(await assignedCards(cfg,scope)).find((row)=>cardHandle(cfg.mode,row)===handle);
     if(!card) throw new ApiError(404,"Card unavailable.");
     const key=cardManagementKey(cfg.mode);
     if(!key) throw new ApiError(503,"Issuer card controls are unavailable.");
     return {...scope,mode:cfg.mode,card,key};
   }
+  mountLithicEnvelopeProgram(app,db,access,()=>{
+    const cfg=config(),key=cfg&&cardManagementKey(cfg.mode);
+    return cfg&&key?{mode:cfg.mode,key}:null;
+  },limit);
 
   app.get(path,async(c)=>{
     const scope=await access(c),{me,hid,state}=scope,cfg=config();
     const mode=cfg?.mode??"production";
     const canManage=Boolean(cfg&&cardManagementKey(mode));
-    const cards=cfg?assignedCards(cfg,scope).map((card)=>({
+    const cards=cfg?(await assignedCards(cfg,scope)).map((card)=>({
       handle:cardHandle(mode,card),label:card.label,maxMinor:card.maxMinor,canManage,
     })):[];
     const rows=await db.query<Review&{linked:boolean}>(`SELECT r.*,EXISTS(${matchedTransaction}) AS linked FROM lithic_card_activity r
       WHERE mode=$1 AND household_id=$2 AND space_id=$3 AND user_id=$4 ORDER BY created_at DESC LIMIT 75`,
       [mode,hid,state.spaceId,me.id]);
-    return c.json({mode:cfg?.mode??null,cards,items:rows.map((row)=>({
+    return c.json({mode:cfg?.mode??null,cards,program:canManage&&!!lithicEnrollment(mode,me.id,hid,state.spaceId),
+      items:rows.map((row)=>({
       id:row.token,status:row.status??(row.approved?"PENDING":"DECLINED"),amountMinor:Number(row.requested_minor),
       settlementMinor:Number(row.settlement_minor),heldMinor:Number(row.hold_minor),date:row.created_at.slice(0,10),linked:row.linked,
       matches:cfg?.mode==="production"&&row.status==="SETTLED"&&row.settlement_minor<0&&!row.linked?candidates(state,row):[],
@@ -204,6 +217,10 @@ export function mountEnvelopeIssuing(app:Hono,db:Database,actor:(c:Context)=>Pro
     const {me,state,mode,card,key}=await cardAccess(c);
     assertWrite(state.member);
     limit(`envelope-card-state:${me.id}`,12);
+    const managed=await findLithicManagedCard(db,mode,card.card);
+    if(input.state==="OPEN"&&managed&&lithicEnrollment(mode,me.id,card.household,card.space)?.account!==managed.issuer_account) {
+      throw new ApiError(409,"This issuer enrollment is unavailable.");
+    }
     const current=await issuerCardState(mode,key,card.card);
     if(current!=="OPEN"&&current!=="PAUSED") throw new ApiError(409,"Only active or paused cards can change state here.");
     if(current===input.state) return c.json({state:current});
