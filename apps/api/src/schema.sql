@@ -1483,6 +1483,14 @@ CREATE TABLE IF NOT EXISTS encrypted_ledger_copies (
   updated_at text NOT NULL,
   PRIMARY KEY(user_id,household_id,space_id)
 );
+CREATE TABLE IF NOT EXISTS encrypted_shared_ledgers (
+  household_id text NOT NULL REFERENCES households(id) ON DELETE CASCADE,
+  space_id text NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+  version integer NOT NULL,
+  envelope text,
+  updated_at text NOT NULL,
+  PRIMARY KEY(household_id,space_id)
+);
 CREATE TABLE IF NOT EXISTS credit_report_reviews (
   id text PRIMARY KEY,
   user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -1519,6 +1527,19 @@ CREATE TABLE IF NOT EXISTS credit_monitoring_events (
   created_at text NOT NULL,
   PRIMARY KEY(enrollment_id,event_id)
 );
+CREATE TABLE IF NOT EXISTS credit_monitoring_reports (
+  id text PRIMARY KEY,
+  user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  household_id text NOT NULL REFERENCES households(id) ON DELETE CASCADE,
+  space_id text NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+  enrollment_id text REFERENCES credit_monitoring_enrollments(id) ON DELETE CASCADE,
+  source text NOT NULL CHECK(source IN ('partner','manual')),
+  bureau text NOT NULL CHECK(bureau IN ('Equifax','Experian','TransUnion')),
+  report_date text NOT NULL,
+  sealed_details text NOT NULL,
+  created_at text NOT NULL
+);
+CREATE INDEX IF NOT EXISTS credit_monitoring_report_scope ON credit_monitoring_reports(user_id,household_id,space_id,report_date DESC);
 CREATE TABLE IF NOT EXISTS lithic_card_activity (
   mode text NOT NULL CHECK (mode IN ('sandbox','production')),
   token text NOT NULL,

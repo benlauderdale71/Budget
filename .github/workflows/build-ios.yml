@@ -22,6 +22,10 @@ jobs:
         run: |
           bash -n ios/package-signed.sh
           bash -n ios/upload-app-store.sh
+      - name: Verify Wallet CSV mapping
+        run: |
+          swiftc ios/BudgetHQ/WalletCSV.swift ios/tests/WalletCSVChecks.swift -o "$RUNNER_TEMP/wallet-csv-checks"
+          "$RUNNER_TEMP/wallet-csv-checks"
       - name: Generate the Xcode project
         id: generate
         working-directory: ios

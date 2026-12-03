@@ -4,10 +4,11 @@ import { todayISO } from "../format.js";
 import { privateLedgerEntries, type LedgerEntry, type PrivateLedger } from "../private-ledger.js";
 import { AmountField } from "./PlanningWorkspace.js";
 
-export function PrivateLedgerEditor({ ledger, busy, canEdit, update }: {
+export function PrivateLedgerEditor({ ledger, busy, canEdit, update, shared = false }: {
   ledger: PrivateLedger;
   busy: boolean;
   canEdit: boolean;
+  shared?: boolean;
   update: (id: string, entry: LedgerEntry | null) => Promise<boolean>;
 }) {
   const [draft, setDraft] = useState<LedgerEntry>();
@@ -25,7 +26,9 @@ export function PrivateLedgerEditor({ ledger, busy, canEdit, update }: {
       accountId: null, counterAccountId: null, type: "expense", bankStatus: "private" });
   }
   return <>
-    {canEdit && <button type="button" className="btn-secondary" disabled={busy || !!draft} onClick={start}>Add private transaction</button>}
+    {canEdit && <button type="button" className="btn-secondary" disabled={busy || !!draft} onClick={start}>
+      {shared ? "Add shared transaction" : "Add private transaction"}
+    </button>}
     {draft && <form onSubmit={async (event) => {
       event.preventDefault();
       if (amount) {
@@ -34,7 +37,7 @@ export function PrivateLedgerEditor({ ledger, busy, canEdit, update }: {
       }
     }}>
       <fieldset disabled={busy || !canEdit}>
-        <legend>Private transaction</legend>
+        <legend>{shared ? "Shared transaction" : "Private transaction"}</legend>
         <div className="workspace-grid">
           <Field label="Date"><input type="date" required value={draft.date} onChange={(event) => setDraft({ ...draft, date: event.target.value })}/></Field>
           <Field label="Payee"><input required maxLength={200} value={draft.payee} onChange={(event) => setDraft({ ...draft, payee: event.target.value })}/></Field>
@@ -43,14 +46,14 @@ export function PrivateLedgerEditor({ ledger, busy, canEdit, update }: {
             <Field label="Type"><select value={draft.type} onChange={(event) => setDraft({ ...draft, type: event.target.value })}>
               <option value="expense">Expense</option><option value="income">Income</option>
             </select></Field>
-            <Field label="Account"><select value={draft.accountId ?? ""} onChange={(event) => {
+            {ledger.accounts.length>0&&<Field label="Account"><select value={draft.accountId ?? ""} onChange={(event) => {
               const account = ordinal.get(event.target.value);
               if ((account?.currency ?? ledger.currency) !== draft.currency) setAmount(null);
               setDraft({ ...draft, accountId: account?.id ?? null, currency: account?.currency ?? ledger.currency });
             }}>
               <option value="">Unassigned</option>
               {ledger.accounts.map((account) => <option key={account.id} value={account.id}>{account.name} ({account.currency})</option>)}
-            </select></Field>
+            </select></Field>}
           </>}
         </div>
         <button type="submit" className="btn-secondary" disabled={!amount || !draft.payee.trim()}>Save encrypted edit</button>{" "}

@@ -6,8 +6,10 @@ import { useHouseholdPeople } from "../ownership.js";
 import { scoped, useAccess, useSession } from "../session.js";
 import { ErrorNote, Field, Notice, Page, useFormError, useLoad } from "../ui.js";
 import { AlabamaDirectivePreparation, AlabamaWagePreparation, FederalPreparation, type Preparation } from "./LegalPreparation.js";
-import { TennesseeDirectivePreparation, type TennesseeDirective } from "./TennesseeDirectivePreparation.js";
-import { AlabamaPowerPreparation, type AlabamaPower } from "./AlabamaPowerPreparation.js";
+import { TennesseeDirectivePreparation } from "./TennesseeDirectivePreparation.js";
+import { AlabamaPowerPreparation } from "./AlabamaPowerPreparation.js";
+import type { TennesseeDirective } from "../tennessee-directive-document.js";
+import type { AlabamaPower } from "../alabama-power-document.js";
 
 type Kind = "tax" | "estate";
 type Case = { id: string; title: string; kind: Kind; jurisdiction: string; taxYear: number | null; status: string; documentType: string; version: number; revision:number };
@@ -214,6 +216,13 @@ function DocumentCase({ path, id, encryption, updated, deleted }: { path: (suffi
     {(form.error || state.error) && <ErrorNote message={form.error || state.error || ""} />}
     {uploadNote && <Notice>{uploadNote}</Notice>}
     <Guidance item={item} />
+    {item.kind==="tax"&&<p><button type="button" className="btn-secondary" disabled={busy} onClick={()=>{
+      form.setError("");
+      setBusy(true);
+      void downloadFile(endpoint("/filing-packet"),`tax-${item.jurisdiction}-${item.taxYear}.zip`)
+        .catch((caught)=>form.setError(caught instanceof Error?caught.message:"Could not download the filing packet."))
+        .finally(()=>setBusy(false));
+    }}>Download tax preparer packet</button></p>}
     {item.kind==="tax"&&item.jurisdiction==="US"&&item.taxYear===2025&&<FederalPreparation key={`federal-${item.version}`}
       value={data.preparation?.form==="us-1040-w2-2025"?data.preparation:undefined}
       disabled={busy||!access.canWrite||!encryption||!["draft","prepared"].includes(item.status)}

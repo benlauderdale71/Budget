@@ -82,9 +82,23 @@ To activate a contracted bureau or reseller integration, set the provider encryp
 
 The app's integration accepts JSON with `enrollment`, a stable `eventId` and `type`. The partner sends `enrolled`, `closed`, `report` or `alert`. A report includes `bureau`, `date` and `metrics` with open accounts, hard inquiries, derogatory items, collections and balance cents. An alert includes the bureau, date and one of `new-account`, `hard-inquiry`, `collection`, `derogatory-change` or `report-change`. Sign the exact timestamp, period and JSON bytes with HMAC SHA-256. Send the Unix timestamp and hex digest in `X-BudgetHQ-Timestamp` and `X-BudgetHQ-Signature`. Retry with the same body and event ID and a fresh timestamp. This is Budget HQ Pro's partner contract. Verify provider support before configuring it.
 
+An enrollment that requests detailed report storage includes `report_details=requested`. The optional `details` field on a signed report accepts these fields.
+
+| Field | Value |
+| --- | --- |
+| `score` | `null` or `{value, model, minimum, maximum}` with whole numbers within the reported range |
+| `factors` | Up to 12 records with `code` and `description` |
+| `accounts` | Up to 150 records with `lender`, `type`, `status`, nullable ISO `openedOn`, nullable USD `balanceMinor` and `limitMinor` |
+| `inquiries` | Up to 150 records with `lender`, ISO `date` and `type` of `hard` or `soft` |
+| `refreshDays` | Provider refresh interval in days, or `null` |
+
+Send empty arrays when a list is unavailable. Omit account numbers, identity details and full report files. A user may disable further detailed report storage or delete details already saved. Set `BUDGETCENTS_CREDIT_PARTNER_REPORT_PORTAL` to the provider's optional sign-in page on the same HTTPS origin as enrollment, with no query string or fragment. The app shows this link to active enrollees.
+
 ## Tax and estate preparation
 
 The 2025 wage worksheets use the published federal Form 1040 and Alabama Form 40. They support eligible single and joint W-2 returns within the limits shown in the form. Approved electronic submission requires a filing provider. The Alabama advance directive creates a print-ready form for in-person signature. The case can store the signed revision and collect separate witness confirmations. [IRS filing software approval](https://www.irs.gov/e-file-providers/how-tax-preparation-software-is-approved-for-electronic-filing) · [Alabama Form 40 instructions](https://www.revenue.alabama.gov/wp-content/uploads/2026/01/25f40bk.pdf) · [Alabama advance directive](https://www.alabamapublichealth.gov/cancer/assets/advdirective.pdf)
+
+The tax preparer packet exports the latest worksheet, checklist and latest PDF for each document purpose from a private case. Alabama financial power-of-attorney and Tennessee advance-directive cases also offer printable documents for review alongside the linked official forms.
 
 Set server-only `RENTCAST_API_KEY` for U.S. residential address estimates and `MARKETCHECK_API_KEY` for U.S. VIN pricing. Verify each plan permits scheduled requests. Opt in on a single asset and enter the address or the VIN, market ZIP and odometer mileage. Scheduled results appear separately from saved estimates until reviewed. [RentCast](https://developers.rentcast.io/reference/value-estimate) · [MarketCheck](https://docs.marketcheck.com/docs/api/cars/market-insights/marketcheck-price)
 

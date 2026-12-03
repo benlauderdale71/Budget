@@ -11,6 +11,8 @@ import { queueDueCreditReviewReminders } from "../src/credit-reviews.js";
 import { alabamaWageLines, federalWageLines } from "../src/legal-preparation.js";
 import { editPrivateLedger, mergePrivateLedgerEdits, privateLedgerEntries, type LedgerEntry, type PrivateLedger } from "../../web/src/private-ledger.js";
 import { alabamaDirectiveDocument, type Directive } from "../../web/src/alabama-directive.js";
+import { alabamaPowerDocument, type AlabamaPower } from "../../web/src/alabama-power-document.js";
+import { tennesseeDirectiveDocument, type TennesseeDirective } from "../../web/src/tennessee-directive-document.js";
 
 let db: Database;
 let activeDatabase: Database | undefined;
@@ -109,6 +111,7 @@ it("requires scoped credit consent and accepts only authenticated, repeat-safe p
   vi.stubEnv("BUDGETCENTS_PROVIDER_KEY","aa".repeat(32));
   vi.stubEnv("BUDGETCENTS_CREDIT_PARTNER_WEBHOOK_SECRET",secret.toString("hex"));
   vi.stubEnv("BUDGETCENTS_CREDIT_PARTNER_ENROLLMENT_URL","https://credit.example.test/enroll");
+  vi.stubEnv("BUDGETCENTS_CREDIT_PARTNER_REPORT_PORTAL","https://credit.example.test/disclosures");
   vi.stubEnv("BUDGETCENTS_MAIL_ENABLED","true");
   vi.stubEnv("RESEND_API_KEY","fixture-mail-key");
   vi.stubEnv("RESEND_FROM","notices@example.test");
@@ -135,6 +138,36 @@ it("requires scoped credit consent and accepts only authenticated, repeat-safe p
   expect((await callback(report,Buffer.alloc(32,32))).status).toBe(401);
   expect((await callback(report)).status).toBe(409);
   expect((await callback({type:"enrolled",eventId:"enrolled"})).status).toBe(200);
+  const reports=path.replace("?","/reports?"),consent=path.replace("?","/report-consent?");
+  expect((await f.call(reports,f.helper.token)).data).toMatchObject({reports:[],portal:null});
+  expect((await f.call(reports,f.owner.token)).data.portal).toBe("https://credit.example.test/disclosures");
+  const details={score:{value:725,model:"Fixture Score 3",minimum:300,maximum:850},
+    factors:[{code:"X",description:"Recent payment history"}],accounts:[{lender:"Private issuer fixture",type:"revolving",status:"current",
+      openedOn:addDays(f.today,-90),balanceMinor:3200,limitMinor:10000}],
+    inquiries:[{lender:"Private inquiry fixture",date:f.today,type:"hard"}],refreshDays:30};
+  expect((await callback({...report,eventId:"no-consent",details})).status).toBe(200);
+  expect((await f.call(reports,f.owner.token)).data.reports).toEqual([]);
+  expect((await f.call(consent,f.owner.token,{allowed:true},"PUT")).data).toEqual({detailsConsent:true});
+  expect((await callback({...report,eventId:"invalid-bounds",details:{...details,score:{...details.score,value:900}}})).status).toBe(400);
+  const detailEvent={...report,eventId:"consented-report",details};
+  expect((await callback(detailEvent)).data.duplicate).toBe(false);
+  expect((await callback(detailEvent)).data.duplicate).toBe(true);
+  const [listed]=(await f.call(reports,f.owner.token)).data.reports;
+  expect(listed).toMatchObject({source:"partner",score:details.score,accounts:1,inquiries:1,factors:1,refreshDays:30});
+  const one=reports.replace("?",`/${listed.id}?`);
+  expect((await f.call(one,f.owner.token)).data).toMatchObject(details);
+  expect((await f.call(one,f.helper.token)).status).toBe(404);
+  expect(JSON.stringify(await db.query("SELECT sealed_details FROM credit_monitoring_reports"))).not.toMatch(/Private issuer fixture|Recent payment history/);
+  expect((await f.call(consent,f.owner.token,{allowed:false},"PUT")).data).toEqual({detailsConsent:false});
+  expect((await callback({...detailEvent,eventId:"revoked-consent",date:addDays(f.today,-1),
+    details:{...details,inquiries:[]}})).status).toBe(200);
+  const manual=await f.call(reports.replace("?","/manual?"),f.owner.token,{bureau:"Experian",date:f.today,score:details.score,confirmed:true});
+  expect(manual.status).toBe(201);
+  expect((await f.call(reports,f.owner.token)).data.reports).toMatchObject([
+    {source:"manual",id:manual.data.id},{source:"partner",id:listed.id},
+  ]);
+  expect((await f.call(one,f.helper.token,undefined,"DELETE")).status).toBe(404);
+  expect((await f.call(one,f.owner.token,undefined,"DELETE")).status).toBe(200);
   expect((await f.call(preferences,f.helper.token,{emailAlerts:true},"PUT")).status).toBe(409);
   expect((await f.call(preferences,f.owner.token,{emailAlerts:true},"PUT")).data).toEqual({emailAlerts:true});
   expect((await callback(report)).data.duplicate).toBe(false);
@@ -150,6 +183,7 @@ it("requires scoped credit consent and accepts only authenticated, repeat-safe p
   expect((await f.call(`${f.root}/credit-reviews`,f.owner.token)).data.reports[0].metrics).toEqual(report.metrics);
   expect(JSON.stringify(await db.query("SELECT sealed_snapshot FROM credit_report_reviews"))).not.toContain("321000");
   expect((await f.call(path,f.owner.token,undefined,"DELETE")).status).toBe(200);
+  expect((await f.call(reports,f.owner.token)).data.portal).toBeNull();
   expect((await callback({...report,eventId:"report-2"})).status).toBe(409);
 });
 
@@ -232,6 +266,35 @@ it("pairs cloud vault sessions, denies revoked access and replaces lost approval
   expect((await f.call(vault,third)).data.envelope).toEqual(envelope);
   expect((await f.call(devices,owner,reset)).status).toBe(403);
   expect(JSON.stringify(await db.query("SELECT * FROM encrypted_vault_access"))).not.toContain(reset.newResetCode);
+});
+
+it("shares encrypted register ciphertext only with approved household members and protects writes",async()=>{
+  const f=await fixture(),owner=f.owner.token,reader=f.helper.token,editor=f.other.token;
+  const devices=`${f.root}/encrypted-vault/devices?spaceId=${f.spaceId}`;
+  const shared=`${f.root}/encrypted-vault/shared-ledger?spaceId=${f.spaceId}`;
+  const personal=`${f.root}/encrypted-vault/ledger?spaceId=${f.spaceId}`;
+  await db.query("UPDATE memberships SET role='editor' WHERE household_id=$1 AND user_id=$2",[f.hid,f.other.id]);
+  expect((await f.call(shared,owner)).status).toBe(403);
+  for(const [token,letter] of [[owner,"o"],[reader,"r"],[editor,"e"]]) {
+    expect((await f.call(devices,token,{action:"enable",label:"Browser",resetCode:letter.repeat(43)})).status).toBe(200);
+    expect((await f.call(devices,token)).data.sharedRegister).toBe(true);
+  }
+  const envelope={format:2,owner:f.hid,space:f.spaceId,iv:"A".repeat(16),ciphertext:"A".repeat(50)};
+  expect((await f.call(shared,editor,{version:0,envelope},"PUT")).status).toBe(403);
+  expect((await f.call(shared,owner,{version:0,envelope:{...envelope,owner:f.owner.id}},"PUT")).status).toBe(400);
+  expect((await f.call(shared,owner,{version:0,envelope},"PUT")).data).toEqual({version:1});
+  expect((await f.call(shared,reader)).data.envelope).toEqual(envelope);
+  expect((await f.call(personal,reader)).data.envelope).toBeNull();
+  const edited={...envelope,ciphertext:"B".repeat(50)};
+  expect((await f.call(shared,reader,{version:1,envelope:edited},"PUT")).status).toBe(403);
+  expect((await f.call(shared,editor,{version:1,envelope:edited,rotate:true},"PUT")).status).toBe(403);
+  expect((await f.call(shared,editor,{version:1,envelope:null},"PUT")).status).toBe(403);
+  expect((await f.call(shared,editor,{version:1,envelope:edited},"PUT")).data).toEqual({version:2});
+  expect((await f.call(shared,owner,{version:1,envelope},"PUT")).status).toBe(409);
+  expect((await f.call(shared,owner)).data.envelope).toEqual(edited);
+  await db.query("DELETE FROM memberships WHERE household_id=$1 AND user_id=$2",[f.hid,f.helper.id]);
+  expect((await f.call(shared,reader)).status).toBe(404);
+  expect((await f.call(shared,owner,{version:2,envelope,rotate:true},"PUT")).data).toEqual({version:3});
 });
 
 it("sends an enrolled sandbox bank payment only after authorization and tracks the same provider transfer", async () => {
@@ -1054,6 +1117,20 @@ it("stores limited federal and Alabama preparation details privately and rejects
     payers:[{payer:"Private Brokerage",kind:"dividend",minor:500_000}]};
   expect((await f.call(`${federal}/preparation`,owner,{version:3,draft:{...payerReturn,qualifiedDividendsMinor:500_001}},"PUT")).status).toBe(400);
   expect((await f.call(`${federal}/preparation`,owner,{version:3,draft:payerReturn},"PUT")).status).toBe(200);
+  const data=Buffer.from("%PDF-1.4\nPrivate draft for the preparer\n%%EOF\n");
+  expect((await f.call(`${federal}/revisions`,owner,{version:4,purpose:"draft",filename:"draft.pdf",data:data.toString("base64")})).status).toBe(201);
+  const packet=await f.request(`${federal}/filing-packet`,owner);
+  expect(packet.status).toBe(200);
+  expect(packet.headers.get("content-type")).toBe("application/zip");
+  expect(packet.headers.get("cache-control")).toBe("no-store");
+  expect(packet.headers.get("content-disposition")).toBe('attachment; filename="tax-US-2025.zip"');
+  const zip=Buffer.from(await packet.arrayBuffer());
+  expect(zip.readUInt32LE(0)).toBe(0x04034b50);
+  expect(zip.toString()).toContain("documents/draft-1.pdf");
+  expect(zip.toString()).toContain("Private Brokerage");
+  expect(zip.includes(data)).toBe(true);
+  expect((await f.request(`${federal}/filing-packet`,f.helper.token)).status).toBe(404);
+  expect((await f.request(`${directive}/filing-packet`,owner)).status).toBe(404);
   expect((await f.call(federal,owner)).data.preparation).toMatchObject({
     payers:payerReturn.payers,dividendsMinor:500_000,lines:{taxable:53250,tax:6290,scheduleB:true,qualifiedDividends:5000},
   });
@@ -1099,6 +1176,26 @@ it("stores limited federal and Alabama preparation details privately and rejects
   expect((await f.call(poaPath,owner)).data.preparation).toEqual(power);
   expect((await f.call(poaPath,f.helper.token)).status).toBe(404);
   expect(JSON.stringify(await db.query("SELECT sealed_preparation FROM legal_document_cases"))).not.toMatch(/Private test declarant|Private Tennessee declarant|wagesMinor|Private Brokerage|Private Principal/);
+});
+
+it("renders estate signing choices with escaped user input and blocks incomplete signing copies",()=>{
+  const person={name:"A <script>",address:"20 Test & Main",phone:"111-1111"};
+  const power:AlabamaPower={form:"al-financial-poa",principal:person,agent:{...person,name:"Agent"},
+    successor:null,secondSuccessor:null,conservator:null,guardian:null,general:["banks"],specific:[],instructions:"<img>"};
+  const signingCopy=alabamaPowerDocument(power);
+  expect(signingCopy).toContain("A &lt;script&gt;");
+  expect(signingCopy).toContain("Initials");
+  expect(signingCopy).toContain("Notarial acknowledgment");
+  expect(signingCopy).not.toContain("<img>");
+  expect(()=>alabamaPowerDocument({...power,agent:{...power.agent,address:""}})).toThrow();
+  const directive:TennesseeDirective={form:"tn-advance-directive",declarant:"A & B",agent:null,alternate:null,agentAuthority:"undecided",
+    care:{unconscious:"no",confused:"no",dependent:"yes",endStage:"no",resuscitation:"yes",lifeSupport:"no",newConditions:"yes",nutrition:"no"},
+    additionalDirections:"<Review>",donation:""};
+  const directiveCopy=tennesseeDirectiveDocument(directive);
+  expect(directiveCopy).toContain("A &amp; B");
+  expect(directiveCopy).toContain("&lt;Review&gt;");
+  expect(directiveCopy).toContain("Two adult witnesses");
+  expect(()=>tennesseeDirectiveDocument({...directive,care:{...directive.care,nutrition:"undecided"}})).toThrow();
 });
 
 it("lets an eligible nonmember confirm a signed revision using a one-use witness code",async()=>{

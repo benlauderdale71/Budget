@@ -8,6 +8,7 @@ import type { Database } from "./db.js";
 import { ApiError, assertWrite, loadSpace, lockHousehold, requireMember, type Actor } from "./finance.js";
 import { openProviderSecret, sealProviderSecret } from "./providers/secrets.js";
 import { preparation, preparationDetails, taxInvestmentAmounts } from "./legal-preparation.js";
+import { evidenceZip } from "./evidence-zip.js";
 
 const base = "/api/households/:hid/legal-documents";
 const witnessInbox = "/api/households/:hid/estate-witnesses";
@@ -218,6 +219,40 @@ export function mountLegalDocumentCases(app: Hono, db: Database, actor: (c: Cont
       ORDER BY r.requested_at DESC LIMIT 60`,[row.id]):[];
     const draft=row.sealed_preparation?preparationDetails(preparation.parse(JSON.parse(openProviderSecret(row.sealed_preparation,preparationContext(row))))):null;
     return c.json({ case: summary(row), documents, history, checklist:current, witnesses, preparation:draft });
+  });
+  app.get(`${base}/:id/filing-packet`,async(c)=>{
+    const {row,me}=await read(c);
+    if(row.kind!=="tax") throw new ApiError(404,"Tax filing case unavailable.");
+    limit(`legal-filing-packet:${me.id}`,12);
+    const draft=row.sealed_preparation
+      ? preparationDetails(preparation.parse(JSON.parse(openProviderSecret(row.sealed_preparation,preparationContext(row)))))
+      : null;
+    const readiness=row.sealed_checklist
+      ? checklist.parse(JSON.parse(openProviderSecret(row.sealed_checklist,checklistContext(row))))
+      : null;
+    const documents=await db.query<{revision:number;purpose:string;filename:string;sha256:string;encrypted_payload:string}>(`
+      SELECT DISTINCT ON (purpose) revision,purpose,filename,sha256,encrypted_payload
+      FROM legal_document_revisions WHERE case_id=$1 AND revision<=$2
+      ORDER BY purpose,revision DESC`,[row.id,row.revision]);
+    const files=documents.map((document)=>({
+      name:`documents/${document.purpose}-${document.revision}.pdf`,
+      bytes:Buffer.from(openProviderSecret(document.encrypted_payload,aad(row,document.revision)),"base64"),
+    }));
+    const manifest={
+      title:row.title,authority:row.jurisdiction,taxYear:row.tax_year,status:row.status,version:row.version,
+      readiness,worksheet:draft,
+      documents:documents.map(({revision,purpose,filename,sha256},index)=>({revision,purpose,filename,sha256,path:files[index].name})),
+    };
+    const packet=evidenceZip([
+      {name:"Read-me.txt",bytes:Buffer.from(
+        "Budget HQ Pro filing packet\n\nThis ZIP contains a preparation worksheet when available and the latest saved PDF for each document purpose. Review with your tax preparer. Use your authorized filing service to sign and transmit your return and save the acknowledgment. Keep this packet private.\n")},
+      {name:"Case-summary.json",bytes:Buffer.from(JSON.stringify(manifest,null,2))},
+      ...files,
+    ]);
+    return c.body(new Uint8Array(packet),200,{
+      "Content-Type":"application/zip","Content-Disposition":`attachment; filename="tax-${row.jurisdiction}-${row.tax_year}.zip"`,
+      "Cache-Control":"no-store",
+    });
   });
   app.put(`${base}/:id/preparation`,bodyLimit({maxSize:65536}),async(c)=>{
     const input=z.object({version,draft:preparation.nullable()}).parse(await c.req.json());

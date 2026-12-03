@@ -2,11 +2,13 @@ import { useEffect, useState } from "react";
 import { api } from "../api.js";
 import { scoped, useSession } from "../session.js";
 import { ErrorNote, Notice, useFormError, useLoad } from "../ui.js";
+import { CreditReportHistory } from "./CreditReportHistory.js";
 
 const descriptions={ "new-account":"New account", "hard-inquiry":"Hard inquiry", collection:"Collection", "derogatory-change":"Derogatory item", "report-change":"Report change" };
 type Monitoring={
   available:boolean;mailAvailable:boolean;status:"closed"|"pending"|"active";enrolledAt:string|null;emailAlerts:boolean;
   pending:{id:string;expiresAt:string}|null;
+  detailsConsent:boolean;
   alerts:{event_id:string;enrollment_id:string;bureau:string;event_date:string;alert:keyof typeof descriptions}[];
 };
 type EnrollmentLink={id:string;url:string;expiresAt:string};
@@ -14,7 +16,8 @@ type EnrollmentLink={id:string;url:string;expiresAt:string};
 export function CreditMonitoring({refreshReviews}:{refreshReviews:()=>void}) {
   const s=useSession(),form=useFormError();
   const [busy,setBusy]=useState(false),[refresh,setRefresh]=useState(0),[link,setLink]=useState<EnrollmentLink>();
-  const path=scoped(s.householdId,"/credit-reviews/monitoring",s.spaceId);
+  const endpoint=(suffix="")=>scoped(s.householdId,`/credit-reviews/monitoring${suffix}`,s.spaceId);
+  const path=endpoint();
   const state=useLoad(()=>api<Monitoring>(path,{cache:"no-store"}),[path,refresh]);
   const data=state.data;
   const update=()=>{setRefresh((n)=>n+1);refreshReviews();};
@@ -33,6 +36,15 @@ export function CreditMonitoring({refreshReviews}:{refreshReviews:()=>void}) {
     {form.error&&<ErrorNote message={form.error}/>}
     {data&&<>
       {data.status==="active"&&<Notice>Monitoring is active since {data.enrolledAt?.slice(0,10)}.</Notice>}
+      {data.status==="active"&&<form key={String(data.detailsConsent)} onSubmit={(event)=>form.run(event,async()=>{
+        const allowed=new FormData(event.currentTarget).get("reportDetails")==="on";
+        setBusy(true);
+        try {await api(endpoint("/report-consent"),{method:"PUT",body:JSON.stringify({allowed})},{queue:false});update();}
+        finally {setBusy(false);}
+      })}>
+        <p><label><input name="reportDetails" type="checkbox" defaultChecked={data.detailsConsent} disabled={busy}/> Save future partner credit scores, score factors, and reported accounts and inquiries to this workspace.</label></p>
+        <button type="submit" className="btn-quiet" disabled={busy}>Save credit report preference</button>
+      </form>}
       {data.status==="active"&&<form key={String(data.emailAlerts)} onSubmit={(event)=>form.run(event,async()=>{
         const emailAlerts=new FormData(event.currentTarget).get("email")==="on";
         setBusy(true);
@@ -54,12 +66,13 @@ export function CreditMonitoring({refreshReviews}:{refreshReviews:()=>void}) {
         setBusy(true);
         try {
           const enrollment=await api<EnrollmentLink>(path,{method:"POST",body:JSON.stringify({
-            consent:fields.get("consent")==="on",emailAlerts:fields.get("email")==="on",
+            consent:fields.get("consent")==="on",emailAlerts:fields.get("email")==="on",reportDetails:fields.get("reportDetails")==="on",
           })},{queue:false});
           setLink(enrollment);update();
         } finally {setBusy(false);}
       })}>
-        <p><label><input type="checkbox" name="consent" required/> I authorize the monitoring provider to send my report summaries and credit alerts to this Budget HQ Pro account.</label></p>
+        <p><label><input type="checkbox" name="consent" required/> I authorize the monitoring provider to send report summaries and credit alerts to this Budget HQ Pro account.</label></p>
+        <p><label><input type="checkbox" name="reportDetails"/> Save credit scores, score factors, and reported accounts and inquiries when the provider sends them.</label></p>
         {data.mailAvailable&&<p><label><input type="checkbox" name="email"/> Email me a private reminder when an alert arrives.</label></p>}
         <button className="btn-secondary" disabled={busy}>{data.status==="pending"?"Create a new enrollment link":"Start enrollment"}</button>
       </form>}
@@ -77,5 +90,6 @@ export function CreditMonitoring({refreshReviews}:{refreshReviews:()=>void}) {
         <strong>{descriptions[item.alert]}</strong><span>{item.bureau} · {item.event_date}</span>
       </li>)}</ul>
     </>}
+    <CreditReportHistory key={path} path={endpoint} refresh={refresh}/>
   </section>;
 }

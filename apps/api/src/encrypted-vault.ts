@@ -4,7 +4,7 @@ import { z } from "zod";
 import { timingSafeEqual } from "node:crypto";
 import { nowIso, sha256 } from "./crypto.js";
 import type { Database } from "./db.js";
-import { ApiError, loadSpace, lockHousehold, requireMember, type Actor, type Loaded } from "./finance.js";
+import { ApiError, assertWrite, loadSpace, lockHousehold, requireMember, type Actor, type Loaded } from "./finance.js";
 
 const deviceKey=z.string().regex(/^[A-Za-z0-9_-]{43}$/);
 const label=z.string().trim().min(1).max(50);
@@ -65,16 +65,17 @@ export function mountEncryptedVault(app: Hono, db: Database, actor: (c: Context)
     [...key,sessionId,label,at,grant?at:null]);
   }
   app.get(`${route}/devices`,async(c)=>{
-    const {key,me}=await scope(c);
+    const {key,me,loaded,hid}=await scope(c);
     if(me.privacyMode) throw new ApiError(403,"Show private records before managing vault devices.");
+    const sharedRegister=await isHouseholdSpace([hid,loaded.spaceId]);
     const sessionId=await activeSession(c,me.id);
-    if(!await protection(key)) return c.json({protected:false,current:"unrestricted",devices:[]});
+    if(!await protection(key)) return c.json({protected:false,current:"unrestricted",devices:[],sharedRegister});
     const own=await currentDevice(key,sessionId);
-    if(!approved(own)) return c.json({protected:true,current:own?.revoked_at?"revoked":own?"pending":"unregistered",devices:[]});
+    if(!approved(own)) return c.json({protected:true,current:own?.revoked_at?"revoked":own?"pending":"unregistered",devices:[],sharedRegister});
     const devices=await db.query<Device>(`SELECT d.session_id,d.label,d.requested_at,d.approved_at,d.revoked_at FROM encrypted_vault_devices d
       JOIN sessions s ON s.id=d.session_id AND s.user_id=d.user_id AND s.revoked_at IS NULL AND s.expires_at>$4
       WHERE d.user_id=$1 AND d.household_id=$2 AND d.space_id=$3 AND d.revoked_at IS NULL ORDER BY d.requested_at DESC`,[...key,nowIso()]);
-    return c.json({protected:true,current:"approved",devices:devices.map((row)=>({id:row.session_id,label:row.label,
+    return c.json({protected:true,current:"approved",sharedRegister,devices:devices.map((row)=>({id:row.session_id,label:row.label,
       current:row.session_id===sessionId,approved:!!row.approved_at,requestedAt:row.requested_at}))});
   });
   app.post(`${route}/devices`,bodyLimit({maxSize:2048}),async(c)=>{
@@ -150,6 +151,42 @@ export function mountEncryptedVault(app: Hono, db: Database, actor: (c: Context)
     const {loaded}=await authorizeCloud(c,true);
     return ledgerSource(loaded);
   })));
+  const sharedRoute=`${route}/shared-ledger`;
+  const sharedVersion=z.number().int().min(0).max(2147483646);
+  const sharedEnvelope=envelope.extend({format:z.literal(2)});
+  async function isHouseholdSpace(ids:string[]) {
+    const [space]=await db.query("SELECT id FROM spaces WHERE household_id=$1 AND id=$2 AND kind='household'",ids);
+    return Boolean(space);
+  }
+  async function sharedState(c:Context) {
+    const {key,loaded}=await authorizeCloud(c,true);
+    const ids=key.slice(1);
+    if(!await isHouseholdSpace(ids)) throw new ApiError(404,"Shared encrypted ledgers are available in household spaces.");
+    const [row]=await db.query<{version:number;envelope:string|null;updated_at:string}>(`SELECT version,envelope,updated_at
+      FROM encrypted_shared_ledgers WHERE household_id=$1 AND space_id=$2`,ids);
+    return {ids,member:loaded.member,row};
+  }
+  app.get(sharedRoute,async(c)=>c.json(await db.tx(async()=>{
+    const {row}=await sharedState(c);
+    return {version:row?.version??0,envelope:row?.envelope?JSON.parse(row.envelope):null,updatedAt:row?.updated_at??null};
+  })));
+  app.put(sharedRoute,bodyLimit({maxSize:920000}),async(c)=>{
+    const input=z.object({version:sharedVersion,envelope:sharedEnvelope.nullable(),rotate:z.boolean().default(false)}).strict().parse(await c.req.json());
+    return c.json(await db.tx(async()=>{
+      const {ids,row,member}=await sharedState(c);
+      assertWrite(member);
+      if((!row?.envelope||!input.envelope||input.rotate)&&member.role!=="owner") throw new ApiError(403,"The household owner manages the shared ledger and its key.");
+      if(input.envelope&&(input.envelope.owner!==ids[0]||input.envelope.space!==ids[1])) {
+        throw new ApiError(400,"The encrypted ledger belongs to a different household or space.");
+      }
+      if((row?.version??0)!==input.version) throw new ApiError(409,"The encrypted ledger changed. Sync again to review edits.");
+      const [stored]=await db.query<{version:number}>(`INSERT INTO encrypted_shared_ledgers(household_id,space_id,version,envelope,updated_at)
+        VALUES($1,$2,$3,$4,$5) ON CONFLICT(household_id,space_id) DO UPDATE SET version=EXCLUDED.version,
+        envelope=EXCLUDED.envelope,updated_at=EXCLUDED.updated_at RETURNING version`,
+        [...ids,input.version+1,input.envelope?JSON.stringify(input.envelope):null,nowIso()]);
+      return stored;
+    }));
+  });
   for (const [path,table,ledger] of [[route,"encrypted_workspace_vaults",false],[ledgerRoute,"encrypted_ledger_copies",true]] as const) {
     const payload=ledger?envelope.extend({format:z.literal(2)}):envelope;
     app.get(path,async(c)=>c.json(await db.tx(async()=>{

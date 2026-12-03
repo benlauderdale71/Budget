@@ -1,12 +1,12 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { api } from "../api.js";
-import { scoped, useSession } from "../session.js";
+import { scoped, useAccess, useSession } from "../session.js";
 import { createVaultKey, openVault, sealVault, type VaultEnvelope } from "../vault-crypto.js";
 import { ErrorNote, Field, Notice, Page, useFormError, useLoad } from "../ui.js";
-import { EncryptedLedger } from "./EncryptedLedger.js";
+import { EncryptedLedger, sharedLedgerLocation } from "./EncryptedLedger.js";
 
 type Snapshot = { version: number; envelope: VaultEnvelope | null };
-type Devices = { protected:boolean;current:"unrestricted"|"approved"|"unregistered"|"pending"|"revoked";
+type Devices = { protected:boolean;current:"unrestricted"|"approved"|"unregistered"|"pending"|"revoked";sharedRegister:boolean;
   devices:{id:string;label:string;current:boolean;approved:boolean;requestedAt:string}[] };
 
 export function EncryptedVault() {
@@ -18,6 +18,11 @@ export function EncryptedVault() {
 
 function Vault({owner,space}: {owner:string;space:string}) {
   const s = useSession(), location = "budget-vault:"+owner+":"+space;
+  const access=useAccess();
+  const [hasLocalRegister]=useState(()=>{
+    try {return Boolean(localStorage.getItem(sharedLedgerLocation(owner,s.householdId,space)));}
+    catch {return false;}
+  });
   const [local,setLocal] = useState<Snapshot>(() => {
     try { return JSON.parse(localStorage.getItem(location) ?? "null") ?? {version:0,envelope:null}; }
     catch { return {version:0,envelope:null}; }
@@ -36,6 +41,8 @@ function Vault({owner,space}: {owner:string;space:string}) {
   const devicesUrl=scoped(s.householdId,"/encrypted-vault/devices",space);
   const [deviceTick,refreshDevices]=useState(0);
   const policy=useLoad(()=>s.offline ? Promise.resolve(undefined):api<Devices>(devicesUrl,{cache:"no-store"}),[devicesUrl,s.offline,deviceTick]);
+  const [sharedRegister,setSharedRegister]=useState(false);
+  useEffect(()=>{if(policy.data) setSharedRegister(policy.data.sharedRegister);},[policy.data]);
   const cloud=policy.data?.current==="approved"||policy.data?.current==="unrestricted";
   function persist(next:Snapshot) {
     localStorage.setItem(location,JSON.stringify(next));
@@ -119,6 +126,10 @@ function Vault({owner,space}: {owner:string;space:string}) {
   </section>
     <EncryptedLedger owner={owner} space={space} path={scoped(s.householdId,"/encrypted-vault/ledger",space)}
       sourcePath={scoped(s.householdId,"/encrypted-vault/ledger/source",space)} approved={policy.data?.current==="approved"} offline={s.offline}/>
+    {(sharedRegister||(s.offline&&hasLocalRegister))&&<EncryptedLedger
+      owner={s.householdId} space={space} path={scoped(s.householdId,"/encrypted-vault/shared-ledger",space)}
+      approved={policy.data?.current==="approved"} offline={s.offline}
+      shared={{viewer:owner,currency:s.currency,canWrite:access.canWrite,canManage:access.role==="owner"}}/>}
   </>;
 }
 

@@ -1,38 +1,8 @@
 import { downloadBlob } from "../api.js";
+import { authorityLabels, qualityOfLife, tennesseeDirectiveDocument, treatments, type Agent, type CareKey, type TennesseeDirective } from "../tennessee-directive-document.js";
 import { ErrorNote, Field, useFormError } from "../ui.js";
 
 const officialForm = "https://www.tn.gov/content/dam/tn/health/documents/Advance_Directive_for_Health_Care.pdf";
-const qualityOfLife = [
-  ["unconscious", "Permanent unconsciousness"],
-  ["confused", "Permanent confusion"],
-  ["dependent", "Dependence in all activities of daily living"],
-  ["endStage", "End-stage illness"],
-] as const;
-const treatments = [
-  ["resuscitation", "CPR"],
-  ["lifeSupport", "Life support or other artificial support"],
-  ["newConditions", "Treatment of new conditions"],
-  ["nutrition", "Tube feeding or IV fluids"],
-] as const;
-const authorityLabels = {
-  undecided: "Undecided",
-  "when-incapacitated": "Only when I cannot make health care decisions",
-  "any-time": "May also act while I have capacity",
-} as const;
-type Choice = "yes" | "no" | "undecided";
-type CareKey = (typeof qualityOfLife | typeof treatments)[number][0];
-type Agent = { name: string; relationship: string; phones: string; address: string };
-export type TennesseeDirective = {
-  form: "tn-advance-directive";
-  declarant: string;
-  agent: Agent | null;
-  alternate: Agent | null;
-  agentAuthority: keyof typeof authorityLabels;
-  care: Record<CareKey, Choice>;
-  additionalDirections: string;
-  donation: string;
-};
-
 function AgentFields({ label, prefix, value }: { label: string; prefix: string; value?: Agent | null }) {
   return <fieldset>
     <legend>{label}</legend>
@@ -117,6 +87,11 @@ export function TennesseeDirectivePreparation({ value, disabled, save }: {
       </fieldset>
     </form>
     {value && <p><button type="button" className="btn-secondary" onClick={() => downloadWorksheet(value)}>Download worksheet</button></p>}
+    {value && <p><button type="button" className="btn-secondary" onClick={()=>{
+      form.setError("");
+      try {downloadBlob(new Blob([tennesseeDirectiveDocument(value)],{type:"text/html;charset=utf-8"}),"tennessee-advance-directive.html");}
+      catch(error){form.setError(error instanceof Error?error.message:"Could not prepare the signing copy.");}
+    }}>Download print-ready directive</button> Review it with the official form before signing.</p>}
     <p><a href={officialForm} target="_blank" rel="noreferrer">Tennessee’s official advance directive form and signing instructions</a></p>
   </section>;
 }

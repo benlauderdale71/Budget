@@ -20,6 +20,12 @@ struct BudgetHQApp: App {
                             Text("Choose").tag("")
                             ForEach(model.households) { Text($0.name).tag($0.id) }
                         }
+                        if model.spaces.count > 1 {
+                            Picker("Budget space", selection: $model.space) {
+                                Text("Default budget space").tag("")
+                                ForEach(model.spaces) { Text($0.name).tag($0.id) }
+                            }
+                        }
                         if let dashboard = model.dashboard {
                             Section("Overview") {
                                 LabeledContent("Accounts", value: dashboard.accounts.count.formatted())
@@ -35,7 +41,7 @@ struct BudgetHQApp: App {
                             }
                         }
                         Section("Tools") {
-                            NavigationLink("Apple Wallet") { WalletReview().environmentObject(model).id(model.household) }
+                            NavigationLink("Apple Wallet") { WalletReview().environmentObject(model).id(model.dashboardSelection) }
                             Link("Open the full web app", destination: AppModel.origin)
                             Toggle("Hide private details", isOn: $model.privacy)
                             Button("Sign out", role: .destructive) { Task { await model.signOut() } }
@@ -47,7 +53,7 @@ struct BudgetHQApp: App {
                 }
                 .navigationTitle("Budget HQ Pro")
                 .task { if model.signedIn { await model.refreshHouseholds() } }
-                .task(id: model.household) { await model.refreshDashboard() }
+                .task(id: model.dashboardSelection) { await model.refreshDashboard() }
                 .refreshable { await model.refreshDashboard() }
                 .onChange(of: phase) { _, current in
                     if current == .active {
@@ -71,6 +77,7 @@ struct Dashboard: Decodable {
         let archived: Bool
     }
     let spaceId: String
+    let spaces: [Home]
     let accounts: [Account]
     let recent: [Activity]
     let reviewCount: Int
@@ -145,11 +152,23 @@ final class AppModel: NSObject, ObservableObject, ASWebAuthenticationPresentatio
     @Published var household = "" {
         didSet {
             if oldValue != household {
+                spaces = []
+                space = ""
                 dashboard = nil
                 updateWidget()
             }
         }
     }
+    @Published var space = "" {
+        didSet {
+            if oldValue != space {
+                dashboard = nil
+                updateWidget()
+            }
+        }
+    }
+    @Published private(set) var spaces: [Home] = []
+    var dashboardSelection: [String] { [household, space] }
     @Published var privacy = true
     @Published private(set) var households: [Home] = []
     @Published private(set) var dashboard: Dashboard?
@@ -214,17 +233,20 @@ final class AppModel: NSObject, ObservableObject, ASWebAuthenticationPresentatio
     }
     func refreshDashboard() async {
         guard let active = token, let home = UUID(uuidString:household) else { dashboard = nil; updateWidget(); return }
-        let selected = household
+        let selected = dashboardSelection
+        let query = space.isEmpty ? [] : [URLQueryItem(name: "spaceId", value: space)]
         let requestId = UUID()
         dashboardRequest = requestId
         do {
-            let response: Dashboard = try await request("api/households/\(home.uuidString.lowercased())/dashboard", token:active)
-            guard token == active && household == selected && dashboardRequest == requestId && !Task.isCancelled else { return }
+            let response: Dashboard = try await request("api/households/\(home.uuidString.lowercased())/dashboard",
+                                                        token:active, query:query)
+            guard token == active && dashboardSelection == selected && dashboardRequest == requestId && !Task.isCancelled else { return }
             error = nil
+            spaces = response.spaces
             dashboard = response
             updateWidget()
         } catch {
-            if token == active && household == selected && dashboardRequest == requestId && !Task.isCancelled { report(error) }
+            if token == active && dashboardSelection == selected && dashboardRequest == requestId && !Task.isCancelled { report(error) }
         }
     }
     func updateWidget() {
@@ -270,8 +292,16 @@ final class AppModel: NSObject, ObservableObject, ASWebAuthenticationPresentatio
         if (failure as? AppError) == .expired { clear() }
         error = failure.localizedDescription
     }
-    private func request<T: Decodable>(_ path: String, json: (any Encodable)? = nil, token: String? = nil) async throws -> T {
-        var request = URLRequest(url:Self.origin.appendingPathComponent(path))
+    private func request<T: Decodable>(_ path: String, json: (any Encodable)? = nil, token: String? = nil,
+                                       query: [URLQueryItem] = []) async throws -> T {
+        var url = Self.origin.appendingPathComponent(path)
+        if !query.isEmpty {
+            guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { throw AppError.invalid }
+            components.queryItems = query
+            guard let target = components.url else { throw AppError.invalid }
+            url = target
+        }
+        var request = URLRequest(url:url)
         request.timeoutInterval = 20
         request.setValue("application/json",forHTTPHeaderField:"Accept")
         if let token { request.setValue("Bearer \(token)",forHTTPHeaderField:"Authorization") }

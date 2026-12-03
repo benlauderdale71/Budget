@@ -1,32 +1,8 @@
 import { downloadBlob } from "../api.js";
+import { alabamaPowerDocument, general, roles, specific, type AlabamaPower } from "../alabama-power-document.js";
 import { ErrorNote, Field, useFormError } from "../ui.js";
 
 const statutoryForm = "https://alison.legislature.state.al.us/code-of-alabama?section=26-1A-301";
-const general = {
-  "real-estate": "Real estate", "personal-property": "Tangible personal property", "stocks-bonds": "Stocks and bonds",
-  commodities: "Commodities and options", banks: "Banks and other financial institutions", business: "Operating a business",
-  insurance: "Insurance and annuities", estates: "Estates, trusts and beneficial interests", claims: "Claims and litigation",
-  maintenance: "Personal and family expenses", benefits: "Government or service benefits", retirement: "Retirement plans",
-  taxes: "Taxes", gifts: "Gifts within statutory limits",
-} as const;
-const specific = {
-  trust: "Create, change, or end a living trust", "large-gifts": "Give gifts above statutory limits",
-  survivorship: "Create or change survivorship rights", beneficiaries: "Create or change a beneficiary designation",
-  delegate: "Delegate authority to someone else", "waive-survivor": "Waive survivor annuity or retirement benefits",
-  fiduciary: "Exercise delegable fiduciary powers",
-} as const;
-type Person = { name: string; address: string; phone: string };
-type Role = "principal" | "agent" | "successor" | "secondSuccessor" | "conservator" | "guardian";
-export type AlabamaPower = {
-  form: "al-financial-poa"; principal: Person; agent: Person;
-  successor: Person | null; secondSuccessor: Person | null; conservator: Person | null; guardian: Person | null;
-  general: (keyof typeof general)[]; specific: (keyof typeof specific)[]; instructions: string;
-};
-const roles: [Role, string][] = [
-  ["principal", "Principal"], ["agent", "Primary agent"], ["successor", "Successor agent"],
-  ["secondSuccessor", "Second successor agent"], ["conservator", "Estate conservator or guardian nominee"], ["guardian", "Personal guardian nominee"],
-];
-
 export function AlabamaPowerPreparation({ value, disabled, save }: {
   value?: AlabamaPower; disabled: boolean; save: (draft: object) => Promise<void>;
 }) {
@@ -81,6 +57,11 @@ export function AlabamaPowerPreparation({ value, disabled, save }: {
       ];
       downloadBlob(new Blob([lines.join("\r\n")], { type: "text/plain;charset=utf-8" }), "alabama-financial-power-of-attorney-worksheet.txt");
     }}>Download preparation worksheet</button></p>}
+    {value && <p><button type="button" className="btn-secondary" onClick={()=>{
+      form.setError("");
+      try {downloadBlob(new Blob([alabamaPowerDocument(value)],{type:"text/html;charset=utf-8"}),"alabama-financial-power-of-attorney.html");}
+      catch(error){form.setError(error instanceof Error?error.message:"Could not prepare the signing copy.");}
+    }}>Download print-ready power of attorney</button> Review it with the statutory form before signing.</p>}
     <p><a href={statutoryForm} target="_blank" rel="noreferrer">Open the Alabama statutory form</a></p>
   </section>;
 }

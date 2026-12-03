@@ -194,7 +194,8 @@ private struct FinanceWallet: View {
             guard try await store.authorizationStatus() == .authorized else { clear(); return }
             guard loadID == request, selected == selection else { return }
             let file = FileManager.default.temporaryDirectory.appendingPathComponent("budget-wallet-\(UUID().uuidString).csv")
-            try Data(csv(spreadsheet: true).utf8).write(to:file,options:[.atomic,.completeFileProtection])
+            let text = try csv(spreadsheet: true)
+            try Data(text.utf8).write(to:file,options:[.atomic,.completeFileProtection])
             export = file
         } catch { self.error = "Could not prepare the Wallet CSV." }
     }
@@ -208,7 +209,8 @@ private struct FinanceWallet: View {
             guard try await store.authorizationStatus() == .authorized else { clear(); return }
             guard loadID == request, model.household == home, model.dashboard?.spaceId == space,
                   destination == account, selected == selection else { return }
-            let review = try await model.previewWallet(csv(spreadsheet: false), accountId: account, householdId: home, spaceId: space)
+            let text = try csv(spreadsheet: false)
+            let review = try await model.previewWallet(text, accountId: account, householdId: home, spaceId: space)
             guard loadID == request, model.household == home, model.dashboard?.spaceId == space,
                   destination == account, selected == selection else { return }
             preview = review
@@ -255,25 +257,21 @@ private struct FinanceWallet: View {
         return formatter.string(from: NSDecimalNumber(decimal: amount))
     }
 
-    private func csv(spreadsheet: Bool) -> String {
-        let formatter = DateFormatter()
-        formatter.calendar = Calendar(identifier: .gregorian)
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = "yyyy-MM-dd"
-        var lines = ["Date,Payee,Debit,Credit,Currency,Transaction ID"]
+    private func csv(spreadsheet: Bool) throws -> String {
+        var rows: [WalletCSV.Row] = []
         for row in activity where selection.contains(row.id) {
             guard let date = row.postedDate else { continue }
-            let value = NSDecimalNumber(decimal: abs(row.transactionAmount.amount)).stringValue
-            let credit = row.creditDebitIndicator == .credit
-            let label = row.merchantName ?? row.transactionDescription
-            let cells = [formatter.string(from: date), label, credit ? "" : value, credit ? value : "",
-                         row.transactionAmount.currencyCode, "applewallet:" + row.id.uuidString.lowercased()]
-            lines.append(cells.map { input in
-                let safe = spreadsheet && input.first.map { "=+-@\t\r".contains($0) } == true ? "'" + input : input
-                return "\"" + safe.replacingOccurrences(of: "\"", with: "\"\"") + "\""
-            }.joined(separator: ","))
+            let direction: WalletCSV.Row.Direction
+            switch row.creditDebitIndicator {
+            case .debit: direction = .debit
+            case .credit: direction = .credit
+            @unknown default: throw WalletCSVError.unknownDirection
+            }
+            rows.append(.init(id: row.id, posted: date, payee: row.merchantName ?? row.transactionDescription,
+                              amount: row.transactionAmount.amount, currency: row.transactionAmount.currencyCode,
+                              direction: direction))
         }
-        return lines.joined(separator: "\n")
+        return WalletCSV.encode(rows, spreadsheet: spreadsheet)
     }
 
     @MainActor private func validatePermission() async {
@@ -289,6 +287,13 @@ private struct FinanceWallet: View {
     private func discardExport() {
         if let export { try? FileManager.default.removeItem(at:export) }
         export = nil
+    }
+}
+
+private enum WalletCSVError: LocalizedError {
+    case unknownDirection
+    var errorDescription: String? {
+        "A selected Wallet transaction has an unsupported debit or credit type."
     }
 }
 #endif

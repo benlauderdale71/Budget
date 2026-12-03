@@ -8,6 +8,7 @@ import type { Database } from "./db.js";
 import { ApiError, loadSpace, lockHousehold, type Actor } from "./finance.js";
 import { mailConfigured, queueAccountMail } from "./providers/mail.js";
 import { sealProviderSecret } from "./providers/secrets.js";
+import { creditFile, creditReportScope, manualCreditScore, readCreditReport, saveCreditReport, type ReportRow } from "./credit-report-history.js";
 
 export const creditBureau = z.enum(["Equifax", "Experian", "TransUnion"]);
 export const creditMetrics = z.object({
@@ -28,12 +29,13 @@ const eventEnvelope = { eventId: z.string().regex(/^[A-Za-z0-9._:-]{1,120}$/), e
 const eventSchema = z.discriminatedUnion("type", [
   z.object({ ...eventEnvelope, type: z.literal("enrolled") }).strict(),
   z.object({ ...eventEnvelope, type: z.literal("closed") }).strict(),
-  z.object({ ...eventEnvelope, type: z.literal("report"), bureau: creditBureau, date, metrics: creditMetrics }).strict(),
+  z.object({ ...eventEnvelope, type: z.literal("report"), bureau: creditBureau, date, metrics: creditMetrics, details:creditFile.optional() }).strict(),
   z.object({ ...eventEnvelope, type: z.literal("alert"), bureau: creditBureau, date, alert }).strict(),
 ]);
 type Enrollment = {
   id: string; user_id: string; household_id: string; space_id: string; status: "pending" | "active" | "closed";
   enrolled_at: string | null; expires_at: string; email_alerts: boolean;
+  details_consent_at:string|null;
 };
 
 function settings() {
@@ -65,7 +67,7 @@ export function mountCreditMonitoring(app: Hono, db: Database, actor: (c: Contex
 
   app.get(base, async (c) => {
     const scoped = await scope(c);
-    const [enrollment] = await db.query<Enrollment>(`SELECT id,status,enrolled_at,expires_at,email_alerts FROM credit_monitoring_enrollments
+    const [enrollment] = await db.query<Enrollment>(`SELECT id,status,enrolled_at,expires_at,email_alerts,details_consent_at FROM credit_monitoring_enrollments
       WHERE ${owner} ORDER BY created_at DESC,id DESC LIMIT 1`, scoped.key);
     const alerts = await db.query(`SELECT a.event_id,a.enrollment_id,a.bureau,a.event_date,a.alert FROM credit_monitoring_events a
       JOIN credit_monitoring_enrollments e ON e.id=a.enrollment_id WHERE e.user_id=$1 AND e.household_id=$2 AND e.space_id=$3
@@ -74,13 +76,14 @@ export function mountCreditMonitoring(app: Hono, db: Database, actor: (c: Contex
     const status=pending?"pending":enrollment?.status==="active"?"active":"closed";
     return c.json({ available: Boolean(settings()), mailAvailable: mailConfigured(), enrolledAt: enrollment?.enrolled_at ?? null,
       status,pending:pending?{id:pending.id,expiresAt:pending.expires_at}:null,
-      emailAlerts:enrollment?.status==="active"&&enrollment.email_alerts,alerts });
+      emailAlerts:enrollment?.status==="active"&&enrollment.email_alerts,
+      detailsConsent:enrollment?.status==="active"&&!!enrollment.details_consent_at,alerts });
   });
 
   app.post(base, bodyLimit({ maxSize:1024 }), async (c) => {
     const scoped = await scope(c), config = settings();
     if (!config) throw new ApiError(503, "Credit monitoring partner enrollment is unavailable.");
-    const input = z.object({ consent:z.literal(true), emailAlerts:z.boolean() }).parse(await c.req.json());
+    const input = z.object({ consent:z.literal(true), emailAlerts:z.boolean(),reportDetails:z.boolean().default(false) }).parse(await c.req.json());
     limit(`credit-monitoring-enroll:${scoped.me.id}`, 8);
     const challenge = randomBytes(32).toString("base64url");
     const at = nowIso();
@@ -93,11 +96,12 @@ export function mountCreditMonitoring(app: Hono, db: Database, actor: (c: Contex
       const [active] = await db.query(`SELECT 1 FROM credit_monitoring_enrollments WHERE ${owner} AND status='active'`, scoped.key);
       if (active) throw new ApiError(409, "Credit monitoring is already active here.");
       await db.query(`UPDATE credit_monitoring_enrollments SET status='closed' WHERE ${owner} AND status='pending'`, scoped.key);
-      await db.query(`INSERT INTO credit_monitoring_enrollments(id,user_id,household_id,space_id,challenge_hash,status,created_at,expires_at,email_alerts)
-        VALUES($1,$2,$3,$4,$5,'pending',$6,$7,$8)`,[enrollmentId,...scoped.key,sha256(challenge),at,
-        expiresAt,input.emailAlerts&&mailConfigured()]);
+      await db.query(`INSERT INTO credit_monitoring_enrollments(id,user_id,household_id,space_id,challenge_hash,status,created_at,expires_at,email_alerts,details_consent_at)
+        VALUES($1,$2,$3,$4,$5,'pending',$6,$7,$8,$9)`,[enrollmentId,...scoped.key,sha256(challenge),at,
+        expiresAt,input.emailAlerts&&mailConfigured(),input.reportDetails?at:null]);
     });
     config.url.searchParams.set("enrollment", challenge);
+    if(input.reportDetails) config.url.searchParams.set("report_details","requested");
     return c.json({ url:config.url.toString(),id:enrollmentId,expiresAt },201);
   });
 
@@ -133,8 +137,60 @@ export function mountCreditMonitoring(app: Hono, db: Database, actor: (c: Contex
     });
     return c.json({emailAlerts});
   });
+  app.put(`${base}/report-consent`,bodyLimit({maxSize:256}),async(c)=>{
+    const scoped=await scope(c),{allowed}=z.object({allowed:z.boolean()}).strict().parse(await c.req.json());
+    limit(`credit-monitoring-report-consent:${scoped.me.id}`,20);
+    const [updated]=await db.tx(async()=>{
+      await lockHousehold(db,scoped.hid);
+      await loadSpace(db,scoped.me,scoped.hid,scoped.spaceId);
+      return db.query(`UPDATE credit_monitoring_enrollments SET details_consent_at=$4 WHERE ${owner} AND status='active' RETURNING id`,
+        [...scoped.key,allowed?nowIso():null]);
+    });
+    if(!updated) throw new ApiError(409,"Credit monitoring is not active for this enrollment.");
+    return c.json({detailsConsent:allowed});
+  });
+  app.get(`${base}/reports`,async(c)=>{
+    const scoped=await scope(c);
+    const rows=await db.query<ReportRow>(`SELECT * FROM credit_monitoring_reports WHERE ${creditReportScope}
+       ORDER BY report_date DESC,created_at DESC,id DESC LIMIT 120`,scoped.key);
+    const summaries=rows.map((row)=>{
+      const {accounts,inquiries,factors,...summary}=readCreditReport(scoped.key,row);
+      return {...summary,accounts:accounts.length,inquiries:inquiries.length,factors:factors.length};
+    });
+    const config=settings();
+    let portal:string|null=null;
+    if(config) {
+      const [enrolled]=await db.query(`SELECT 1 FROM credit_monitoring_enrollments WHERE ${owner} AND status='active'`,scoped.key);
+      try {
+        const target=new URL(process.env.BUDGETCENTS_CREDIT_PARTNER_REPORT_PORTAL??"");
+        if(enrolled&&target.origin===config.url.origin&&!target.username&&!target.password&&!target.search&&!target.hash) portal=target.href;
+      } catch { /* This partner has no configured report portal. */ }
+    }
+    return c.json({reports:summaries,portal,configured:/^[a-f0-9]{64}$/i.test(process.env.BUDGETCENTS_PROVIDER_KEY??"")});
+  });
+  app.post(`${base}/reports/manual`,bodyLimit({maxSize:2048}),async(c)=>{
+    const scoped=await scope(c),input=manualCreditScore.parse(await c.req.json());
+    limit(`credit-monitoring-manual:${scoped.me.id}`,20);
+    const reportId=await saveCreditReport(db,scoped.key,input.bureau,input.date,
+      {score:input.score,factors:[],accounts:[],inquiries:[],refreshDays:null},null);
+    return c.json({id:reportId},201);
+  });
+  app.get(`${base}/reports/:id`,async(c)=>{
+    const scoped=await scope(c),reportId=z.string().uuid().parse(c.req.param("id"));
+    const [record]=await db.query<ReportRow>(`SELECT * FROM credit_monitoring_reports WHERE ${creditReportScope} AND id=$4`,
+      [...scoped.key,reportId]);
+    if(!record) throw new ApiError(404,"Credit report unavailable.");
+    return c.json(readCreditReport(scoped.key,record));
+  });
+  app.delete(`${base}/reports/:id`,async(c)=>{
+    const scoped=await scope(c),reportId=z.string().uuid().parse(c.req.param("id"));
+    limit(`credit-monitoring-delete:${scoped.me.id}`,20);
+    const [record]=await db.query(`DELETE FROM credit_monitoring_reports WHERE ${creditReportScope} AND id=$4 RETURNING id`,[...scoped.key,reportId]);
+    if(!record) throw new ApiError(404,"Credit report unavailable.");
+    return c.json({deleted:true});
+  });
 
-  app.post(eventPath, bodyLimit({ maxSize:8192 }), async (c) => {
+  app.post(eventPath, bodyLimit({ maxSize:131072 }), async (c) => {
     const config = settings(), raw = await c.req.text(), at = nowIso();
     c.header("Cache-Control","no-store");
     if (!config) throw new ApiError(503, "Credit monitoring is unavailable.");
@@ -180,6 +236,7 @@ export function mountCreditMonitoring(app: Hono, db: Database, actor: (c: Contex
         const encrypted=sealProviderSecret(JSON.stringify(event.metrics),creditReviewAad(scope,row));
         await db.query(`INSERT INTO credit_report_reviews(id,user_id,household_id,space_id,bureau,report_date,sealed_snapshot,created_at)
           VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT DO NOTHING`,[row.id,...scope,row.bureau,row.report_date,encrypted,at]);
+        if(event.details&&enrollment.details_consent_at) await saveCreditReport(db,scope,event.bureau,event.date,event.details,enrollment.id);
       }
       const mailId=event.type==="alert"&&enrollment.email_alerts&&mailConfigured()
         ? await queueAccountMail(db,enrollment.user_id,enrollment.email,"Budget HQ Pro review update",
