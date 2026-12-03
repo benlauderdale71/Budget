@@ -20,7 +20,7 @@ type Detail = { case: Case; documents: Revision[]; history: { version: number; s
   checklist:{dueOn:string|null;completed:string[];revision:number}|null;witnesses:(WitnessRequest & {witness_name:string;withdrawn_at:string|null})[];
   preparation:Preparation|TennesseeDirective|AlabamaPower|null };
 const states = "AL AK AZ AR CA CO CT DE DC FL GA HI ID IL IN IA KS KY LA ME MD MA MI MN MS MO MT NE NV NH NJ NM NY NC ND OH OK OR PA RI SC SD TN TX UT VT VA WA WV WI WY".split(" ");
-const terms: Record<string, string> = { draft: "Draft", prepared: "Ready to file", submitted: "Submitted outside Budget HQ", accepted: "Acceptance recorded",
+const terms: Record<string, string> = { draft: "Draft", prepared: "Ready to file", submitted: "Submission recorded", accepted: "Acceptance recorded",
   rejected: "Rejection recorded", executed: "Signed copy recorded", superseded: "Superseded", revoked: "Revocation recorded",
   signed: "Signed copy", "submitted-return": "Submitted return", acknowledgment: "Filing acknowledgment" };
 const next: Record<string, string[]> = { draft: ["prepared"], prepared: ["submitted"], submitted: ["accepted", "rejected"], rejected: ["submitted"] };
@@ -199,6 +199,53 @@ function Guidance({ item }: { item: Case }) {
   </div>;
 }
 
+function FilingPartner({url,item,canWrite,hasWorksheet,refresh}:{
+  url:string;item:Case;canWrite:boolean;hasWorksheet:boolean;refresh:()=>void;
+}) {
+  const [tick,reload]=useState(0),[busy,setBusy]=useState(false);
+  const [link,setLink]=useState<{url:string;expiresAt:string}>();
+  const form=useFormError();
+  const state=useLoad(()=>api<{configured:boolean;attempt:{status:string;provider_ref:string|null;expires_at:string}|null}>(url,
+    {cache:"no-store"}),[url,tick,item.version]);
+  const data=state.data;
+  if(!data?.configured&&!data?.attempt&&!state.error) return null;
+  const attempt=data?.attempt;
+  return <section className="card">
+    <h3>File through the connected provider</h3>
+    <p>Complete your return, identity checks and signatures in the provider's secure portal. The provider sends filing status and the acknowledgment back to this case.</p>
+    {(form.error||state.error)&&<ErrorNote message={form.error||state.error||""}/>}
+    {attempt&&<p role="status">{attempt.status==="pending"?"Waiting for the provider to open the handoff":
+      attempt.status==="claimed"?"The provider is preparing this filing":"Submitted. Waiting for the authority's acknowledgment."}</p>}
+    {attempt?.provider_ref&&<p>Provider reference {attempt.provider_ref}</p>}
+    {link&&attempt?.status==="pending"&&<p><a href={link.url} target="_blank" rel="noreferrer">Open the filing provider portal</a>
+      {" "}Expires {new Date(link.expiresAt).toLocaleString()}.</p>}
+    {attempt?.status==="pending"&&canWrite&&<button type="button" className="btn-quiet" disabled={busy} onClick={async()=>{
+      form.setError("");setBusy(true);
+      try {
+        await api(url,{method:"POST",body:JSON.stringify({action:"cancel"})},{queue:false});
+        setLink(undefined);reload(n=>n+1);
+      } catch(error) {form.setError(error instanceof Error?error.message:"Could not cancel the filing handoff.");}
+      finally {setBusy(false);}
+    }}>Cancel the unclaimed handoff</button>}
+    {!attempt&&data?.configured&&canWrite&&["prepared","rejected"].includes(item.status)&&
+      <form onSubmit={event=>form.run(event,async()=>{
+        const fields=new FormData(event.currentTarget as HTMLFormElement);
+        setBusy(true);
+        try {
+          const opened=await api<{url:string;expiresAt:string}>(url,{method:"POST",
+            body:JSON.stringify({action:"start",version:item.version,consent:true,
+              shareWorksheet:fields.get("shareWorksheet")==="on"})},{queue:false});
+          setLink(opened);reload(n=>n+1);
+        } finally {setBusy(false);}
+      })}>
+        <label><input type="checkbox" required disabled={busy}/> I want to open this filing case with the connected provider.</label>
+        {hasWorksheet&&<p><label><input type="checkbox" name="shareWorksheet" disabled={busy}/> Share a copy of my saved worksheet with this provider.</label></p>}
+        <p><button className="btn-secondary" disabled={busy}>Create filing handoff</button></p>
+      </form>}
+    <button type="button" className="btn-quiet" disabled={busy||state.loading} onClick={()=>{reload(n=>n+1);refresh();}}>Refresh filing status</button>
+  </section>;
+}
+
 function DocumentCase({ path, id, encryption, updated, deleted }: { path: (suffix: string) => string; id: string; encryption: boolean; updated: () => void; deleted: () => void }) {
   const access = useAccess(), form = useFormError();
   const [tick, refresh] = useState(0), [busy, setBusy] = useState(false);
@@ -229,6 +276,8 @@ function DocumentCase({ path, id, encryption, updated, deleted }: { path: (suffi
     {(form.error || state.error) && <ErrorNote message={form.error || state.error || ""} />}
     {uploadNote && <Notice>{uploadNote}</Notice>}
     <Guidance item={item} />
+    {item.kind==="tax"&&<FilingPartner key={item.id} url={endpoint("/filing-partner")} item={item}
+      canWrite={access.canWrite&&encryption} hasWorksheet={!!data.preparation} refresh={()=>{updated();refresh(n=>n+1);}}/>}
     {packet&&<p><button type="button" className="btn-secondary" disabled={busy} onClick={()=>{
       form.setError("");
       setBusy(true);

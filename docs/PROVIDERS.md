@@ -100,6 +100,22 @@ The 2025 wage worksheets use the published federal Form 1040 and Alabama Form 40
 
 The tax preparer packet exports the latest worksheet, checklist and latest PDF for each document purpose from a private case. Alabama financial power-of-attorney and Tennessee advance-directive cases also offer printable documents for review alongside the linked official forms.
 
+### Hosted filing partner
+
+Use an approved e-file provider that has agreed to the integration below and to the applicable tax-data consent and retention terms. Set `BUDGETCENTS_TAX_FILING_URL` to its HTTPS entry page, `BUDGETCENTS_TAX_FILING_SECRET` to a dedicated 32-byte hex signing key, and `BUDGETCENTS_TAX_FILING_COVERAGE` to its verified authority/year pairs such as `US:2025,AL:2025`. Use the same provider encryption key as the tax workspace. Federal and state approvals and production requirements apply through the provider. [IRS filing software approval](https://www.irs.gov/e-file-providers/how-tax-preparation-software-is-approved-for-electronic-filing) · [Alabama developer approval](https://www.revenue.alabama.gov/wp-content/uploads/2021/12/810-3-27-.07a-1.pdf)
+
+The portal receives an opaque `handoff` in the URL fragment. The portal must pass it to its own backend and remove it from the browser address. The backend signs a JSON POST to `/api/webhooks/tax-filing` using HMAC SHA-256 over the Unix timestamp, a period and the original JSON body. Send the timestamp and hex signature in `X-BudgetHQ-Timestamp` and `X-BudgetHQ-Signature`. Reuse the original body with a fresh signature for a retry.
+
+| Event | Required fields and behavior |
+| --- | --- |
+| All | `handoff`, stable `eventId`, `type` and non-sensitive `providerRef` unique to the attempt |
+| `claimed` | Claim within 30 minutes, before the portal accepts a filing. The response supplies `authority`, `taxYear` and the worksheet only if the user opted to share it. |
+| `submitted` | Send the matching `authority`, `taxYear` and ISO `date` after transmission. |
+| `accepted`, `rejected` | Send the matching `authority`, `taxYear`, ISO `date` and base64 `pdf` of the authoritative acknowledgment, at most 4 MB. |
+| `closed` | Close a claimed handoff that was never transmitted. |
+
+The portal collects identification and signatures. It must handle IRS or state transmission and resolve errors before reporting a status. The app retains the signed-event fingerprint, case history and the encrypted acknowledgment. The worksheet copy is cleared when the attempt is submitted, canceled or closed. Configure production after validating Federal and state test cases with the participating provider.
+
 Set server-only `RENTCAST_API_KEY` for U.S. residential address estimates and `MARKETCHECK_API_KEY` for U.S. VIN pricing. Verify each plan permits scheduled requests. Opt in on a single asset and enter the address or the VIN, market ZIP and odometer mileage. Scheduled results appear separately from saved estimates until reviewed. [RentCast](https://developers.rentcast.io/reference/value-estimate) · [MarketCheck](https://docs.marketcheck.com/docs/api/cars/market-insights/marketcheck-price)
 
 The same `ALPHA_VANTAGE_API_KEY` can provide ETF fees and constituents under a compatible plan. Fund Review shows the provider's original units for confirmation before applying a profile. CSV constituent weights remain available without a provider setup. [ETF profiles](https://www.alphavantage.co/documentation/#etf-profile)

@@ -10,6 +10,9 @@ import { revalueDueAssets } from "../src/scheduled-asset-values.js";
 import { queueDueCreditReviewReminders } from "../src/credit-reviews.js";
 import { alabamaWageLines, federalWageLines } from "../src/legal-preparation.js";
 import { editPrivateLedger, mergePrivateLedgerEdits, privateLedgerEntries, type LedgerEntry, type PrivateLedger } from "../../web/src/private-ledger.js";
+import { editLedgerBudget, ledgerHasPending, readPrivateLedger } from "../../web/src/private-ledger.js";
+import { encryptedBudgetReport, previewEncryptedStatement, saveEncryptedStatement } from "../../web/src/encrypted-budget.js";
+import { createVaultKey, openLedger, sealLedger } from "../../web/src/vault-crypto.js";
 import { alabamaDirectiveDocument, type Directive } from "../../web/src/alabama-directive.js";
 import { alabamaPowerDocument, type AlabamaPower } from "../../web/src/alabama-power-document.js";
 import { tennesseeDirectiveDocument, type TennesseeDirective } from "../../web/src/tennessee-directive-document.js";
@@ -58,6 +61,99 @@ it("isolates Apple sign-in proofs from Android and rejects reused codes", async 
   expect(exchanged.status).toBe(200);
   expect((await f.call("/api/auth/apple/exchange","",proof)).status).toBe(401);
   expect((await f.call("/api/households",exchanged.data.token)).data.households[0].id).toBe(f.hid);
+});
+
+it("keeps statement imports, accounts and envelope changes in the encrypted budget",async()=>{
+  const source:PrivateLedger={asOf:"2025-10-10",currency:"USD",totalEntries:0,accounts:[],envelopes:[],entries:[]};
+  const account={id:"a",name:"Private checking",currency:"USD",kind:"account" as const};
+  const savings={...account,id:"b",name:"Savings"};
+  const category={id:"c",name:"Groceries",kind:"category" as const};
+  const budget=[account,savings,category,{id:"c-2025-10",month:"2025-10",categoryId:"c",amountMinor:5000,kind:"assignment" as const}]
+    .reduce(editLedgerBudget,source);
+  const settled=mergePrivateLedgerEdits(source,budget).ledger;
+  const csv="Date,Payee,Amount\n2025-10-02,Market,-12.25";
+  const [row]=await previewEncryptedStatement(csv,"csv",account,settled);
+  expect(row.issue).toBe("");
+  const imported=saveEncryptedStatement(settled,[{...row.entry,categoryId:category.id}]);
+  expect(()=>saveEncryptedStatement(imported,[row.entry])).toThrow(/changed/);
+  expect((await previewEncryptedStatement(csv,"csv",account,imported))[0].issue).toMatch(/duplicate/);
+  const [second]=await previewEncryptedStatement(csv,"csv",account,settled);
+  expect(second.entry.id).toBe(row.entry.id);
+  expect(mergePrivateLedgerEdits(mergePrivateLedgerEdits(settled,imported).ledger,saveEncryptedStatement(settled,[second.entry])).conflicts)
+    .toEqual([row.entry.id]);
+  const transfer:LedgerEntry={id:"transfer",date:"2025-10-03",payee:"Transfer",accountId:"a",counterAccountId:"b",
+    currency:"USD",amountMinor:-1000,type:"transfer",bankStatus:"private"};
+  const final=editPrivateLedger(imported,transfer.id,transfer);
+  const key=createVaultKey(),sealed=await sealLedger("house","space",final,key);
+  expect(JSON.stringify(sealed)).not.toMatch(/Private checking|Groceries|Market/);
+  const opened=readPrivateLedger(await openLedger(sealed,"house","space",key));
+  expect(ledgerHasPending(opened)).toBe(true);
+  expect(encryptedBudgetReport(opened,"2025-10","2025-10-10")).toMatchObject({
+    accounts:[{id:"a",balance:-2225},{id:"b",balance:1000}],
+    currencies:[{currency:"USD",outflow:1225,inflow:0}],
+    categories:[{id:"c",assigned:5000,spent:1225}],
+  });
+  const device=editLedgerBudget(settled,{...category,name:"My category"});
+  const cloud=mergePrivateLedgerEdits(settled,editLedgerBudget(settled,{...category,name:"New shared category"})).ledger;
+  expect(mergePrivateLedgerEdits(cloud,device).conflicts).toEqual(["category:c"]);
+});
+
+it("uses an expiring tax handoff and accepts repeat-safe signed provider acknowledgments",async()=>{
+  const f=await fixture(),owner=f.owner.token,base=`${f.root}/legal-documents`;
+  const secret=Buffer.alloc(32,95);
+  vi.stubEnv("BUDGETCENTS_PROVIDER_KEY","39".repeat(32));
+  vi.stubEnv("BUDGETCENTS_TAX_FILING_URL","https://partner.example.com/file");
+  vi.stubEnv("BUDGETCENTS_TAX_FILING_SECRET",secret.toString("hex"));
+  vi.stubEnv("BUDGETCENTS_TAX_FILING_COVERAGE","US:2025,AL:2025");
+  const item=await f.call(base,owner,{kind:"tax",title:"Federal",jurisdiction:"US",taxYear:2025});
+  expect(item.status).toBe(201);
+  const path=`${base}/${item.data.id}`,partner=`${path}/filing-partner`;
+  const manual=(status:string,version:number)=>f.call(`${path}/status`,owner,{version,status,date:f.today,detail:"Case review",reviewed:true});
+  expect((await f.call(`${path}/preparation`,owner,{version:1,draft:{form:"us-1040-w2-2025",wagesMinor:6_543_200,
+    withholdingMinor:1000,eligibilityReviewed:true}},"PUT")).status).toBe(200);
+  expect((await manual("prepared",2)).status).toBe(200);
+  const start=()=>f.call(partner,owner,{action:"start",version:3,consent:true,shareWorksheet:true});
+  const token=(url:string)=>new URLSearchParams(new URL(url).hash.slice(1)).get("handoff")!;
+  const send=async(input:object,valid=true)=>{
+    const body=JSON.stringify(input),timestamp=String(Math.floor(Date.now()/1000));
+    const signature=createHmac("sha256",secret).update(`${timestamp}.${body}`).digest("hex");
+    const response=await f.app.request("/api/webhooks/tax-filing",{method:"POST",body,headers:{
+      "content-type":"application/json","x-budgethq-timestamp":timestamp,"x-budgethq-signature":valid?signature:"0".repeat(64),
+    }});
+    return {status:response.status,data:await response.json()};
+  };
+  expect((await f.call(partner,f.helper.token)).status).toBe(404);
+  const first=await start();
+  expect(first.status).toBe(200);
+  expect((await start()).status).toBe(409);
+  expect((await manual("submitted",3)).status).toBe(409);
+  expect((await f.call(partner,owner,{action:"cancel"})).status).toBe(200);
+  expect((await send({handoff:token(first.data.url),providerRef:"old",eventId:"claim",type:"claimed"})).status).toBe(409);
+  const current=await start(),handoff=token(current.data.url);
+  expect(current.status).toBe(200);
+  expect(JSON.stringify(await db.query("SELECT * FROM tax_filing_attempts"))).not.toContain(handoff);
+  const claim={type:"claimed",eventId:"claim",providerRef:"reference-1",handoff};
+  expect((await send(claim,false)).status).toBe(401);
+  expect((await send(claim)).data).toMatchObject({authority:"US",taxYear:2025,worksheet:{wagesMinor:6_543_200}});
+  expect((await send(claim)).data.duplicate).toBe(true);
+  expect((await f.call(partner,owner,{action:"cancel"})).status).toBe(409);
+  expect((await f.call(path,owner,{version:3,confirmation:"DELETE"},"DELETE")).status).toBe(409);
+  const sent={...claim,type:"submitted",eventId:"submit",authority:"US",taxYear:2025,date:f.today};
+  const pdf=Buffer.from("%PDF-1.4\nProvider signed acceptance fixture\n%%EOF\n");
+  const accepted={...sent,type:"accepted",eventId:"accept",pdf:pdf.toString("base64")};
+  expect((await send(accepted)).status).toBe(409);
+  expect((await send({...sent,authority:"AL"})).status).toBe(409);
+  expect((await send(sent)).status).toBe(200);
+  expect((await send(claim)).data.worksheet).toBeNull();
+  expect((await send(accepted)).status).toBe(200);
+  expect((await send(accepted)).data.duplicate).toBe(true);
+  expect((await send({...accepted,type:"rejected"})).status).toBe(409);
+  const result=await f.call(path,owner);
+  expect(result.data.case.status).toBe("accepted");
+  expect(result.data.history[0]).toMatchObject({status:"accepted",document_revision:1});
+  expect(JSON.stringify(await db.query("SELECT encrypted_payload FROM legal_document_revisions"))).not.toContain(pdf.toString("base64"));
+  const saved=await f.request(`${path}/revisions/1`,owner);
+  expect(Buffer.from(await saved.arrayBuffer())).toEqual(pdf);
 });
 
 it("versions encrypted vault writes and keeps credit comparisons private", async () => {

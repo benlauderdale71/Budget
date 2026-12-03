@@ -9,6 +9,7 @@ import { ApiError, assertWrite, loadSpace, lockHousehold, requireMember, type Ac
 import { openProviderSecret, sealProviderSecret } from "./providers/secrets.js";
 import { preparation, preparationDetails, taxInvestmentAmounts } from "./legal-preparation.js";
 import { evidenceZip } from "./evidence-zip.js";
+import { activeFilingAttempt, mountTaxFilingPartner } from "./tax-filing-partner.js";
 
 const base = "/api/households/:hid/legal-documents";
 const witnessInbox = "/api/households/:hid/estate-witnesses";
@@ -45,9 +46,11 @@ type RecordRow = { id: string; owner_user_id: string; household_id: string; spac
 const metadata = "revision,purpose,filename,media_type,sha256,byte_count,created_at";
 const summary = (row: RecordRow) => ({ id: row.id, title: row.title, kind: row.kind, jurisdiction: row.jurisdiction, taxYear: row.tax_year,
   documentType: row.document_type, status: row.status, revision: row.revision, version: row.version, updatedAt: row.updated_at });
-const aad = (row: RecordRow, rev: number) => `legal-doc:${row.household_id}:${row.owner_user_id}:${row.id}:${rev}`;
+const aad = (row: Pick<RecordRow,"household_id"|"owner_user_id"|"id">, rev: number) =>
+  `legal-doc:${row.household_id}:${row.owner_user_id}:${row.id}:${rev}`;
 const checklistContext = (row:RecordRow)=>`legal-checklist:${row.household_id}:${row.owner_user_id}:${row.id}`;
-const preparationContext=(row:RecordRow)=>`legal-preparation:${row.household_id}:${row.owner_user_id}:${row.id}`;
+const preparationContext=(row:Pick<RecordRow,"household_id"|"owner_user_id"|"id">)=>
+  `legal-preparation:${row.household_id}:${row.owner_user_id}:${row.id}`;
 
 export function mountLegalDocumentCases(app: Hono, db: Database, actor: (c: Context) => Promise<Actor>, limit: (key: string, max: number) => void) {
   async function access(c: Context) {
@@ -64,6 +67,8 @@ export function mountLegalDocumentCases(app: Hono, db: Database, actor: (c: Cont
     if (!row) throw new ApiError(404, "Document case unavailable.");
     return { ...scope, row };
   }
+  mountTaxFilingPartner(app,db,base,read,aad,row=>row.sealed_preparation?
+    preparationDetails(preparation.parse(JSON.parse(openProviderSecret(row.sealed_preparation,preparationContext(row))))):null,limit);
 
   async function witnessAccess(c: Context) {
     const me=await actor(c),hid=c.req.param("hid")??null;
@@ -389,6 +394,9 @@ export function mountLegalDocumentCases(app: Hono, db: Database, actor: (c: Cont
       const { row, loaded } = await read(c);
       assertWrite(loaded.member);
       if (row.version !== input.version) throw new ApiError(409, "Reload the document case before deleting it.");
+      if(row.kind==="tax"&&await activeFilingAttempt(db,row.id)) {
+        throw new ApiError(409,"Close the filing handoff or wait for the provider's acknowledgment before deleting the case.");
+      }
       await db.query("DELETE FROM legal_document_cases WHERE id=$1", [row.id]);
       return { deleted: true };
     }));
@@ -407,6 +415,9 @@ export function mountLegalDocumentCases(app: Hono, db: Database, actor: (c: Cont
       assertWrite(loaded.member);
       if (row.version !== input.version || row.revision >= 40 || ["revoked", "superseded"].includes(row.status)) {
         throw new ApiError(409, "Reload the current document case or create a new one for further changes.");
+      }
+      if(row.kind==="tax"&&(row.revision>=39||input.purpose==="acknowledgment")&&await activeFilingAttempt(db,row.id)) {
+        throw new ApiError(409,"An active filing handoff is waiting for the provider's acknowledgment.");
       }
       if ((row.kind === "tax" && input.purpose === "signed") ||
         (row.kind === "estate" && !["draft", "signed"].includes(input.purpose))) throw new ApiError(400, "Choose a document purpose that belongs to this case.");
@@ -443,6 +454,9 @@ export function mountLegalDocumentCases(app: Hono, db: Database, actor: (c: Cont
       const { row, loaded } = await read(c);
       assertWrite(loaded.member);
       if (input.version !== row.version || !transitions[row.status]?.includes(input.status)) throw new ApiError(409, "Reload the case and choose an available status.");
+      if(row.kind==="tax"&&await activeFilingAttempt(db,row.id)) {
+        throw new ApiError(409,"This case is waiting for the filing partner.");
+      }
       if ((row.kind === "tax" && ["executed", "superseded", "revoked"].includes(input.status)) ||
         (row.kind === "estate" && !["executed", "superseded", "revoked"].includes(input.status))) throw new ApiError(400, "Choose a status for this kind of case.");
       const [last] = await db.query<{ date: string }>("SELECT date FROM legal_document_events WHERE case_id=$1 ORDER BY version DESC LIMIT 1", [row.id]);

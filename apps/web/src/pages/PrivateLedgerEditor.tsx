@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { Field, Money } from "../ui.js";
 import { todayISO } from "../format.js";
-import { privateLedgerEntries, type LedgerEntry, type PrivateLedger } from "../private-ledger.js";
+import { ledgerAccounts, ledgerBudgetRecords, privateLedgerEntries, type LedgerEntry, type PrivateLedger } from "../private-ledger.js";
 import { AmountField } from "./PlanningWorkspace.js";
 
 export function PrivateLedgerEditor({ ledger, busy, canEdit, update, shared = false }: {
@@ -15,10 +15,12 @@ export function PrivateLedgerEditor({ ledger, busy, canEdit, update, shared = fa
   const [removing, setRemoving] = useState("");
   const [amount, setAmount] = useState<number | null>(null);
   const entries = privateLedgerEntries(ledger);
-  const ordinal = new Map(ledger.accounts.map((account) => [account.id, account]));
+  const accounts=ledgerAccounts(ledger);
+  const categories=ledgerBudgetRecords(ledger).filter(item=>item.kind==="category");
+  const ordinal = new Map(accounts.map((account) => [account.id, account]));
   function open(entry: LedgerEntry) {
     setRemoving("");
-    setDraft(entry);
+    setDraft(shared&&entry.bankStatus==="private"&&entry.type==="opening"?{...entry,type:entry.amountMinor<0?"opening-out":"opening-in"}:entry);
     setAmount(Math.abs(entry.amountMinor) || null);
   }
   function start() {
@@ -32,8 +34,9 @@ export function PrivateLedgerEditor({ ledger, busy, canEdit, update, shared = fa
     {draft && <form onSubmit={async (event) => {
       event.preventDefault();
       if (amount) {
-        const outflow=draft.bankStatus==="private"?draft.type==="expense":draft.amountMinor<0;
-        if(await update(draft.id,{...draft,payee:draft.payee.trim(),amountMinor:outflow?-amount:amount})) setDraft(undefined);
+        const outflow=draft.bankStatus==="private"?["expense","transfer","opening-out"].includes(draft.type):draft.amountMinor<0;
+        const type=draft.type.startsWith("opening-")?"opening":draft.type;
+        if(await update(draft.id,{...draft,type,payee:draft.payee.trim(),amountMinor:outflow?-amount:amount})) setDraft(undefined);
       }
     }}>
       <fieldset disabled={busy || !canEdit}>
@@ -43,20 +46,37 @@ export function PrivateLedgerEditor({ ledger, busy, canEdit, update, shared = fa
           <Field label="Payee"><input required maxLength={200} value={draft.payee} onChange={(event) => setDraft({ ...draft, payee: event.target.value })}/></Field>
           <AmountField label="Amount" currency={draft.currency} value={amount} onValue={setAmount}/>
           {draft.bankStatus === "private" && <>
-            <Field label="Type"><select value={draft.type} onChange={(event) => setDraft({ ...draft, type: event.target.value })}>
+            <Field label="Type"><select value={draft.type} onChange={(event) => setDraft({ ...draft, type: event.target.value,
+              categoryId:undefined,counterAccountId:null })}>
               <option value="expense">Expense</option><option value="income">Income</option>
+              {shared&&<><option value="transfer">Transfer to another account</option><option value="opening-in">Positive opening balance</option>
+                <option value="opening-out">Negative opening balance</option></>}
             </select></Field>
-            {ledger.accounts.length>0&&<Field label="Account"><select value={draft.accountId ?? ""} onChange={(event) => {
+            {accounts.length>0&&<Field label="Account"><select required={shared} value={draft.accountId ?? ""} onChange={(event) => {
               const account = ordinal.get(event.target.value);
               if ((account?.currency ?? ledger.currency) !== draft.currency) setAmount(null);
-              setDraft({ ...draft, accountId: account?.id ?? null, currency: account?.currency ?? ledger.currency });
+              setDraft({ ...draft, accountId: account?.id ?? null, currency: account?.currency ?? ledger.currency,
+                categoryId:undefined,counterAccountId:null });
             }}>
-              <option value="">Unassigned</option>
-              {ledger.accounts.map((account) => <option key={account.id} value={account.id}>{account.name} ({account.currency})</option>)}
+              <option value="">{shared?"Choose an account":"Unassigned"}</option>
+              {accounts.map((account) => <option key={account.id} value={account.id}>{account.name} ({account.currency})</option>)}
             </select></Field>}
           </>}
+          {shared&&draft.bankStatus==="private"&&draft.type==="transfer"&&<Field label="Transfer to"><select required
+            value={draft.counterAccountId??""} onChange={event=>setDraft({...draft,counterAccountId:event.target.value||null})}>
+            <option value="">Choose an account</option>
+            {accounts.filter(account=>account.id!==draft.accountId&&account.currency===draft.currency)
+              .map(account=><option key={account.id} value={account.id}>{account.name}</option>)}
+          </select></Field>}
+          {shared&&draft.currency===ledger.currency&&categories.length>0&&["expense","income"].includes(draft.type)&&
+            <Field label="Envelope"><select value={draft.categoryId??""}
+              onChange={event=>setDraft({...draft,categoryId:event.target.value||undefined})}>
+              <option value="">Unassigned</option>
+              {categories.map(item=><option key={item.id} value={item.id}>{item.name}</option>)}
+            </select></Field>}
         </div>
-        <button type="submit" className="btn-secondary" disabled={!amount || !draft.payee.trim()}>Save encrypted edit</button>{" "}
+        <button type="submit" className="btn-secondary" disabled={!amount || !draft.payee.trim() ||
+          (shared&&draft.bankStatus==="private"&&(!draft.accountId||(draft.type==="transfer"&&!draft.counterAccountId)))}>Save encrypted edit</button>{" "}
         <button type="button" className="btn-quiet" onClick={() => setDraft(undefined)}>Cancel</button>
       </fieldset>
     </form>}

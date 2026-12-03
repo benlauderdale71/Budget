@@ -1,10 +1,10 @@
 import { lazy, Suspense, useEffect, useState } from "react";
-import { NavLink, Navigate, Route, Routes, useNavigate } from "react-router-dom";
+import { NavLink, Navigate, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import { mobileTabs, suiteGroups } from "./suite-navigation.js";
 import { SuiteIcon } from "./SuiteIcon.js";
 import { api } from "./api.js";
 import { isDeviceSuite, openDeviceMarkets } from "./device-suite.js";
-import { useAccess, useSession } from "./session.js";
+import { encryptedHomeKey, useAccess, useSession } from "./session.js";
 import { DevMail, ResetPassword, VerifyEmail } from "./pages/AccountAccess.js";
 import { Auth } from "./pages/Auth.js";
 import { AndroidSignIn } from "./pages/AndroidSignIn.js";
@@ -177,6 +177,18 @@ function Shell({ children }: { children: React.ReactNode }) {
   );
 }
 
+function BudgetHome() {
+  const session=useSession(),location=useLocation();
+  if(session.user?.id&&session.spaceId&&new URLSearchParams(location.search).get("standard")!=="1") {
+    try {
+      if(localStorage.getItem(encryptedHomeKey(session.user.id,session.householdId,session.spaceId))==="yes") {
+        return <Navigate to="/encrypted-budget" replace/>;
+      }
+    } catch { /* Browser storage can be unavailable. */ }
+  }
+  return <Home/>;
+}
+
 export function App() {
   return (
     <Routes>
@@ -191,7 +203,7 @@ export function App() {
       <Route path="/invite/:token" element={<Invite />} />
       <Route path="/service-reply" element={<Suspense fallback={<Loading />}><ServiceReply /></Suspense>} />
       <Route path="*" element={<Shell><Routes>
-        <Route path="/" element={<Home />} />
+        <Route path="/" element={<BudgetHome />} />
         <Route path="/plan" element={<Plan />} />
         <Route path="/activity" element={<Activity />} />
         <Route path="/accounts" element={<Accounts />} />
@@ -218,6 +230,7 @@ export function App() {
         <Route path="/tax-filing" element={<Suspense fallback={<Loading />}><LegalDocuments kind="tax" /></Suspense>} />
         <Route path="/bank-payments" element={<Suspense fallback={<Loading />}><BankPayments /></Suspense>} />
         <Route path="/encrypted-vault" element={<Suspense fallback={<Loading />}><EncryptedVault /></Suspense>} />
+        <Route path="/encrypted-budget" element={<Suspense fallback={<Loading />}><EncryptedVault budgetOnly /></Suspense>} />
         <Route path="/credit-reviews" element={<Suspense fallback={<Loading />}><CreditReviews /></Suspense>} />
         <Route path="/card-authorization-review" element={<Suspense fallback={<Loading />}><CardAuthorizationReview /></Suspense>} />
         <Route path="/estate-documents" element={<Suspense fallback={<Loading />}><LegalDocuments kind="estate" /></Suspense>} />

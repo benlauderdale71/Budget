@@ -30,6 +30,7 @@ export const suiteGroups = [
     ["/invoices","Invoices & receivables","Prepare invoices and track payments received"],
     ["/data-verification","Financial data verification","Trace reports to statements, find stale bank feeds and review overlapping imports"],
     ["/credit-reviews","Credit report review","Review bureau summaries and monitor credit changes"],
+    ["/encrypted-budget","Encrypted budget","Manage accounts, transactions and reports with approved devices and encrypted sync"],
     ["/encrypted-vault","Encrypted vault","Keep private notes available offline and sync ciphertext across devices"],
     ["/card-authorization-review","Envelope cards","Review authorizations and settled card purchases by budget envelope"],
     ["/reports","Reports","Spending, savings and exports"],["/statement-coverage","Statement coverage","Statement gaps and balance comparisons"],["/import","Import","Bank files, statement PDFs and merchant categories"],["/providers","Connections","Bank and other provider connections"],["/rules","Rules","Payee and category rules"],["/assistant","Assistant","Questions about your ledger"],

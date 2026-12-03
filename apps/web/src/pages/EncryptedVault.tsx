@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
+import { Link } from "react-router-dom";
 import { api } from "../api.js";
-import { scoped, useAccess, useSession } from "../session.js";
+import { encryptedHomeKey, scoped, useAccess, useSession } from "../session.js";
 import { createVaultKey, openVault, sealVault, type VaultEnvelope } from "../vault-crypto.js";
 import { ErrorNote, Field, Notice, Page, useFormError, useLoad } from "../ui.js";
 import { EncryptedLedger, sharedLedgerLocation } from "./EncryptedLedger.js";
@@ -9,16 +10,25 @@ type Snapshot = { version: number; envelope: VaultEnvelope | null };
 type Devices = { protected:boolean;current:"unrestricted"|"approved"|"unregistered"|"pending"|"revoked";sharedRegister:boolean;
   devices:{id:string;label:string;current:boolean;approved:boolean;requestedAt:string}[] };
 
-export function EncryptedVault() {
+export function EncryptedVault({budgetOnly=false}:{budgetOnly?:boolean}) {
   const s = useSession();
-  return <Page title="Encrypted vault" lede="Keep private notes available on this device and sync an encrypted copy across devices.">
-    {s.user?.id && s.spaceId && !s.user.privacyMode && <Vault key={s.user.id+":"+s.householdId+":"+s.spaceId} owner={s.user.id} space={s.spaceId} />}
+  return <Page title={budgetOnly?"Encrypted budget":"Encrypted vault"} lede={budgetOnly?
+    "Track accounts, transactions and envelope assignments on this device. Sync an encrypted copy to approved household devices.":
+    "Keep private notes available on this device and sync an encrypted copy across devices."}>
+    {!budgetOnly&&<p><Link to="/encrypted-budget">Open the encrypted budget</Link></p>}
+    {s.user?.id && s.spaceId && !s.user.privacyMode && <Vault key={s.user.id+":"+s.householdId+":"+s.spaceId}
+      owner={s.user.id} space={s.spaceId} budgetOnly={budgetOnly} />}
+    {budgetOnly&&!s.spaceId&&<p><Link to="/?standard=1">Choose a household budget space on the dashboard</Link></p>}
   </Page>;
 }
 
-function Vault({owner,space}: {owner:string;space:string}) {
+function Vault({owner,space,budgetOnly}: {owner:string;space:string;budgetOnly:boolean}) {
   const s = useSession(), location = "budget-vault:"+owner+":"+space;
   const access=useAccess();
+  const homeKey=encryptedHomeKey(owner,s.householdId,space);
+  const [startHere,setStartHere]=useState(()=>{
+    try{return localStorage.getItem(homeKey)==="yes";}catch{return false;}
+  });
   const [hasLocalRegister]=useState(()=>{
     try {return Boolean(localStorage.getItem(sharedLedgerLocation(owner,s.householdId,space)));}
     catch {return false;}
@@ -56,10 +66,21 @@ function Vault({owner,space}: {owner:string;space:string}) {
     finally { setBusy(false); }
   }
   const seal = () => sealVault(owner,space,text,recovery);
-  return <><section className="card">
+  return <>
+  {!s.offline&&<DeviceManagement policy={policy.data} error={policy.error} path={devicesUrl} refresh={()=>refreshDevices((n)=>n+1)} />}
+  {budgetOnly&&(sharedRegister||hasLocalRegister)&&<p><label><input type="checkbox" checked={startHere} onChange={event=>{
+    const enabled=event.target.checked;
+    try {
+      if(enabled) localStorage.setItem(homeKey,"yes"); else localStorage.removeItem(homeKey);
+      setStartHere(enabled);
+    } catch {setError("This browser could not save your home view.");}
+  }}/> Open this encrypted budget when I visit Home on this browser</label></p>}
+  {budgetOnly&&<p><Link to="/?standard=1">Open the standard dashboard</Link></p>}
+  {budgetOnly&&error&&<ErrorNote message={error}/>}
+  {budgetOnly&&policy.data&&!policy.data.sharedRegister&&<Notice>Choose a household space to open the encrypted budget.</Notice>}
+  {!budgetOnly&&<section className="card">
     <p>Save your recovery key securely. You’ll need it to open your notes on another device. The server keeps an encrypted copy when you sync.</p>
     {error && <ErrorNote message={error} />}{notice && <Notice>{notice}</Notice>}
-    {!s.offline&&<DeviceManagement policy={policy.data} error={policy.error} path={devicesUrl} refresh={()=>refreshDevices((n)=>n+1)} />}
     {!unlocked && <Field label="Recovery key"><input type="password" autoComplete="off" value={recovery} maxLength={43} onChange={(e)=>setRecovery(e.target.value)} /></Field>}
     {!unlocked && <div className="row">
       {local.envelope && <button type="button" className="btn-secondary" disabled={busy || !recovery}
@@ -123,9 +144,9 @@ function Vault({owner,space}: {owner:string;space:string}) {
         });
       }}>Delete cloud copy</button>}
     </div>}
-  </section>
-    <EncryptedLedger owner={owner} space={space} path={scoped(s.householdId,"/encrypted-vault/ledger",space)}
-      sourcePath={scoped(s.householdId,"/encrypted-vault/ledger/source",space)} approved={policy.data?.current==="approved"} offline={s.offline}/>
+  </section>}
+    {!budgetOnly&&<EncryptedLedger owner={owner} space={space} path={scoped(s.householdId,"/encrypted-vault/ledger",space)}
+      sourcePath={scoped(s.householdId,"/encrypted-vault/ledger/source",space)} approved={policy.data?.current==="approved"} offline={s.offline}/>}
     {(sharedRegister||(s.offline&&hasLocalRegister))&&<EncryptedLedger
       owner={s.householdId} space={space} path={scoped(s.householdId,"/encrypted-vault/shared-ledger",space)}
       approved={policy.data?.current==="approved"} offline={s.offline}

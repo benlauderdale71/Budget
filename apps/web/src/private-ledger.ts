@@ -10,10 +10,16 @@ export type LedgerEntry = {
   counterAccountId: string | null;
   type: string;
   bankStatus: string;
+  categoryId?: string;
+  sourceId?: string;
 };
 
-type LedgerEdit = { revision: string; entry: LedgerEntry | null };
-type PendingEdit = LedgerEdit & { base: string | null };
+export type BudgetRecord =
+  | { id:string; kind:"account"; name:string; currency:string }
+  | { id:string; kind:"category"; name:string }
+  | { id:string; kind:"assignment"; categoryId:string; month:string; amountMinor:number };
+type LedgerEdit<T> = { revision: string; entry: T | null };
+type PendingEdit<T> = LedgerEdit<T> & { base: string | null };
 
 export type PrivateLedger = {
   asOf: string;
@@ -22,8 +28,10 @@ export type PrivateLedger = {
   accounts: { id: string; name: string; currency: string }[];
   envelopes: { name: string; availableMinor: number }[];
   entries: LedgerEntry[];
-  edits?: Record<string, LedgerEdit>;
-  pending?: Record<string, PendingEdit>;
+  edits?: Record<string, LedgerEdit<LedgerEntry>>;
+  pending?: Record<string, PendingEdit<LedgerEntry>>;
+  budgetEdits?: Record<string, LedgerEdit<BudgetRecord>>;
+  budgetPending?: Record<string, PendingEdit<BudgetRecord>>;
 };
 
 export function readPrivateLedger(value: unknown): PrivateLedger {
@@ -42,7 +50,50 @@ export function readPrivateLedger(value: unknown): PrivateLedger {
       }
     }
   }
+  for (const journal of [ledger.budgetEdits, ledger.budgetPending]) {
+    if (journal === undefined) continue;
+    if (!journal || typeof journal !== "object" || Array.isArray(journal)) throw new Error("The encrypted budget journal is invalid.");
+    for (const [id, edit] of Object.entries(journal)) {
+      if (!edit || typeof edit.revision !== "string" || !edit.entry ||
+        id !== budgetKey(edit.entry) || !validBudgetRecord(edit.entry)) throw new Error("The encrypted budget contains an invalid change.");
+    }
+  }
   return ledger;
+}
+
+function budgetKey(item: BudgetRecord) { return `${item.kind}:${item.id}`; }
+
+function validBudgetRecord(item: BudgetRecord) {
+  if (typeof item.id !== "string" || !/^[\w-]{1,100}$/.test(item.id)) return false;
+  if (item.kind === "assignment") {
+    return isIsoDate(`${item.month}-01`) && /^[\w-]{1,100}$/.test(item.categoryId) &&
+      item.id === `${item.categoryId}-${item.month}` && Number.isSafeInteger(item.amountMinor) && Math.abs(item.amountMinor) <= 1e12;
+  }
+  return (item.kind === "account" || item.kind === "category") && typeof item.name === "string" &&
+    !!item.name.trim() && item.name.length <= 100 && (item.kind !== "account" || /^[A-Z]{3}$/.test(item.currency));
+}
+
+export function editLedgerBudget(ledger: PrivateLedger, entry: BudgetRecord): PrivateLedger {
+  if (!validBudgetRecord(entry)) throw new Error("Enter a valid account, envelope or assignment.");
+  const id = budgetKey(entry), pending = ledger.budgetPending?.[id];
+  const base = pending ? pending.base : ledger.budgetEdits?.[id]?.revision ?? null;
+  return { ...ledger, budgetPending: { ...ledger.budgetPending, [id]: { revision: crypto.randomUUID(), base, entry } } };
+}
+
+export function ledgerBudgetRecords(ledger: PrivateLedger) {
+  return Object.values({ ...ledger.budgetEdits, ...ledger.budgetPending }).flatMap(({ entry }) => entry ? [entry] : []);
+}
+
+export function ledgerAccounts(ledger: PrivateLedger) {
+  const accounts = new Map(ledger.accounts.map((item) => [item.id,item]));
+  for (const item of ledgerBudgetRecords(ledger)) {
+    if (item.kind === "account") accounts.set(item.id,{id:item.id,name:item.name,currency:item.currency});
+  }
+  return [...accounts.values()];
+}
+
+export function ledgerHasPending(ledger: PrivateLedger) {
+  return Object.keys(ledger.pending ?? {}).length > 0 || Object.keys(ledger.budgetPending ?? {}).length > 0;
 }
 
 export function privateLedgerEntries(ledger: PrivateLedger) {
@@ -58,6 +109,9 @@ export function editPrivateLedger(ledger: PrivateLedger, id: string, entry: Ledg
   if (entry && (!isIsoDate(entry.date) || !entry.payee.trim() || !Number.isSafeInteger(entry.amountMinor) || entry.amountMinor === 0)) {
     throw new Error("Enter a date, payee and nonzero amount.");
   }
+  if (entry?.counterAccountId && (!entry.accountId || entry.accountId === entry.counterAccountId)) {
+    throw new Error("Choose two different accounts for a transfer.");
+  }
   const pending = ledger.pending?.[id];
   const base = pending ? pending.base : ledger.edits?.[id]?.revision ?? null;
   return { ...ledger, pending: { ...ledger.pending, [id]: { revision: crypto.randomUUID(), base, entry } } };
@@ -65,11 +119,11 @@ export function editPrivateLedger(ledger: PrivateLedger, id: string, entry: Ledg
 
 export type LedgerConflictChoice = "device" | "cloud";
 
-export function mergePrivateLedgerEdits(cloud: PrivateLedger, device: PrivateLedger | undefined,
-  choices: ReadonlyMap<string, LedgerConflictChoice> = new Map()) {
-  const edits = { ...cloud.edits };
+function mergeJournal<T>(committed: Record<string, LedgerEdit<T>> | undefined,
+  pending: Record<string, PendingEdit<T>> | undefined, choices: ReadonlyMap<string, LedgerConflictChoice>) {
+  const edits = { ...committed };
   const conflicts: string[] = [];
-  for (const [id, item] of Object.entries(device?.pending ?? {})) {
+  for (const [id, item] of Object.entries(pending ?? {})) {
     const current = Object.hasOwn(edits, id) ? edits[id] : undefined;
     if (current?.revision === item.revision) continue;
     if ((current?.revision ?? null) !== item.base) {
@@ -79,5 +133,14 @@ export function mergePrivateLedgerEdits(cloud: PrivateLedger, device: PrivateLed
     }
     edits[id] = { revision: item.revision, entry: item.entry };
   }
-  return { ledger: { ...cloud, edits, pending: undefined }, conflicts };
+  return { edits, conflicts };
+}
+
+export function mergePrivateLedgerEdits(cloud: PrivateLedger, device: PrivateLedger | undefined,
+  choices: ReadonlyMap<string, LedgerConflictChoice> = new Map()) {
+  const transactions = mergeJournal(cloud.edits, device?.pending, choices);
+  const budget = mergeJournal(cloud.budgetEdits, device?.budgetPending, choices);
+  return { ledger: { ...cloud, edits: transactions.edits, pending: undefined, budgetPending: undefined,
+    budgetEdits: cloud.budgetEdits || device?.budgetPending ? budget.edits : undefined },
+    conflicts: [...transactions.conflicts,...budget.conflicts] };
 }

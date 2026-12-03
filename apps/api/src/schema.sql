@@ -1414,6 +1414,24 @@ CREATE TABLE IF NOT EXISTS legal_document_events (
   created_at text NOT NULL,
   PRIMARY KEY(case_id,version)
 );
+CREATE TABLE IF NOT EXISTS tax_filing_attempts (
+  id text PRIMARY KEY,
+  case_id text NOT NULL REFERENCES legal_document_cases(id) ON DELETE CASCADE,
+  token_hash text NOT NULL UNIQUE,
+  status text NOT NULL CHECK(status IN ('pending','claimed','submitted','accepted','rejected','closed')),
+  provider_ref text,
+  sealed_worksheet text,
+  created_at text NOT NULL,
+  expires_at text NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS tax_filing_one_active_attempt ON tax_filing_attempts(case_id)
+  WHERE status IN ('pending','claimed','submitted');
+CREATE TABLE IF NOT EXISTS tax_filing_partner_events (
+  attempt_id text NOT NULL REFERENCES tax_filing_attempts(id) ON DELETE CASCADE,
+  event_id text NOT NULL,
+  digest text NOT NULL,
+  PRIMARY KEY(attempt_id,event_id)
+);
 CREATE TABLE IF NOT EXISTS estate_witness_requests (
   id text PRIMARY KEY,
   case_id text NOT NULL,
