@@ -21,6 +21,7 @@ const poaSpecific=z.enum(["trust","large-gifts","survivorship","beneficiaries","
 export const preparation=z.discriminatedUnion("form",[
   z.object({form:z.literal("us-1040-w2-2025"),...taxAmounts,
     investmentWithholdingMinor:w2Amount.default(0),qualifiedDividendsMinor:w2Amount.default(0),
+    capitalDistributionsMinor:w2Amount.default(0),capitalDistributionsReviewed:z.boolean().default(false),
     unemploymentMinor:w2Amount.default(0),unemploymentWithholdingMinor:w2Amount.default(0),filingStatus:wagesStatus.default("single")}),
   z.object({form:z.literal("al-40-w2-2025"),...taxAmounts,federalDeductionMinor:w2Amount,
     useTaxMinor:w2Amount,filingStatus:wagesStatus}),
@@ -71,19 +72,20 @@ export function federalWageLines(input:FederalWagePreparation) {
   const {interestMinor,dividendsMinor,exemptInterestMinor}=taxInvestmentAmounts(input);
   const interest=wholeDollars(interestMinor),dividends=wholeDollars(dividendsMinor),exemptInterest=wholeDollars(exemptInterestMinor);
   const qualifiedDividends=wholeDollars(input.qualifiedDividendsMinor);
+  const capitalDistributions=wholeDollars(input.capitalDistributionsMinor);
   const unemployment=wholeDollars(input.unemploymentMinor);
   const withholding1099=wholeDollars((input.investmentWithholdingMinor??0)+(input.unemploymentWithholdingMinor??0));
   const investmentWithholding=wholeDollars(input.investmentWithholdingMinor),estimated=wholeDollars(input.estimatedMinor);
-  const adjustedGross=wages+interest+dividends+unemployment, payments=withholding+withholding1099+estimated;
+  const adjustedGross=wages+interest+dividends+capitalDistributions+unemployment, payments=withholding+withholding1099+estimated;
   const joint=input.filingStatus==="joint";
   const deduction=joint?31_500:15_750,taxable=Math.max(0,adjustedGross-deduction);
-  const ordinaryIncome=Math.max(0,taxable-qualifiedDividends);
-  // Supported taxable income is below the 20% qualified-dividend threshold.
+  const ordinaryIncome=Math.max(0,taxable-qualifiedDividends-capitalDistributions);
+  // Supported taxable income is below the 20% preferential-rate threshold.
   const dividendsAtFifteenPercent=Math.max(0,taxable-Math.max(ordinaryIncome,joint?96_700:48_350));
   const preferentialTax=federalOrdinaryTax(ordinaryIncome,joint)+Math.round(dividendsAtFifteenPercent*0.15);
   const tax=Math.min(federalOrdinaryTax(taxable,joint),preferentialTax);
   return {wages,withholding,interest,dividends,exemptInterest,adjustedGross,investmentWithholding,unemployment,withholding1099,estimated,payments,
-    qualifiedDividends,scheduleB:interestMinor>150_000||dividendsMinor>150_000,
+    qualifiedDividends,capitalDistributions,scheduleB:interestMinor>150_000||dividendsMinor>150_000,
     deduction,taxable,tax,refund:Math.max(payments-tax,0),due:Math.max(tax-payments,0)};
 }
 

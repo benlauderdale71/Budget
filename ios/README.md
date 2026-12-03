@@ -15,4 +15,6 @@ Generate the project on macOS with XcodeGen using `xcodegen generate --spec ios/
 
 The `BudgetHQ-FinanceKit` scheme adds Apple Wallet access after Apple grants the managed FinanceKit capability for `com.budgethqpro.ios`. On a supported iPhone, authorize Wallet, choose a source and ledger account, preview the posted rows, then confirm which to import. Export as CSV and use web Import to resolve possible matches or transfers. The widget uses account and review counts only, and clears its snapshot when the app hides details, changes households or signs out.
 
+Both schemes can preview an original Apple Card CSV from Files into a USD credit-card account in the selected budget space. Select purchases or credits to post. Use the Apple Card CSV profile in web Import to review card payments and possible matches. [Apple Card export instructions](https://support.apple.com/en-us/102284)
+
 The GitHub iOS build checks both schemes without signing and exercises Wallet CSV formatting with sample credits and debits. Verify sign-in, sign-out, budget-space switching, widget refresh, device-lock privacy, Wallet consent, access revocation and ledger reconciliation on a provisioned iPhone before distribution. [Apple FinanceKit](https://developer.apple.com/financekit/) · [WidgetKit timelines](https://developer.apple.com/documentation/widgetkit/keeping-a-widget-up-to-date/)

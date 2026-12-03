@@ -9,12 +9,13 @@ import { PrivateLedgerEditor } from "./PrivateLedgerEditor.js";
 
 type Snapshot = {version:number;envelope:LedgerEnvelope|null;updatedAt:string|null};
 type Props = {owner:string;space:string;path:string;sourcePath?:string;approved:boolean;offline:boolean;
-  shared?:{viewer:string;currency:string;canWrite:boolean;canManage:boolean}};
+  shared?:{viewer:string;currency:string;canWrite:boolean;canManage:boolean;sourcePath:string}};
 type ConflictReview = {
   version:number;
   entries:{id:string;device?:LedgerEntry;cloud?:LedgerEntry}[];
 };
 type Resolution = {version:number;choices:ReadonlyMap<string,LedgerConflictChoice>};
+type SourceCopy = {source:PrivateLedger;sourceProof:string};
 
 function LedgerConflicts({review,busy,onResolve}:{review:ConflictReview;busy:boolean;onResolve:(value:Resolution)=>void}) {
   const [choices,setChoices]=useState(new Map<string,LedgerConflictChoice>());
@@ -57,6 +58,7 @@ export function EncryptedLedger({owner,space,path,sourcePath,approved,offline,sh
   const [busy,setBusy]=useState(false);
   const [error,setError]=useState("");
   const [notice,setNotice]=useState("");
+  const [initialCopy,setInitialCopy]=useState<SourceCopy>();
   const pending=useRef(false);
   const online=approved&&!offline;
   const canWrite=shared?.canWrite??true;
@@ -88,15 +90,16 @@ export function EncryptedLedger({owner,space,path,sourcePath,approved,offline,sh
     return true;
   },[location]);
   const hasPending=Boolean(ledger && Object.keys(ledger.pending??{}).length);
-  const sync=useCallback((background=false,resolution?:Resolution)=>run(async()=>{
+  const sync=useCallback((background=false,resolution?:Resolution,initial?:SourceCopy)=>run(async()=>{
     const remote=await api<Snapshot>(path,{cache:"no-store"});
+    if(initial&&(remote.envelope||cached)) throw new Error("An encrypted register already exists. Open its current copy.");
     if(background&&!remote.envelope) {
       setAutomatic(false);setNotice("The cloud copy was removed. Sync manually to publish another copy.");return;
     }
     const device=ledger??(cached?await unlock(cached):undefined);
     const previous=remote.envelope?await unlock(remote.envelope):undefined;
     if(!canWrite||(!previous&&!canManage)) throw new Error("Open the current shared copy or ask the household owner to initialize it.");
-    const source=sourcePath?await api<PrivateLedger>(sourcePath,{cache:"no-store"}):previous??device??{
+    const source=sourcePath?await api<PrivateLedger>(sourcePath,{cache:"no-store"}):initial?.source??previous??device??{
       asOf:todayISO(),currency:shared?.currency??"USD",totalEntries:0,accounts:[],envelopes:[],entries:[],
     };
     const base={...source,edits:previous?.edits??device?.edits??{},pending:undefined};
@@ -115,7 +118,8 @@ export function EncryptedLedger({owner,space,path,sourcePath,approved,offline,sh
       setNotice(persist(remote.envelope,merged.ledger)?"This device is up to date.":"Cloud ledger opened. Device storage is unavailable.");return;
     }
     const envelope=await sealLedger(owner,space,merged.ledger,secret);
-    await api(path,{method:"PUT",body:JSON.stringify({version:remote.version,envelope})},{queue:false});
+    await api(path,{method:"PUT",body:JSON.stringify({version:remote.version,envelope,sourceProof:initial?.sourceProof})},{queue:false});
+    setInitialCopy(undefined);
     setConflicts(undefined);
     setNotice(persist(envelope,merged.ledger)?"Encrypted ledger synced.":"Cloud ledger synced. Device storage is unavailable.");
   }),[cached,ledger,path,sourcePath,owner,space,secret,run,unlock,persist,canWrite,canManage,shared?.currency]);
@@ -143,6 +147,18 @@ export function EncryptedLedger({owner,space,path,sourcePath,approved,offline,sh
     {!ledger&&<>
       <Field label="Ledger recovery key"><input type={showKey?"text":"password"} value={secret} maxLength={43}
         autoComplete="off" disabled={busy} onChange={(event)=>setSecret(event.target.value)}/></Field>
+      {shared?.canManage&&!cached&&online&&secret&&<div>
+        {initialCopy?<div>
+          <p>Copy {initialCopy.source.entries.length} of {initialCopy.source.totalEntries} eligible transactions from {initialCopy.source.accounts.length} shared accounts as of {initialCopy.source.asOf}. Members with the recovery key can read the encrypted copy.</p>
+          <button type="button" className="btn-secondary" disabled={busy} onClick={()=>void sync(false,undefined,initialCopy)}>Encrypt and create shared copy</button>{" "}
+          <button type="button" className="btn-quiet" disabled={busy} onClick={()=>setInitialCopy(undefined)}>Cancel</button>
+        </div>:<button type="button" className="btn-quiet" disabled={busy} onClick={()=>void run(async()=>{
+          const current=await api<Snapshot>(path,{cache:"no-store"});
+          if(current.envelope) throw new Error("An encrypted register already exists. Open its current copy.");
+          const preview=await api<SourceCopy>(shared.sourcePath,{cache:"no-store"});
+          setInitialCopy({...preview,source:readPrivateLedger(preview.source)});
+        })}>Review shared transactions to copy</button>}
+      </div>}
       <div className="row">
         {!cached&&canManage&&<button type="button" className="btn-quiet" disabled={busy||!online} onClick={()=>{
           setSecret(createVaultKey());setShowKey(true);setNotice("Save this ledger recovery key before syncing your first copy.");

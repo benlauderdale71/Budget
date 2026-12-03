@@ -230,22 +230,29 @@ export function mountLegalDocumentCases(app: Hono, db: Database, actor: (c: Cont
     const readiness=row.sealed_checklist
       ? checklist.parse(JSON.parse(openProviderSecret(row.sealed_checklist,checklistContext(row))))
       : null;
+    const events=await db.query<{status:string;document_revision:number|null;date:string;detail:string}>(`
+      SELECT status,document_revision,date,detail FROM legal_document_events WHERE case_id=$1 AND version<=$2
+      ORDER BY version`,[row.id,row.version]);
+    const recordedRevisions=[...new Set([...events].reverse().flatMap((event)=>event.document_revision??[]))].slice(0,5);
     const documents=await db.query<{revision:number;purpose:string;filename:string;sha256:string;encrypted_payload:string}>(`
-      SELECT DISTINCT ON (purpose) revision,purpose,filename,sha256,encrypted_payload
-      FROM legal_document_revisions WHERE case_id=$1 AND revision<=$2
-      ORDER BY purpose,revision DESC`,[row.id,row.revision]);
+      SELECT revision,purpose,filename,sha256,encrypted_payload FROM legal_document_revisions
+      WHERE case_id=$1 AND revision<=$2 AND (
+        revision=ANY($3::int[]) OR revision IN (
+          SELECT max(revision) FROM legal_document_revisions WHERE case_id=$1 AND revision<=$2 GROUP BY purpose
+        )
+      ) ORDER BY purpose,revision DESC`,[row.id,row.revision,recordedRevisions]);
     const files=documents.map((document)=>({
       name:`documents/${document.purpose}-${document.revision}.pdf`,
       bytes:Buffer.from(openProviderSecret(document.encrypted_payload,aad(row,document.revision)),"base64"),
     }));
     const manifest={
       title:row.title,authority:row.jurisdiction,taxYear:row.tax_year,status:row.status,version:row.version,
-      readiness,worksheet:draft,
+      readiness,worksheet:draft,events,
       documents:documents.map(({revision,purpose,filename,sha256},index)=>({revision,purpose,filename,sha256,path:files[index].name})),
     };
     const packet=evidenceZip([
       {name:"Read-me.txt",bytes:Buffer.from(
-        "Budget HQ Pro filing packet\n\nThis ZIP contains a preparation worksheet when available and the latest saved PDF for each document purpose. Review with your tax preparer. Use your authorized filing service to sign and transmit your return and save the acknowledgment. Keep this packet private.\n")},
+        "Budget HQ Pro filing packet\n\nThis ZIP contains the saved preparation worksheet when available, filing history, up to five recent PDFs cited in that history and the latest saved PDF for each document purpose. Download older revisions individually from the case. Use your authorized filing service to sign and transmit your return and save the acknowledgment. Keep this packet private.\n")},
       {name:"Case-summary.json",bytes:Buffer.from(JSON.stringify(manifest,null,2))},
       ...files,
     ]);
@@ -253,6 +260,37 @@ export function mountLegalDocumentCases(app: Hono, db: Database, actor: (c: Cont
       "Content-Type":"application/zip","Content-Disposition":`attachment; filename="tax-${row.jurisdiction}-${row.tax_year}.zip"`,
       "Cache-Control":"no-store",
     });
+  });
+  app.get(`${base}/:id/execution-packet`,async(c)=>{
+    const {row,me}=await read(c);
+    if(row.kind!=="estate") throw new ApiError(404,"Estate case unavailable.");
+    limit(`legal-execution-packet:${me.id}`,12);
+    const [execution]=await db.query<{document_revision:number;date:string;detail:string;created_at:string}>(`
+      SELECT document_revision,date,detail,created_at FROM legal_document_events
+      WHERE case_id=$1 AND version<=$2 AND status='executed' ORDER BY version DESC LIMIT 1`,[row.id,row.version]);
+    if(!execution) throw new ApiError(409,"Record execution against a signed revision before downloading its packet.");
+    const [signed]=await db.query<{filename:string;sha256:string;encrypted_payload:string}>(`
+      SELECT filename,sha256,encrypted_payload FROM legal_document_revisions
+      WHERE case_id=$1 AND revision=$2 AND purpose='signed'`,[row.id,execution.document_revision]);
+    if(!signed) throw new ApiError(404,"The recorded signed revision is unavailable.");
+    const witnesses=await db.query(`
+      SELECT u.display_name AS name,r.signed_on,r.answered_at FROM estate_witness_requests r
+      JOIN users u ON u.id=r.witness_user_id
+      WHERE r.case_id=$1 AND r.revision=$2 AND r.signed_on=$3 AND r.withdrawn_at IS NULL AND r.decision='confirmed'
+      ORDER BY r.answered_at,r.id`,[row.id,execution.document_revision,execution.date]);
+    const events=await db.query(`
+      SELECT status,date,detail FROM legal_document_events WHERE case_id=$1 AND version<=$2
+      AND status IN ('superseded','revoked') ORDER BY version`,[row.id,row.version]);
+    const packet=evidenceZip([
+      {name:"Read-me.txt",bytes:Buffer.from("Budget HQ Pro estate execution record\n\nThis private archive contains the exact signed PDF attached to the recorded execution. Any confirmations are separate records of in-person witnessing. Consult the status in the case summary before relying on an older copy.\n")},
+      {name:"Execution-record.json",bytes:Buffer.from(JSON.stringify({
+        title:row.title,jurisdiction:row.jurisdiction,documentType:row.document_type,status:row.status,
+        execution,events,witnesses,document:{filename:signed.filename,sha256:signed.sha256,path:"Signed-document.pdf"},
+      },null,2))},
+      {name:"Signed-document.pdf",bytes:Buffer.from(openProviderSecret(signed.encrypted_payload,aad(row,execution.document_revision)),"base64")},
+    ]);
+    return c.body(new Uint8Array(packet),200,{"Content-Type":"application/zip",
+      "Content-Disposition":'attachment; filename="estate-execution-record.zip"',"Cache-Control":"no-store"});
   });
   app.put(`${base}/:id/preparation`,bodyLimit({maxSize:65536}),async(c)=>{
     const input=z.object({version,draft:preparation.nullable()}).parse(await c.req.json());
@@ -268,13 +306,17 @@ export function mountLegalDocumentCases(app: Hono, db: Database, actor: (c: Cont
         }
         if(input.draft.withholdingMinor>input.draft.wagesMinor) throw new ApiError(400,"Federal income tax withholding cannot exceed reported wages in this worksheet.");
         const {interestMinor,dividendsMinor,exemptInterestMinor}=taxInvestmentAmounts(input.draft);
-        if(input.draft.wagesMinor+interestMinor+dividendsMinor+input.draft.unemploymentMinor>20_000_000) {
+        const distributions=input.draft.capitalDistributionsMinor;
+        if(distributions&&!input.draft.capitalDistributionsReviewed) {
+          throw new ApiError(400,"Confirm that the capital gain distributions meet the Form 1040 instructions for reporting without Schedule D.");
+        }
+        if(input.draft.wagesMinor+interestMinor+dividendsMinor+distributions+input.draft.unemploymentMinor>20_000_000) {
           throw new ApiError(400,"The federal worksheet supports up to $200,000 of total taxable income before deductions.");
         }
         if(input.draft.qualifiedDividendsMinor>dividendsMinor) {
           throw new ApiError(400,"Qualified dividends cannot exceed total ordinary dividends.");
         }
-        if(input.draft.investmentWithholdingMinor>interestMinor+dividendsMinor+exemptInterestMinor) {
+        if(input.draft.investmentWithholdingMinor>interestMinor+dividendsMinor+exemptInterestMinor+distributions) {
           throw new ApiError(400,"Form 1099 withholding cannot exceed the investment income reported in this worksheet.");
         }
         if(input.draft.unemploymentWithholdingMinor>input.draft.unemploymentMinor) {
@@ -413,6 +455,15 @@ export function mountLegalDocumentCases(app: Hono, db: Database, actor: (c: Cont
       }
       if (["accepted", "rejected"].includes(input.status) && document?.purpose !== "acknowledgment") {
         throw new ApiError(400, "Attach the filing provider's acceptance or rejection acknowledgment.");
+      }
+      if(input.status==="submitted" && document && document.purpose!=="submitted-return") {
+        throw new ApiError(400,"Attach the return that was submitted.");
+      }
+      if(["accepted","rejected"].includes(input.status)) {
+        const [used]=await db.query(`
+          SELECT 1 FROM legal_document_events WHERE case_id=$1 AND document_revision=$2 AND status IN ('accepted','rejected')
+        `,[row.id,input.documentRevision]);
+        if(used) throw new ApiError(409,"Attach a new acknowledgment for the latest submission.");
       }
       const now = nowIso();
       await db.query(`INSERT INTO legal_document_events(case_id,version,status,document_revision,date,detail,created_at)

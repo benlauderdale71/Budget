@@ -72,6 +72,7 @@ struct Dashboard: Decodable {
     struct Account: Decodable, Identifiable {
         let id: String
         let name: String
+        let kind: String
         let spaceId: String
         let currency: String
         let archived: Bool
@@ -254,14 +255,15 @@ final class AppModel: NSObject, ObservableObject, ASWebAuthenticationPresentatio
         WidgetSnapshot.save(value)
         WidgetCenter.shared.reloadTimelines(ofKind:"BudgetOverview")
     }
-    func previewWallet(_ csv: String, accountId: String, householdId: String, spaceId: String) async throws -> WalletImportPreview {
+    func previewWallet(_ csv: String, accountId: String, householdId: String, spaceId: String,
+                       appleCardStatement: Bool = false) async throws -> WalletImportPreview {
         guard let active = token, let uuid = UUID(uuidString: householdId), household == householdId,
               let dashboard, dashboard.spaceId == spaceId,
               dashboard.accounts.contains(where: { $0.id == accountId && $0.spaceId == spaceId && !$0.archived })
         else { throw AppError.unavailable }
-        return try await request("api/households/\(uuid.uuidString.lowercased())/import/preview", json: [
-            "spaceId": spaceId, "accountId": accountId, "format": "csv", "text": csv,
-        ], token: active)
+        var fields = ["spaceId": spaceId, "accountId": accountId, "format": "csv", "text": csv]
+        if appleCardStatement { fields["profile"] = "apple-card" }
+        return try await request("api/households/\(uuid.uuidString.lowercased())/import/preview", json: fields, token: active)
     }
     func confirmWallet(_ batchId: String, accountId: String, householdId: String, spaceId: String, rowNumbers: [Int]) async throws -> String {
         guard let active = token, household == householdId, let home = UUID(uuidString: householdId),

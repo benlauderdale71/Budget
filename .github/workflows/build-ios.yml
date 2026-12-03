@@ -41,3 +41,25 @@ jobs:
         run: |
           xcodebuild -project ios/BudgetHQ.xcodeproj -scheme BudgetHQ-FinanceKit -configuration FinanceKit \
             -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO build
+      - name: Install and launch standard app in iPhone simulator
+        timeout-minutes: 8
+        run: |
+          set -euo pipefail
+          device="$(xcrun simctl list devices available -j | python3 -c '
+          import json, sys
+          groups = json.load(sys.stdin)["devices"]
+          phones = [device for runtime, devices in sorted(groups.items(), reverse=True)
+                    if ".iOS-" in runtime for device in devices
+                    if device["name"].startswith("iPhone")]
+          if not phones:
+              sys.exit("No iPhone simulator is available.")
+          print(next((device for device in phones if device["state"] == "Booted"), phones[0])["udid"])
+          ')"
+          xcrun simctl boot "$device" || xcrun simctl list devices booted | grep -F "$device"
+          xcodebuild -project ios/BudgetHQ.xcodeproj -scheme BudgetHQ -configuration Debug \
+            -destination "id=$device" -derivedDataPath "$RUNNER_TEMP/bhq-simulator" build
+          xcrun simctl bootstatus "$device" -b
+          app="$RUNNER_TEMP/bhq-simulator/Build/Products/Debug-iphonesimulator/BudgetHQ.app"
+          test -d "$app/PlugIns/BudgetWidget.appex"
+          xcrun simctl install "$device" "$app"
+          xcrun simctl launch "$device" com.budgethqpro.ios

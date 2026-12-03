@@ -164,22 +164,34 @@ export function mountEncryptedVault(app: Hono, db: Database, actor: (c: Context)
     if(!await isHouseholdSpace(ids)) throw new ApiError(404,"Shared encrypted ledgers are available in household spaces.");
     const [row]=await db.query<{version:number;envelope:string|null;updated_at:string}>(`SELECT version,envelope,updated_at
       FROM encrypted_shared_ledgers WHERE household_id=$1 AND space_id=$2`,ids);
-    return {ids,member:loaded.member,row};
+    return {ids,loaded,member:loaded.member,row};
   }
+  app.get(`${sharedRoute}/source`,async(c)=>c.json(await db.tx(async()=>{
+    const {loaded,row}=await sharedState(c);
+    if(loaded.member.role!=="owner") throw new ApiError(403,"Only the household owner can prepare a shared ledger copy.");
+    if(row?.envelope) throw new ApiError(409,"An encrypted register already exists.");
+    const source=ledgerSource(loaded,true);
+    return {source,sourceProof:sha256(JSON.stringify(source))};
+  })));
   app.get(sharedRoute,async(c)=>c.json(await db.tx(async()=>{
     const {row}=await sharedState(c);
     return {version:row?.version??0,envelope:row?.envelope?JSON.parse(row.envelope):null,updatedAt:row?.updated_at??null};
   })));
   app.put(sharedRoute,bodyLimit({maxSize:920000}),async(c)=>{
-    const input=z.object({version:sharedVersion,envelope:sharedEnvelope.nullable(),rotate:z.boolean().default(false)}).strict().parse(await c.req.json());
+    const input=z.object({version:sharedVersion,envelope:sharedEnvelope.nullable(),rotate:z.boolean().default(false),
+      sourceProof:z.string().regex(/^[0-9a-f]{64}$/).optional()}).strict().parse(await c.req.json());
     return c.json(await db.tx(async()=>{
-      const {ids,row,member}=await sharedState(c);
+      const {ids,row,member,loaded}=await sharedState(c);
       assertWrite(member);
       if((!row?.envelope||!input.envelope||input.rotate)&&member.role!=="owner") throw new ApiError(403,"The household owner manages the shared ledger and its key.");
       if(input.envelope&&(input.envelope.owner!==ids[0]||input.envelope.space!==ids[1])) {
         throw new ApiError(400,"The encrypted ledger belongs to a different household or space.");
       }
       if((row?.version??0)!==input.version) throw new ApiError(409,"The encrypted ledger changed. Sync again to review edits.");
+      if(input.sourceProof&&(member.role!=="owner"||!input.envelope||row?.envelope||
+        input.sourceProof!==sha256(JSON.stringify(ledgerSource(loaded,true))))) {
+        throw new ApiError(409,"The eligible transactions changed. Review the shared copy again.");
+      }
       const [stored]=await db.query<{version:number}>(`INSERT INTO encrypted_shared_ledgers(household_id,space_id,version,envelope,updated_at)
         VALUES($1,$2,$3,$4,$5) ON CONFLICT(household_id,space_id) DO UPDATE SET version=EXCLUDED.version,
         envelope=EXCLUDED.envelope,updated_at=EXCLUDED.updated_at RETURNING version`,
@@ -213,15 +225,19 @@ export function mountEncryptedVault(app: Hono, db: Database, actor: (c: Context)
   }
 }
 
-function ledgerSource({input,spaceId,budget}:Loaded) {
-  const accounts=input.accounts.filter((account)=>account.spaceId===spaceId&&!account.hidden).sort((left,right)=>left.id.localeCompare(right.id));
+function ledgerSource({input,spaceId,budget,accounts:storedAccounts}:Loaded,sharedOnly=false) {
+  const shared=sharedOnly?new Set(storedAccounts.filter((account)=>account.visibility==="shared").map((account)=>account.id)):null;
+  const accounts=input.accounts.filter((account)=>account.spaceId===spaceId&&!account.hidden&&(!shared||shared.has(account.id)))
+    .sort((left,right)=>left.id.localeCompare(right.id));
   const visible=new Set(accounts.map((account)=>account.id));
   const names=new Map(input.buckets.filter((bucket)=>!bucket.hidden).map((bucket)=>[bucket.id,bucket.name]));
-  const entries=input.transactions.filter((entry)=>visible.has(entry.accountId)||visible.has(entry.counterAccountId??""))
+  const entries=input.transactions.filter((entry)=>sharedOnly
+    ? visible.has(entry.accountId)&&(!entry.counterAccountId||visible.has(entry.counterAccountId))
+    : visible.has(entry.accountId)||visible.has(entry.counterAccountId??""))
     .sort((left,right)=>right.date.localeCompare(left.date)||right.id.localeCompare(left.id));
   return {asOf:input.asOf,currency:input.currency,totalEntries:entries.length,
     accounts:accounts.map(({id,name,currency})=>({id,name,currency})),
-    envelopes:budget.buckets.filter(({bucketId})=>names.has(bucketId)).sort((left,right)=>left.bucketId.localeCompare(right.bucketId))
+    envelopes:sharedOnly?[]:budget.buckets.filter(({bucketId})=>names.has(bucketId)).sort((left,right)=>left.bucketId.localeCompare(right.bucketId))
       .map(({bucketId,availableMinor})=>({name:names.get(bucketId),availableMinor})),
     entries:entries.slice(0,1000).map(({id,date,payee,amountMinor,currency,accountId,counterAccountId,type,bankStatus})=>({
       id,date,payee:visible.has(accountId)?payee:"Transfer",amountMinor,currency,accountId:visible.has(accountId)?accountId:null,

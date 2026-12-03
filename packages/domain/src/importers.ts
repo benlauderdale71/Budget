@@ -100,6 +100,12 @@ export interface ImportParseOptions {
 
 export const IMPORT_PROFILES: { id: string; label: string; map: ColumnMap; missing: string[] }[] = [
   {
+    id: "apple-card", label: "Apple Card (Wallet CSV)",
+    map: { date: "Transaction Date", effectiveDate: "Clearing Date", amount: "Amount (USD)", payee: "Merchant",
+      description: "Description", bankCategory: "Category", transactionType: "Type", inflowSign: "positive_out" },
+    missing: ["Card payments require transfer review. The source currency is USD."],
+  },
+  {
     id: "amfirst", label: "America’s First Federal Credit Union",
     map: { date: "Posting Date", effectiveDate: "Effective Date", amount: "Amount", payee: "Description", description: "Extended Description", bankCategory: "Transaction Category", notes: "Memo", balance: "Balance", checkNumber: "Check Number", transactionId: "Transaction ID", transactionType: "Transaction Type", postingStatus: "Posting Status", referenceNumber: "Reference Number" },
     missing: ["Bank categories are kept as reference details and can suggest an existing budget category. Transfers and credit-card payments need an account decision before import."],
@@ -286,7 +292,7 @@ export function withHeaderDefaults(header: string[], map: ColumnMap): ColumnMap 
   fill("postingStatus", ["Posting Status"]);
   fill("referenceNumber", ["Reference Number"]);
   fill("bankCategory", ["Transaction Category"]);
-  fill("category", ["Category", "Envelope", "Budget Item"]);
+  fill("category", ["Category", "Envelope", "Budget Item"].filter((name) => name.toLowerCase() !== next.bankCategory?.toLowerCase()));
   fill("notes", ["Notes", "Memo"]);
   fill("tags", ["Tags", "Labels"]);
   fill("splits", ["Splits"]);
@@ -448,6 +454,26 @@ export function mapCsv(text: string, map: ColumnMap, options: ImportParseOptions
     };
     if (parsedDate.date && amount != null) row.duplicateKey = duplicateKey({ date: parsedDate.date, amountMinor: amount, description: payee, account: row.account ?? "" });
     return row;
+  });
+}
+
+export function mapAppleCardCsv(text: string): ImportRow[] {
+  const [header] = parseCsv(text);
+  const cells = new Set(header?.map((cell) => cell.trim().toLowerCase()));
+  const required = ["transaction date", "clearing date", "description", "merchant", "category", "type", "amount (usd)"];
+  if (required.some((name) => !cells.has(name))) throw new Error("Choose the original Apple Card CSV exported from Wallet.");
+  const profile = IMPORT_PROFILES.find(({ id }) => id === "apple-card")!;
+  return mapCsv(text, profile.map, { dateOrder: "mdy", decimal: "period" }).map((row) => {
+    const type = row.transactionType?.toLowerCase();
+    const payment = type === "payment";
+    const errors = [...row.errors];
+    if (!type || (type === "purchase" && (row.amountMinor ?? 0) > 0) ||
+      (payment && (row.amountMinor ?? 0) < 0)) {
+      errors.push("Check the transaction type and amount against the original Apple Card export.");
+    }
+    return { ...row, currency: "USD", errors, requiresTransferReview: payment || row.requiresTransferReview,
+      warnings: payment && !row.requiresTransferReview
+        ? [...row.warnings, "Match this Apple Card payment to its funding account."] : row.warnings };
   });
 }
 

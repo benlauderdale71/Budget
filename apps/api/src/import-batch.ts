@@ -15,6 +15,7 @@ export interface StoredImport {
   version: 2;
   rows: ImportRow[];
   groups: ImportGroup[];
+  accountScope?: { owner: string; account: string };
   fingerprint?: string;
   result?: StoredImportResult;
   commit?: { accountId: string; rowNumbers: number[]; categoryMap: Record<string, string>; createMissingCategories: boolean; transferChoices?: Record<string, string>; keepMatches?: Record<string, string> };
@@ -41,6 +42,7 @@ export function readStoredImport(raw: string): StoredImport {
     groups: stored.groups?.length ? stored.groups : groupImportRows(rows),
     fingerprint: stored.fingerprint,
     result: stored.result,
+    accountScope: stored.accountScope,
     commit: stored.commit,
   };
 }

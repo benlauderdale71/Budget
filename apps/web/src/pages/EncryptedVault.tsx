@@ -129,7 +129,8 @@ function Vault({owner,space}: {owner:string;space:string}) {
     {(sharedRegister||(s.offline&&hasLocalRegister))&&<EncryptedLedger
       owner={s.householdId} space={space} path={scoped(s.householdId,"/encrypted-vault/shared-ledger",space)}
       approved={policy.data?.current==="approved"} offline={s.offline}
-      shared={{viewer:owner,currency:s.currency,canWrite:access.canWrite,canManage:access.role==="owner"}}/>}
+      shared={{viewer:owner,currency:s.currency,canWrite:access.canWrite,canManage:access.role==="owner",
+        sourcePath:scoped(s.householdId,"/encrypted-vault/shared-ledger/source",space)}}/>}
   </>;
 }
 

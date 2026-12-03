@@ -273,6 +273,7 @@ it("shares encrypted register ciphertext only with approved household members an
   const devices=`${f.root}/encrypted-vault/devices?spaceId=${f.spaceId}`;
   const shared=`${f.root}/encrypted-vault/shared-ledger?spaceId=${f.spaceId}`;
   const personal=`${f.root}/encrypted-vault/ledger?spaceId=${f.spaceId}`;
+  const source=`${f.root}/encrypted-vault/shared-ledger/source?spaceId=${f.spaceId}`;
   await db.query("UPDATE memberships SET role='editor' WHERE household_id=$1 AND user_id=$2",[f.hid,f.other.id]);
   expect((await f.call(shared,owner)).status).toBe(403);
   for(const [token,letter] of [[owner,"o"],[reader,"r"],[editor,"e"]]) {
@@ -280,9 +281,29 @@ it("shares encrypted register ciphertext only with approved household members an
     expect((await f.call(devices,token)).data.sharedRegister).toBe(true);
   }
   const envelope={format:2,owner:f.hid,space:f.spaceId,iv:"A".repeat(16),ciphertext:"A".repeat(50)};
+  const account=(name:string,visibility:string)=>f.call(`${f.root}/accounts`,owner,
+    {name,visibility,kind:"checking",spaceId:f.spaceId});
+  const privateAccount=await account("Private reserve","private");
+  const sharedAccount=await account("Shared salary","shared");
+  const post=(accountId:string,payee:string,counterAccountId?:string)=>f.call(`${f.root}/transactions`,owner,{
+    spaceId:f.spaceId,accountId,payee,date:f.today,amountMinor:counterAccountId?-300:300,
+    type:counterAccountId?"transfer":"income",counterAccountId,bankStatus:"posted",splits:[],
+  });
+  expect((await post(privateAccount.data.id,"Private income")).status).toBe(201);
+  expect((await post(sharedAccount.data.id,"Public income")).status).toBe(201);
+  expect((await post(sharedAccount.data.id,"Private transfer description",privateAccount.data.id)).status).toBe(201);
+  expect((await f.call(source,reader)).status).toBe(403);
+  const draft=await f.call(source,owner);
+  expect(draft.data.source.entries.map((entry:{payee:string})=>entry.payee)).toContain("Public income");
+  expect(draft.data.source.envelopes).toEqual([]);
+  expect(JSON.stringify(draft.data)).not.toMatch(/Private reserve|Private income|Private transfer description/);
+  expect((await post(sharedAccount.data.id,"Second public deposit")).status).toBe(201);
+  expect((await f.call(shared,owner,{version:0,envelope,sourceProof:draft.data.sourceProof},"PUT")).status).toBe(409);
+  const refreshed=await f.call(source,owner);
   expect((await f.call(shared,editor,{version:0,envelope},"PUT")).status).toBe(403);
   expect((await f.call(shared,owner,{version:0,envelope:{...envelope,owner:f.owner.id}},"PUT")).status).toBe(400);
-  expect((await f.call(shared,owner,{version:0,envelope},"PUT")).data).toEqual({version:1});
+  expect((await f.call(shared,owner,{version:0,envelope,sourceProof:refreshed.data.sourceProof},"PUT")).data).toEqual({version:1});
+  expect((await f.call(source,owner)).status).toBe(409);
   expect((await f.call(shared,reader)).data.envelope).toEqual(envelope);
   expect((await f.call(personal,reader)).data.envelope).toBeNull();
   const edited={...envelope,ciphertext:"B".repeat(50)};
@@ -295,6 +316,31 @@ it("shares encrypted register ciphertext only with approved household members an
   await db.query("DELETE FROM memberships WHERE household_id=$1 AND user_id=$2",[f.hid,f.helper.id]);
   expect((await f.call(shared,reader)).status).toBe(404);
   expect((await f.call(shared,owner,{version:2,envelope,rotate:true},"PUT")).data).toEqual({version:3});
+});
+
+it("imports an Apple Card statement only to the reviewed account and holds card payments",async()=>{
+  const f=await fixture(),owner=f.owner.token;
+  await db.query("UPDATE memberships SET role='editor' WHERE household_id=$1 AND user_id=$2",[f.hid,f.other.id]);
+  const account=(name:string,kind:string)=>f.call(`${f.root}/accounts`,owner,{name,kind,spaceId:f.spaceId,currency:"USD"});
+  const card=await account("Apple Card","credit_card"),different=await account("Other card","credit_card"),cash=await account("Cash","checking");
+  const text=[
+    "Transaction Date,Clearing Date,Description,Merchant,Category,Type,Amount (USD),Purchased By",
+    `${f.today},${f.today},MARKET,Market,Grocery,Purchase,12.25,Test`,
+    `${f.today},${f.today},CARD PAYMENT,Apple Card,Payment,Payment,-30.00,Test`,
+  ].join("\n");
+  const preview=(accountId:string)=>f.call(`${f.root}/import/preview`,owner,{spaceId:f.spaceId,accountId,profile:"apple-card",
+    format:"csv",text,inflowSign:"positive_in"});
+  expect((await preview(cash.data.id)).status).toBe(400);
+  const draft=await preview(card.data.id);
+  expect(draft.status).toBe(200);
+  expect(draft.data.groups[0]).toMatchObject({amountMinor:-1225,payee:"Market",currency:"USD"});
+  expect(draft.data.groups[1]).toMatchObject({amountMinor:3000,requiresTransferReview:true});
+  const commit=(token:string,accountId:string,...rowNumbers:number[])=>f.call(`${f.root}/import/${draft.data.batchId}/commit`,token,{accountId,rowNumbers});
+  expect((await commit(f.other.token,card.data.id,2)).status).toBe(404);
+  expect((await commit(owner,different.data.id,2)).status).toBe(400);
+  expect((await commit(owner,card.data.id,2,3)).status).toBe(400);
+  expect((await commit(owner,card.data.id,2)).data.created).toBe(1);
+  expect((await commit(owner,card.data.id,2)).data.duplicate).toBe(true);
 });
 
 it("sends an enrolled sandbox bank payment only after authorization and tracks the same provider transfer", async () => {
@@ -1117,6 +1163,10 @@ it("stores limited federal and Alabama preparation details privately and rejects
     payers:[{payer:"Private Brokerage",kind:"dividend",minor:500_000}]};
   expect((await f.call(`${federal}/preparation`,owner,{version:3,draft:{...payerReturn,qualifiedDividendsMinor:500_001}},"PUT")).status).toBe(400);
   expect((await f.call(`${federal}/preparation`,owner,{version:3,draft:payerReturn},"PUT")).status).toBe(200);
+  expect((await f.call(`${federal}/preparation`,owner,{version:4,
+    draft:{...payerReturn,capitalDistributionsMinor:100_000}},"PUT")).status).toBe(400);
+  expect(federalWageLines({...draft,wagesMinor:6_000_000,capitalDistributionsMinor:1_000_000,
+    capitalDistributionsReviewed:true})).toMatchObject({capitalDistributions:10_000,taxable:54_250,tax:5960});
   const data=Buffer.from("%PDF-1.4\nPrivate draft for the preparer\n%%EOF\n");
   expect((await f.call(`${federal}/revisions`,owner,{version:4,purpose:"draft",filename:"draft.pdf",data:data.toString("base64")})).status).toBe(201);
   const packet=await f.request(`${federal}/filing-packet`,owner);
@@ -1254,19 +1304,34 @@ it("keeps estate revisions and federal acknowledgments encrypted, private and ti
   expect((await status("prepared", 1)).status).toBe(200);
   expect((await status("submitted", 2)).status).toBe(200);
   expect((await status("accepted", 3)).status).toBe(400);
-  expect((await f.call(`${t}/revisions`, owner, { version: 3, purpose: "acknowledgment", filename: "acceptance.pdf", data: doc.toString("base64") })).status).toBe(201);
-  expect((await status("accepted", 4, 1)).data.status).toBe("accepted");
-  expect((await f.call(t, owner)).data.history[0]).toMatchObject({ document_revision: 1, status: "accepted" });
-  const dueOn=addDays(f.today,10), steps={dueOn,revision:1,version:5,completed:["income","acknowledgment"]};
+  expect((await f.call(`${t}/revisions`, owner, { version: 3, purpose: "acknowledgment", filename: "rejection.pdf", data: doc.toString("base64") })).status).toBe(201);
+  expect((await status("rejected", 4, 1)).data.status).toBe("rejected");
+  expect((await status("submitted", 5)).status).toBe(200);
+  expect((await status("accepted", 6, 1)).status).toBe(409);
+  const acceptance=Buffer.from("%PDF-1.4\nAcceptance for the renewed submission\n%%EOF\n");
+  expect((await f.call(`${t}/revisions`, owner, { version: 6, purpose: "acknowledgment", filename: "acceptance.pdf", data: acceptance.toString("base64") })).status).toBe(201);
+  expect((await status("accepted", 7, 2)).data.status).toBe("accepted");
+  expect((await f.call(t, owner)).data.history[0]).toMatchObject({ document_revision: 2, status: "accepted" });
+  const taxArchive=await f.request(`${t}/filing-packet`,owner);
+  expect(Buffer.from(await taxArchive.arrayBuffer()).toString()).toMatch(/acknowledgment-2\.pdf[\s\S]*acknowledgment-1\.pdf/);
+  const dueOn=addDays(f.today,10), steps={dueOn,revision:2,version:8,completed:["income","acknowledgment"]};
   expect((await f.call(`${t}/checklist`,owner,{...steps,completed:["signing"]},"PUT")).status).toBe(400);
   expect((await f.call(`${t}/checklist`,f.helper.token,steps,"PUT")).status).toBe(404);
   expect((await f.call(`${t}/checklist`,owner,steps,"PUT")).status).toBe(200);
   expect((await f.call(`${t}/checklist`,owner,steps,"PUT")).status).toBe(409);
-  expect((await f.call(t,owner)).data.checklist).toEqual({dueOn,revision:1,completed:steps.completed});
+  expect((await f.call(t,owner)).data.checklist).toEqual({dueOn,revision:2,completed:steps.completed});
   expect(JSON.stringify(await db.query("SELECT sealed_checklist FROM legal_document_cases"))).not.toContain(dueOn);
   expect((await f.call(`${e}/checklist`,owner,{dueOn,revision:1,version:3,completed:["signing"]},"PUT")).status).toBe(200);
   expect((await f.call(`${e}/revisions`,owner,{version:4,purpose:"draft",filename:"review.pdf",data:doc.toString("base64")})).status).toBe(201);
   expect((await f.call(e,owner)).data.checklist.completed).toEqual([]);
+  expect((await f.request(`${e}/execution-packet`,f.helper.token)).status).toBe(404);
+  const archive=await f.request(`${e}/execution-packet`,owner);
+  expect(archive.status).toBe(200);
+  expect(archive.headers.get("cache-control")).toBe("no-store");
+  const packet=Buffer.from(await archive.arrayBuffer());
+  expect(packet.includes(doc)).toBe(true);
+  expect(packet.toString()).toMatch(/Original kept with custodian/);
+  expect(packet.toString()).not.toContain("review.pdf");
 });
 
 it("requests and records an in-person estate witness only for the current signed revision",async()=>{

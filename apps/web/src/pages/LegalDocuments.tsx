@@ -168,6 +168,13 @@ function RequestWitness({item,submit,busy}:{item:Case;submit:(body:object)=>Prom
   </details>;
 }
 
+const officialDirectives:Record<string,string>={
+  TN:"https://www.tn.gov/content/dam/tn/health/documents/Advance_Directive_for_Health_Care.pdf",
+  GA:"https://aging.georgia.gov/get-advance-directives",
+  FL:"https://quality.healthfinder.fl.gov/report-guides/advance-directives",
+  KY:"https://www.ag.ky.gov/Resources/Consumer-Resources/seniors/Pages/Living-Wills-in-Kentucky.aspx",
+};
+
 function Guidance({ item }: { item: Case }) {
   if (item.kind === "tax") return <div className="card">
     <h2>File with the authority</h2>
@@ -182,6 +189,8 @@ function Guidance({ item }: { item: Case }) {
     {item.jurisdiction === "AL" && item.documentType === "advance-directive" ?
       <><p><a href="https://www.alabamapublichealth.gov/providerstandards/advance-directives.html" target="_blank" rel="noreferrer">Open Alabama's official advance directive instructions and forms</a></p>
         <p>Check the witness qualifications in the form and complete both witness signature lines before recording the signed revision.</p></> :
+      item.documentType==="advance-directive"&&officialDirectives[item.jurisdiction]?
+        <p><a href={officialDirectives[item.jurisdiction]} target="_blank" rel="noreferrer">Open the official state advance directive forms</a></p>:
       item.jurisdiction === "AL" && item.documentType === "will" ?
         <p><a href="https://alison.legislature.state.al.us/code-of-alabama?section=43-8-131" target="_blank" rel="noreferrer">Read Alabama's will execution statute</a></p> :
         <p>Use an official form or upload a form reviewed for the governing state and your circumstances.</p>}
@@ -211,18 +220,22 @@ function DocumentCase({ path, id, encryption, updated, deleted }: { path: (suffi
   const allowed = item.kind === "tax" ? next[item.status] ?? [] :
     item.status === "draft" ? ["executed"] : item.status === "executed" ? ["superseded", "revoked"] : [];
   const purpose = status === "executed" ? "signed" : ["accepted", "rejected"].includes(status) ? "acknowledgment" : status === "submitted" ? "submitted-return" : "";
+  const packet=item.kind==="tax"
+    ? {label:"Download tax preparer packet",suffix:"/filing-packet",name:`tax-${item.jurisdiction}-${item.taxYear}.zip`}
+    : data.history.some((event)=>event.status==="executed")
+      ? {label:"Download signed document and execution record",suffix:"/execution-packet",name:"estate-execution-record.zip"} : null;
   return <section className="card">
     <h2>{item.title}</h2><p role="status">{terms[item.status]}</p>
     {(form.error || state.error) && <ErrorNote message={form.error || state.error || ""} />}
     {uploadNote && <Notice>{uploadNote}</Notice>}
     <Guidance item={item} />
-    {item.kind==="tax"&&<p><button type="button" className="btn-secondary" disabled={busy} onClick={()=>{
+    {packet&&<p><button type="button" className="btn-secondary" disabled={busy} onClick={()=>{
       form.setError("");
       setBusy(true);
-      void downloadFile(endpoint("/filing-packet"),`tax-${item.jurisdiction}-${item.taxYear}.zip`)
-        .catch((caught)=>form.setError(caught instanceof Error?caught.message:"Could not download the filing packet."))
+      void downloadFile(endpoint(packet.suffix),packet.name)
+        .catch((caught)=>form.setError(caught instanceof Error?caught.message:"Could not download the packet."))
         .finally(()=>setBusy(false));
-    }}>Download tax preparer packet</button></p>}
+    }}>{packet.label}</button></p>}
     {item.kind==="tax"&&item.jurisdiction==="US"&&item.taxYear===2025&&<FederalPreparation key={`federal-${item.version}`}
       value={data.preparation?.form==="us-1040-w2-2025"?data.preparation:undefined}
       disabled={busy||!access.canWrite||!encryption||!["draft","prepared"].includes(item.status)}

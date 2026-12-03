@@ -6,13 +6,13 @@ import FinanceKit
 
 struct WalletReview: View {
     var body: some View {
-        #if FINANCEKIT_ENABLED
-        FinanceWallet()
-        #else
-        ContentUnavailableView("Apple Wallet connection unavailable",
-                               systemImage: "wallet.bifold",
-                               description: Text("Install the FinanceKit-enabled version after Apple approves Wallet access."))
-        #endif
+        List {
+            NavigationLink("Import an Apple Card CSV") { AppleCardStatement() }
+            #if FINANCEKIT_ENABLED
+            NavigationLink("Connect to Apple Wallet") { FinanceWallet() }
+            #endif
+        }
+        .navigationTitle("Apple Wallet")
     }
 }
 

@@ -68,6 +68,7 @@ import {
 } from "./finance.js";
 import { decorateGroups, decorateRows, importFingerprint, importLedger, importProviderId, readStoredImport, sourceGroups, summarizeCategories, type StoredImport } from "./import-batch.js";
 import { readerStatus } from "./ocr.js";
+import { mapAppleCardCsv } from "@budgetcents/domain";
 import { textPdf } from "./pdf.js";
 import { mountReceipts } from "./receipts.js";
 import { DEMO_EMAIL, DEMO_PASSWORD, ensureDemo } from "./seed.js";
@@ -1727,15 +1728,22 @@ export function createApp(db: Database) {
     const profileId = body.profile?.trim() || undefined;
     const profile = profileId ? IMPORT_PROFILES.find((item) => item.id === profileId) : undefined;
     if (profileId && !profile) throw new ApiError(400, "Choose a supported source.");
+    const appleCard = profileId === "apple-card";
+    if (appleCard && (body.format !== "csv" || !body.accountId)) {
+      throw new ApiError(400, "Choose an Apple Card CSV and its USD credit-card account.");
+    }
     await assertSpace(me.id, member.householdId, body.spaceId);
     if (body.accountId) {
       const account = await mustAccount(me.id, member.householdId, body.accountId);
       if (String(account.space_id) !== body.spaceId) throw new ApiError(400, "Choose an account in this space.");
+      if (appleCard && (account.kind !== "credit_card" || account.currency !== "USD" || num(account.archived) === 1)) {
+        throw new ApiError(400, "Choose an active USD credit-card account for Apple Card.");
+      }
     }
-    const map: ColumnMap = { ...(profile?.map ?? {}), ...cleanImportColumns(body.mapping) };
+    const map: ColumnMap = { ...(profile?.map ?? {}), ...(appleCard ? {} : cleanImportColumns(body.mapping)) };
     let rows;
     try { rows = body.format === "csv"
-      ? mapCsv(body.text, map, { dateOrder: body.dateOrder, decimal: body.decimal, inflowSign: body.inflowSign })
+      ? appleCard ? mapAppleCardCsv(body.text) : mapCsv(body.text, map, { dateOrder: body.dateOrder, decimal: body.decimal, inflowSign: body.inflowSign })
       : rowsFromBank(body.format === "ofx" ? parseOfx(body.text) : parseQif(body.text));
     } catch (error) { throw new ApiError(400, error instanceof Error ? error.message : "The file could not be read."); }
     if (rows.length > 5000) throw new ApiError(400, "This file has more than 5,000 rows. Split it and import each part. Nothing was imported.");
@@ -1751,7 +1759,8 @@ export function createApp(db: Database) {
     ]).absent;
     const report = importFieldReport(rows, []);
     const columns = body.format === "csv" ? resolvedColumnMap(body.text, map) : null;
-    const stored: StoredImport = { version: 2, rows, groups };
+    const stored: StoredImport = { version: 2, rows, groups,
+      accountScope: appleCard && body.accountId ? { owner: me.id, account: body.accountId } : undefined };
     const batchId = id();
     await db.query(`INSERT INTO import_batches (id, household_id, space_id, source, status, preview_json, created_at) VALUES ($1,$2,$3,$4,'preview',$5,$6)`, [batchId, member.householdId, body.spaceId, profileId ?? body.format, JSON.stringify(stored), nowIso()]);
     return c.json({
@@ -1798,6 +1807,7 @@ export function createApp(db: Database) {
     );
     if (!rows.length) return c.json({ batch: null });
     const stored = readStoredImport(String(rows[0].preview_json));
+    if (stored.accountScope && stored.accountScope.owner !== me.id) return c.json({ batch: null });
     const status = String(rows[0].status);
     let commit = stored.commit ?? null;
     if (commit?.accountId) {
@@ -1842,6 +1852,13 @@ export function createApp(db: Database) {
       await assertSpace(me.id, member.householdId, String(batches[0].space_id));
       if (String(account.space_id) !== String(batches[0].space_id)) throw new ApiError(400, "Choose an account in the same space as the import.");
       const stored = readStoredImport(String(batches[0].preview_json));
+      if (stored.accountScope) {
+        if (stored.accountScope.owner !== me.id) throw new ApiError(404, "Not found");
+        if (stored.accountScope.account !== body.accountId || account.kind !== "credit_card" ||
+          account.currency !== "USD" || num(account.archived) === 1) {
+          throw new ApiError(400, "Preview the Apple Card CSV again for the active destination account.");
+        }
+      }
       const status = String(batches[0].status);
       if (status === "reverted") throw new ApiError(409, "This import was undone. Preview the file again. Nothing was imported.");
       if (status === "committed") {
@@ -2014,10 +2031,11 @@ export function createApp(db: Database) {
       const batches = await db.query(`SELECT * FROM import_batches WHERE id = $1 AND household_id = $2 FOR UPDATE`, [c.req.param("batchId"), member.householdId]);
       if (!batches.length) throw new ApiError(404, "Not found");
       await assertSpace(me.id, member.householdId, String(batches[0].space_id));
+      const stored = readStoredImport(String(batches[0].preview_json));
+      if (stored.accountScope && stored.accountScope.owner !== me.id) throw new ApiError(404, "Not found");
       const status = String(batches[0].status);
       if (status === "reverted") return { reverted: 0, kept: [], keptCategories: [], archivedCategories: [], already: true, note: "This import was already undone." };
       if (status !== "committed") throw new ApiError(400, "Preview the file and confirm it before undoing it. Nothing was changed.");
-      const stored = readStoredImport(String(batches[0].preview_json));
       const txns = await db.query(`SELECT * FROM transactions WHERE household_id = $1 AND import_batch_id = $2 AND deleted = 0`, [member.householdId, batches[0].id]);
       const kept: { id: string; reason: string }[] = [];
       const remove: string[] = [];
