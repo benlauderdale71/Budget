@@ -9,6 +9,7 @@ RUN npm ci --include=dev
 
 COPY apps ./apps
 COPY packages ./packages
+COPY scripts ./scripts
 RUN npm run build
 
 FROM node:22-bookworm-slim AS runtime
