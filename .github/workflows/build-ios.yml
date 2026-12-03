@@ -42,7 +42,7 @@ jobs:
           xcodebuild -project ios/BudgetHQ.xcodeproj -scheme BudgetHQ-FinanceKit -configuration FinanceKit \
             -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO build
       - name: Install and launch standard app in iPhone simulator
-        timeout-minutes: 8
+        timeout-minutes: 12
         run: |
           set -euo pipefail
           device="$(xcrun simctl list devices available -j | python3 -c '
@@ -55,11 +55,13 @@ jobs:
               sys.exit("No iPhone simulator is available.")
           print(next((device for device in phones if device["state"] == "Booted"), phones[0])["udid"])
           ')"
-          xcrun simctl boot "$device" || xcrun simctl list devices booted | grep -F "$device"
           xcodebuild -project ios/BudgetHQ.xcodeproj -scheme BudgetHQ -configuration Debug \
-            -destination "id=$device" -derivedDataPath "$RUNNER_TEMP/bhq-simulator" build
-          xcrun simctl bootstatus "$device" -b
+            -destination "id=$device,arch=$(uname -m)" -derivedDataPath "$RUNNER_TEMP/bhq-simulator" build
           app="$RUNNER_TEMP/bhq-simulator/Build/Products/Debug-iphonesimulator/BudgetHQ.app"
-          test -d "$app/PlugIns/BudgetWidget.appex"
+          widget="$app/PlugIns/BudgetWidget.appex"
+          test -d "$widget"
+          test -n "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleName' "$app/Info.plist")"
+          test -n "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleName' "$widget/Info.plist")"
+          xcrun simctl bootstatus "$device" -b
           xcrun simctl install "$device" "$app"
           xcrun simctl launch "$device" com.budgethqpro.ios
