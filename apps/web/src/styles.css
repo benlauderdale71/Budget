@@ -431,6 +431,15 @@ td.num, th.num { text-align: right; }
 .calculator-schedule summary { cursor:pointer; padding:10px 0; font-weight:600; }
 .calculator-table-wrap { overflow:auto; max-height:25rem; }
 .calculator-table-wrap table { width:100%; white-space:nowrap; }
+.workspace-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,220px),1fr)); gap:12px; }
+.workspace-grid input,.workspace-grid select { min-width:0; width:100%; }
+.workspace-list { list-style:none; padding:0; }
+.workspace-list li { display:flex; align-items:center; flex-wrap:wrap; gap:8px 14px; padding:8px 0; border-bottom:1px solid var(--line); }
+.workspace-list small { color:var(--muted); }
+.workspace-preline { white-space:pre-wrap; overflow-wrap:anywhere; }
+.workspace-tabs,.workspace-save { margin-block:12px; }
+.workspace-editor { margin:0; padding:0; border:0; min-width:0; }
+.workspace-tabs button[aria-pressed="true"] { background:var(--teal-soft); border-color:var(--teal); }
 @media(max-width:1040px) { .calculator-scenarios.two { grid-template-columns:minmax(0,1fr); } }
 @media(max-width:540px) { .calculator-filters { grid-template-columns:minmax(0,1fr); } }
 .asset-value-choice { margin:16px 0; border:1px solid var(--line); border-radius:12px; padding:12px; min-width:0; }

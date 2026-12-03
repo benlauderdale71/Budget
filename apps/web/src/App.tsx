@@ -29,6 +29,11 @@ import { AccountDeletion, PrivacyPolicy } from "./pages/Legal.js";
 import { Loading } from "./ui.js";
 
 const FinancialCalculators = lazy(() => import("./pages/FinancialCalculators.js").then((module) => ({ default: module.FinancialCalculators })));
+const PaycheckPaymentPlanner = lazy(() => import("./pages/HouseholdPlanning.js").then((module) => ({ default: module.PaycheckPaymentPlanner })));
+const HouseholdScenarioPlanner = lazy(() => import("./pages/HouseholdPlanning.js").then((module) => ({ default: module.HouseholdScenarioPlanner })));
+const DataVerification = lazy(() => import("./pages/DataVerification.js").then((module) => ({ default: module.DataVerification })));
+const InsuranceWorkspace = lazy(() => import("./pages/InsuranceWorkspace.js").then((module) => ({ default: module.InsuranceWorkspace })));
+const FinancialHandoff = lazy(() => import("./pages/FinancialHandoff.js").then((module) => ({ default: module.FinancialHandoff })));
 
 interface InstallPrompt extends Event {
   prompt: () => Promise<void>;
@@ -172,6 +177,11 @@ export function App() {
         <Route path="/catch-up" element={<CatchUp/>}/>
         <Route path="/forecast" element={<Forecast />} />
         <Route path="/calculators" element={<Suspense fallback={<Loading label="Loading financial calculators" />}><FinancialCalculators /></Suspense>} />
+        <Route path="/payment-planner" element={<Suspense fallback={<Loading />}><PaycheckPaymentPlanner /></Suspense>} />
+        <Route path="/what-if" element={<Suspense fallback={<Loading />}><HouseholdScenarioPlanner /></Suspense>} />
+        <Route path="/data-verification" element={<Suspense fallback={<Loading />}><DataVerification /></Suspense>} />
+        <Route path="/insurance" element={<Suspense fallback={<Loading />}><InsuranceWorkspace /></Suspense>} />
+        <Route path="/financial-handoff" element={<Suspense fallback={<Loading />}><FinancialHandoff /></Suspense>} />
         <Route path="/receipts" element={<Receipts />} />
         <Route path="/paychecks" element={<Paychecks />} />
         <Route path="/calendar" element={<CalendarPage />} />

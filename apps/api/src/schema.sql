@@ -1154,6 +1154,21 @@ CREATE TABLE IF NOT EXISTS catch_up_plans (
   terms_json text NOT NULL, version integer NOT NULL,
   PRIMARY KEY (account_id,user_id)
 );
+CREATE TABLE IF NOT EXISTS planning_workspaces (
+  id text PRIMARY KEY,
+  household_id text NOT NULL REFERENCES households(id) ON DELETE CASCADE,
+  space_id text NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+  owner_user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  recipient_user_id text REFERENCES users(id) ON DELETE SET NULL,
+  expires_on text,
+  kind text NOT NULL,
+  title text NOT NULL,
+  payload_json text NOT NULL,
+  version integer NOT NULL DEFAULT 1,
+  updated_at text NOT NULL
+);
+CREATE INDEX IF NOT EXISTS planning_workspaces_owner ON planning_workspaces(household_id,space_id,owner_user_id);
+CREATE INDEX IF NOT EXISTS planning_workspaces_recipient ON planning_workspaces(household_id,recipient_user_id,expires_on);
 CREATE TABLE IF NOT EXISTS merchant_corrections (
   id text PRIMARY KEY, account_id text NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
   creator_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE, merchant_key text NOT NULL,

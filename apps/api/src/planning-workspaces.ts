@@ -1,0 +1,240 @@
+import type { Context, Hono } from "hono";
+import { bodyLimit } from "hono/body-limit";
+import { z } from "zod";
+import { addDays, displayBalance, isIsoDate, isOnBudgetCash, localDate, type WorkspacePayload, type WorkspaceRecord } from "@budgetcents/domain";
+import { id, nowIso, sha256 } from "./crypto.js";
+import type { Database } from "./db.js";
+import { ApiError, audit, guidanceFor, loadSpace, lockHousehold, requireMember, type Actor } from "./finance.js";
+import { coverageFor } from "./household-tools.js";
+import { expectedIncomeEvents } from "./income.js";
+import { evidenceZip } from "./evidence-zip.js";
+
+const identifier = z.string().min(1).max(180);
+const label = z.string().trim().min(1).max(150);
+const small = z.string().trim().max(500);
+const notes = z.string().max(6000);
+const date = z.string().refine(isIsoDate, "Enter a valid date.");
+const optionalDate = z.union([date, z.literal("")]);
+const money = z.number().int().min(0).max(1e13);
+const signedMoney = z.number().int().min(-1e13).max(1e13);
+const ids = z.array(identifier).max(100).refine((values) => new Set(values).size === values.length, "Each item can be selected once.");
+const task = z.object({ key: identifier, label, date: optionalDate, owner: small, done: z.boolean(), amountMinor: money.optional() });
+const tasks = z.array(task).max(100).refine((values) => new Set(values.map((item) => item.key)).size === values.length, "Each task needs a unique identifier.");
+const horizon = z.number().int().min(7).max(180);
+const rule = z.object({ id: identifier, defer: z.boolean(), feeMinor: money, annualRate: z.number().min(0).max(1000) });
+const payload = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("payments"), accountId: identifier, days: horizon, bufferMinor: money, essentialsMinor: money, useExpectedPay: z.boolean(), rules: z.array(rule).max(150), goal: z.enum(["deadline", "fees", "interest", "smallest"]), tasks }),
+  z.object({ kind: z.literal("scenario"), accountId: z.string().max(180), days: horizon, includeExpectedIncome: z.boolean(), changes: z.array(z.object({ key: identifier, label, date, amountMinor: signedMoney, kind: z.enum(["income", "expense", "goal", "debt"]), replacesId: identifier.optional(), interestChangeMinor: signedMoney.optional(), goalId: identifier.optional() })).max(100).refine((items) => {
+    const targets = items.flatMap((item) => item.replacesId ? [item.replacesId] : []);
+    return new Set(targets).size === targets.length && new Set(items.map((item) => item.key)).size === items.length;
+  }, "Each existing forecast event may be changed once."), tasks }),
+  z.object({ kind: z.literal("policy"), insurer: label, policyReference: small, contact: small, renews: optionalDate, deductibleMinor: money, limitMinor: money, basis: z.enum(["replacement", "actual-cash-value", "unknown"]), riders: notes, notes }),
+  z.object({ kind: z.literal("claim"), policyId: z.string().max(180), incidentDate: date, reference: small, status: z.enum(["preparing", "submitted", "settled"]), items: z.array(z.object({ assetId: identifier, name: label, serial: small, condition: small, quantity: z.number().int().min(1).max(1e6), resaleMinor: money.nullable(), replacementMinor: money.nullable(), valuationDate: optionalDate, documentIds: ids })).max(90).refine((items) => new Set(items.map((item) => item.assetId)).size === items.length, "Select an asset only once."), expenseIds: ids, reimbursementIds: ids, notes }),
+  z.object({ kind: z.literal("handoff"), recipientId: z.string().max(180), expires: optionalDate, tasks, contacts: notes, instructions: notes, documentIds: ids }),
+]);
+type Row = { id: string; household_id: string; space_id: string; owner_user_id: string; recipient_user_id: string | null; expires_on: string | null; kind: WorkspacePayload["kind"]; title: string; payload_json: string; version: number; updated_at: string };
+type Evidence = { id: string; filename: string; data_base64: string };
+
+function view(row: Row, userId: string): WorkspaceRecord {
+  return { id: row.id, title: row.title, version: Number(row.version), updatedAt: row.updated_at, owned: row.owner_user_id === userId, payload: payload.parse(JSON.parse(row.payload_json)) };
+}
+
+export function mountPlanningWorkspaces(app: Hono, db: Database, actor: (context: Context) => Promise<Actor>) {
+  const base = "/api/households/:hid/planning-workspaces";
+  app.use(base, bodyLimit({ maxSize: 160_000 }));
+  app.use(`${base}/documents`, bodyLimit({ maxSize: 8_200_000 }));
+  async function context(c: Context) {
+    const me = await actor(c), hid = c.req.param("hid")!;
+    const member = await requireMember(db, me.id, hid);
+    return { me, hid, today: localDate(member.timeZone) };
+  }
+  async function readRow(hid: string, userId: string, today: string, recordId: string) {
+    const [row] = await db.query<Row>(`SELECT w.* FROM planning_workspaces w WHERE w.household_id=$1 AND w.id=$2 AND (
+      w.owner_user_id=$3 OR (w.kind='handoff' AND w.recipient_user_id=$3 AND w.expires_on>=$4
+        AND EXISTS (SELECT 1 FROM memberships m WHERE m.household_id=w.household_id AND m.user_id=w.owner_user_id)
+        AND EXISTS (SELECT 1 FROM users u WHERE u.id=$3 AND u.email_verified_at IS NOT NULL AND u.deleted_at IS NULL)))`, [hid, recordId, userId, today]);
+    if (!row) throw new ApiError(404, "Planning record unavailable.");
+    return row;
+  }
+
+  app.get(`${base}/snapshot`, async (c) => {
+    const { me, hid } = await context(c);
+    const days = horizon.parse(Number(c.req.query("days") ?? 45));
+    const loaded = await loadSpace(db, me, hid, c.req.query("spaceId"));
+    const accountId = c.req.query("accountId") || "";
+    const accounts = loaded.input.accounts.filter((account) => loaded.visibleAccountIds.has(account.id) && isOnBudgetCash(account) && account.currency === loaded.member.currency);
+    const account = accounts.find((item) => item.id === accountId);
+    if (accountId && !account) throw new ApiError(404, "Cash account unavailable.");
+    const start = loaded.input.asOf;
+    const events = [...guidanceFor(loaded, days).events, ...await expectedIncomeEvents(db, me, hid, loaded.spaceId, start)]
+      .filter((event) => event.date >= start && event.date < addDays(start, days) && (!accountId || event.accountId === accountId));
+    const coverage = await coverageFor(db, loaded, Number(start.slice(0, 4)), accountId || undefined);
+    const watched = coverage.accounts.filter((item) => !accountId ? coverage.requiredAccountIds.includes(item.accountId) : item.accountId === accountId);
+    const unverified = watched.filter((item) => !item.statements.some((statement) => statement.verified && statement.end >= addDays(start, -45))).map(({ accountId, name }) => ({ accountId, name }));
+    const goalRows = await db.query<{ id: string; bucket_id: string; name: string; target_minor: number; target_date: string | null }>("SELECT id,bucket_id,name,target_minor,target_date FROM goals WHERE space_id=$1 AND archived=0 ORDER BY name,id", [loaded.spaceId]);
+    const goals = goalRows.flatMap((goal) => {
+      const bucket = loaded.budget.buckets.find((item) => item.bucketId === goal.bucket_id);
+      return bucket ? [{ id: goal.id, name: goal.name, targetMinor: Number(goal.target_minor), targetDate: goal.target_date, availableMinor: bucket.availableMinor }] : [];
+    });
+    c.header("Cache-Control", "no-store");
+    return c.json({ asOf: start, days, startingMinor: account ? displayBalance(account, loaded.balanceTransactions, start) : loaded.budget.cashPoolMinor,
+      events, accounts: accounts.map(({ id, name }) => ({ id, name })), unverified, goals, currency: loaded.member.currency, spaceId: loaded.spaceId });
+  });
+
+  app.get(`${base}/verification`, async (c) => {
+    const { me, hid } = await context(c);
+    const loaded = await loadSpace(db, me, hid, c.req.query("spaceId"));
+    const year = z.coerce.number().int().min(1900).max(2200).parse(c.req.query("year") ?? loaded.input.asOf.slice(0, 4));
+    const coverage = await coverageFor(db, loaded, year);
+    const links = await db.query<{ label: string; last_fetch_at: string | null }>("SELECT label,last_fetch_at FROM bank_links WHERE household_id=$1 AND user_id=$2 AND revoked_at IS NULL", [hid, me.id]);
+    const accounts = coverage.accounts.map((account) => {
+      const transactions = loaded.balanceTransactions.filter((txn) => !txn.deleted && txn.accountId === account.accountId && txn.date.startsWith(`${year}-`));
+      const candidates = new Map<string, typeof transactions>();
+      for (const txn of transactions) {
+        if (txn.bankStatus !== "posted" || !txn.importBatchId || txn.type === "opening" || txn.counterAccountId || !txn.payee.trim()) continue;
+        const key = `${txn.date}:${txn.amountMinor}:${txn.payee.trim().toLowerCase()}`;
+        candidates.set(key, [...(candidates.get(key) ?? []), txn]);
+      }
+      const overlap = [...candidates.values()].filter((rows) => new Set(rows.map((txn) => txn.importBatchId)).size > 1).slice(0, 50)
+        .map((rows) => ({ date: rows[0].date, payee: rows[0].payee, amountMinor: rows[0].amountMinor, ids: rows.slice(0, 50).map((txn) => txn.id) }));
+      return { ...account, pending: transactions.filter((txn) => txn.bankStatus === "pending").length,
+        posted: transactions.filter((txn) => txn.bankStatus === "posted" && txn.type !== "opening").length,
+        sources: { file: transactions.filter((txn) => !!txn.importBatchId).length, linked: transactions.filter((txn) => !txn.importBatchId && !!txn.providerTransactionId).length, manual: transactions.filter((txn) => !txn.importBatchId && !txn.providerTransactionId && txn.type !== "opening").length }, overlap };
+    });
+    c.header("Cache-Control", "no-store");
+    return c.json({ ...coverage, accounts, asOf: loaded.input.asOf, links: links.map((link) => ({ name: link.label, lastFetch: link.last_fetch_at, stale: !link.last_fetch_at || link.last_fetch_at.slice(0, 10) < addDays(loaded.input.asOf, -3) })) });
+  });
+
+  app.get(base, async (c) => {
+    const { me, hid, today } = await context(c);
+    const loaded = await loadSpace(db, me, hid, c.req.query("spaceId"));
+    const rows = await db.query<Row>(`SELECT w.* FROM planning_workspaces w WHERE w.household_id=$1 AND (
+      (w.owner_user_id=$2 AND w.space_id=$3) OR (w.kind='handoff' AND w.recipient_user_id=$2 AND w.expires_on>=$4
+      AND EXISTS (SELECT 1 FROM memberships m WHERE m.household_id=w.household_id AND m.user_id=w.owner_user_id)
+      AND EXISTS (SELECT 1 FROM users u WHERE u.id=$2 AND u.email_verified_at IS NOT NULL AND u.deleted_at IS NULL))) ORDER BY updated_at DESC,id`, [hid, me.id, loaded.spaceId, today]);
+    const recipients = await db.query<{ id: string; name: string }>(`SELECT u.id,u.display_name AS name FROM memberships m JOIN users u ON u.id=m.user_id
+      WHERE m.household_id=$1 AND u.id<>$2 AND u.email_verified_at IS NOT NULL AND u.deleted_at IS NULL ORDER BY u.display_name,u.id`, [hid, me.id]);
+    c.header("Cache-Control", "no-store");
+    const records = await Promise.all(rows.map(async (row) => {
+      const record = view(row, me.id);
+      if (record.payload.kind !== "handoff" || !record.payload.documentIds.length) return record;
+      const documents = await db.query<{ id: string; filename: string }>("SELECT id,filename FROM physical_asset_documents WHERE household_id=$1 AND owner_user_id=$2 AND id=ANY($3::text[])", [hid, row.owner_user_id, record.payload.documentIds]);
+      return { ...record, documents };
+    }));
+    return c.json({ records, recipients });
+  });
+
+  app.get(`${base}/documents`, async (c) => {
+    const { me, hid } = await context(c);
+    const documents = await db.query<{ id: string; filename: string }>(`SELECT id,filename FROM physical_asset_documents WHERE household_id=$1 AND owner_user_id=$2
+      AND lower(filename) ~ '\\.(pdf|png|jpe?g|webp|txt)$' ORDER BY created_at DESC,id LIMIT 600`, [hid, me.id]);
+    c.header("Cache-Control", "no-store");
+    return c.json({ documents });
+  });
+
+  app.post(`${base}/documents`, async (c) => {
+    const { me, hid } = await context(c);
+    const form = await c.req.parseBody();
+    const raw = form.file;
+    if (!(raw instanceof File) || !raw.size || raw.size > 8_000_000 || !/\.(pdf|png|jpe?g|webp|txt)$/i.test(raw.name)) throw new ApiError(400, "Choose a PDF, PNG, JPEG, WebP or text file up to 8 MB.");
+    const filename = raw.name.replace(/[\x00-\x1f\x7f/\\]/g, "_").slice(0, 180);
+    const bytes = Buffer.from(await raw.arrayBuffer());
+    const fingerprint = sha256(bytes.toString("base64"));
+    return c.json(await db.tx(async () => {
+      await lockHousehold(db, hid);
+      await requireMember(db, me.id, hid);
+      const [existing] = await db.query<{ id: string; filename: string }>("SELECT id,filename FROM physical_asset_documents WHERE household_id=$1 AND owner_user_id=$2 AND fingerprint=$3", [hid, me.id, fingerprint]);
+      if (existing) return existing;
+      const [usage] = await db.query<{ total: number }>("SELECT COALESCE(SUM(size_bytes),0) AS total FROM physical_asset_documents WHERE household_id=$1", [hid]);
+      if (Number(usage.total) + bytes.length > 100_000_000) throw new ApiError(400, "This household has reached its 100 MB document limit.");
+      const documentId = id();
+      await db.query("INSERT INTO physical_asset_documents(id,household_id,owner_user_id,filename,data_base64,fingerprint,size_bytes,created_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8)", [documentId, hid, me.id, filename, bytes.toString("base64"), fingerprint, bytes.length, nowIso()]);
+      return { id: documentId, filename };
+    }), 201);
+  });
+
+  app.post(base, async (c) => {
+    const { me, hid, today } = await context(c);
+    const body = z.object({ id: identifier.optional(), version: z.number().int().positive().optional(), title: label, payload }).parse(await c.req.json());
+    return c.json(await db.tx(async () => {
+      await lockHousehold(db, hid);
+      const loaded = await loadSpace(db, me, hid, c.req.query("spaceId"));
+      const value = body.payload;
+      let recipient: string | null = null, expires: string | null = null;
+      if (value.kind === "handoff" && value.recipientId) {
+        const verified = await db.query(`SELECT u.id FROM memberships m JOIN users u ON u.id=m.user_id AND u.email_verified_at IS NOT NULL AND u.deleted_at IS NULL
+          WHERE m.household_id=$1 AND m.user_id=$2 AND u.id<>$3`, [hid, value.recipientId, me.id]);
+        if (!verified.length || !value.expires || value.expires < today || value.expires > addDays(today, 90)) throw new ApiError(400, "Choose an active, verified household member and an expiration within 90 days.");
+        recipient = value.recipientId;
+        expires = value.expires;
+      }
+      const selected = value.kind === "handoff" ? value.documentIds : value.kind === "claim" ? [...new Set(value.items.flatMap((item) => item.documentIds))] : [];
+      if (selected.length) {
+        const allowed = await db.query("SELECT id FROM physical_asset_documents WHERE owner_user_id=$1 AND household_id=$2 AND id=ANY($3::text[])", [me.id, hid, selected]);
+        if (allowed.length !== selected.length) throw new ApiError(400, "Choose only documents you own in this household.");
+      }
+      if (value.kind === "claim") {
+        const overlap = value.expenseIds.some((txnId) => value.reimbursementIds.includes(txnId));
+        const visible = new Map(loaded.input.transactions.filter((txn) => !txn.deleted && txn.bankStatus === "posted" && !txn.accountId.startsWith("redacted:") && !txn.counterAccountId && !["opening", "transfer", "cc_payment"].includes(txn.type)).map((txn) => [txn.id, txn.amountMinor]));
+        if (overlap || value.expenseIds.some((txnId) => (visible.get(txnId) ?? 0) >= 0) || value.reimbursementIds.some((txnId) => (visible.get(txnId) ?? 0) <= 0)) throw new ApiError(400, "Select distinct, visible posted expenses and reimbursements.");
+        if (value.policyId && !(await db.query("SELECT id FROM planning_workspaces WHERE id=$1 AND household_id=$2 AND space_id=$3 AND owner_user_id=$4 AND kind='policy'", [value.policyId, hid, loaded.spaceId, me.id])).length) throw new ApiError(400, "Choose an available policy in this workspace.");
+      }
+      if (body.id) {
+        const [updated] = await db.query<Row>(`UPDATE planning_workspaces SET title=$1,payload_json=$2,recipient_user_id=$3,expires_on=$4,updated_at=$5,version=version+1
+          WHERE id=$6 AND household_id=$7 AND space_id=$8 AND owner_user_id=$9 AND version=$10 AND kind=$11 RETURNING *`,
+        [body.title, JSON.stringify(value), recipient, expires, nowIso(), body.id, hid, loaded.spaceId, me.id, body.version ?? -1, value.kind]);
+        if (!updated) throw new ApiError(409, "This record changed or is unavailable. Reload the workspace before saving.");
+        if (value.kind === "handoff") await audit(db, hid, me.id, "handoff.update", "Updated household handoff access", "planning_workspace", updated.id, { visibility: "private", ownerUserId: me.id });
+        return view(updated, me.id);
+      }
+      const [count] = await db.query<{ total: number }>("SELECT COUNT(*) AS total FROM planning_workspaces WHERE household_id=$1 AND owner_user_id=$2", [hid, me.id]);
+      if (Number(count.total) >= 100) throw new ApiError(400, "Remove an old record before saving more than 100 planning records.");
+      const [created] = await db.query<Row>(`INSERT INTO planning_workspaces(id,household_id,space_id,owner_user_id,recipient_user_id,expires_on,kind,title,payload_json,updated_at)
+        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING *`, [id(), hid, loaded.spaceId, me.id, recipient, expires, value.kind, body.title, JSON.stringify(value), nowIso()]);
+      if (value.kind === "handoff") await audit(db, hid, me.id, "handoff.create", "Saved household handoff", "planning_workspace", created.id, { visibility: "private", ownerUserId: me.id });
+      return view(created, me.id);
+    }));
+  });
+
+  app.delete(`${base}/:recordId`, async (c) => {
+    const { me, hid } = await context(c);
+    const version = z.coerce.number().int().positive().parse(c.req.query("version"));
+    const removed = await db.query("DELETE FROM planning_workspaces WHERE id=$1 AND household_id=$2 AND owner_user_id=$3 AND version=$4 RETURNING id", [c.req.param("recordId"), hid, me.id, version]);
+    if (!removed.length) throw new ApiError(409, "The record changed or is unavailable.");
+    return c.json({ ok: true });
+  });
+
+  app.get(`${base}/:recordId/document/:documentId`, async (c) => {
+    const { me, hid, today } = await context(c);
+    const row = await readRow(hid, me.id, today, c.req.param("recordId"));
+    if (me.privacyMode) throw new ApiError(403, "Show amounts before downloading a document.");
+    const { payload: value } = view(row, me.id);
+    const documentId = c.req.param("documentId");
+    if (value.kind !== "handoff" || !value.documentIds.includes(documentId)) throw new ApiError(404, "Document unavailable.");
+    const [document] = await db.query<Evidence>("SELECT id,filename,data_base64 FROM physical_asset_documents WHERE id=$1 AND household_id=$2 AND owner_user_id=$3", [documentId, hid, row.owner_user_id]);
+    if (!document) throw new ApiError(404, "Document unavailable.");
+    const filename = encodeURIComponent(document.filename).replace(/['()*]/g, (character) => `%${character.charCodeAt(0).toString(16)}`);
+    return c.body(Uint8Array.from(Buffer.from(document.data_base64, "base64")), 200, { "Cache-Control": "no-store", "Content-Type": "application/octet-stream", "X-Content-Type-Options": "nosniff", "Content-Disposition": `attachment; filename*=UTF-8''${filename}` });
+  });
+
+  app.get(`${base}/:recordId/evidence`, async (c) => {
+    const { me, hid, today } = await context(c);
+    const row = await readRow(hid, me.id, today, c.req.param("recordId"));
+    if (me.privacyMode) throw new ApiError(403, "Show amounts before exporting claim evidence.");
+    const record = view(row, me.id), value = record.payload;
+    if (!record.owned || value.kind !== "claim") throw new ApiError(404, "Claim unavailable.");
+    const selected = [...new Set(value.items.flatMap((item) => item.documentIds))];
+    const [size] = await db.query<{ bytes: number }>("SELECT COALESCE(SUM(size_bytes),0) AS bytes FROM physical_asset_documents WHERE household_id=$1 AND owner_user_id=$2 AND id=ANY($3::text[])", [hid, me.id, selected]);
+    if (Number(size.bytes) > 25_000_000) throw new ApiError(400, "The packet exceeds 25 MB. Deselect some evidence files and try again.");
+    const evidence = await db.query<Evidence>("SELECT id,filename,data_base64 FROM physical_asset_documents WHERE household_id=$1 AND owner_user_id=$2 AND id=ANY($3::text[]) ORDER BY id", [hid, me.id, selected]);
+    const policyRows = value.policyId ? await db.query<Row>("SELECT * FROM planning_workspaces WHERE id=$1 AND household_id=$2 AND owner_user_id=$3 AND space_id=$4 AND kind='policy'", [value.policyId, hid, me.id, row.space_id]) : [];
+    const policy = policyRows[0] ? view(policyRows[0], me.id).payload : null;
+    const loaded = await loadSpace(db, me, hid, row.space_id);
+    const ledger = loaded.input.transactions.filter((txn) => !txn.deleted && !txn.accountId.startsWith("redacted:") && (value.expenseIds.includes(txn.id) || value.reimbursementIds.includes(txn.id)))
+      .map(({ id: transactionId, date: postedDate, payee, amountMinor, currency }) => ({ id: transactionId, postedDate, payee, amountMinor, currency, category: value.expenseIds.includes(transactionId) ? "expense" : "reimbursement" }));
+    const packet = { exportedAt: nowIso(), title: record.title, currency: loaded.member.currency, claim: value, policy, ledger, files: evidence.map((file, index) => ({ id: file.id, name: `evidence/${index + 1}-${file.filename.replace(/[^\p{L}\p{N}._ -]/gu, "_")}` })), unavailableDocumentIds: selected.filter((documentId) => !evidence.some((file) => file.id === documentId)) };
+    const overview = [record.title, `Incident date: ${value.incidentDate}`, `Claim reference: ${value.reference}`, `Status: ${value.status}`, "", ...value.items.map((item) => `${item.quantity} × ${item.name} | Serial ${item.serial || "unrecorded"} | ${item.condition || "condition unrecorded"}`), "", value.notes, "", "See evidence.json for entered amounts in currency minor units, policy details and attachment mappings."].join("\n");
+    const file = evidenceZip([{ name: "claim-summary.txt", bytes: Buffer.from(overview) }, { name: "evidence.json", bytes: Buffer.from(JSON.stringify(packet, null, 2)) }, ...evidence.map((item, index) => ({ name: packet.files[index].name, bytes: Buffer.from(item.data_base64, "base64") }))]);
+    return c.body(Uint8Array.from(file), 200, { "Cache-Control": "no-store", "Content-Type": "application/zip", "Content-Disposition": 'attachment; filename="claim-evidence.zip"' });
+  });
+}

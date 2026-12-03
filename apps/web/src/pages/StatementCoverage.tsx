@@ -22,7 +22,7 @@ export function StatementCoverage() {
     if (value) next.set(key,value); else next.delete(key);
     setParams(next);
   }
-  return <Page title="Statement coverage" lede="Compare each account’s posted ledger with the dates and closing balance on your statement.">
+  return <Page title="Statement coverage" lede="Compare each account's posted ledger with the dates and closing balance on your statement." actions={<Link to="/data-verification" className="btn-secondary">Financial data verification</Link>}>
     <div className="row"><form className="row" key={year} onSubmit={e=>{e.preventDefault();change("year",String(new FormData(e.currentTarget).get("year")));}}>
       <Field label="Year"><input type="number" name="year" min="1900" max="2200" defaultValue={year} required/></Field><button className="btn-secondary">Show year</button>
     </form><Field label="Account"><select value={selected} onChange={e=>change("accountId",e.target.value)}><option value="">All accounts</option>{data?.accounts.map(a=><option key={a.accountId} value={a.accountId}>{a.name}</option>)}</select></Field></div>

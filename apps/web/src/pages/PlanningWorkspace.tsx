@@ -1,0 +1,91 @@
+import { useEffect, useState, type ReactNode } from "react";
+import type { WorkspacePayload, WorkspaceRecord } from "@budgetcents/domain";
+import { api } from "../api.js";
+import { scoped, useSession } from "../session.js";
+import { ErrorNote, Field, Loading, Notice, useLoad } from "../ui.js";
+
+export type SavedWorkspace = WorkspaceRecord & { documents?: Array<{ id: string; filename: string }> };
+export type WorkspaceList = { records: SavedWorkspace[]; recipients: Array<{ id: string; name: string }> };
+
+export function useWorkspaces(refreshHandoffs = false) {
+  const session = useSession();
+  const [refresh, setRefresh] = useState(0);
+  const url = scoped(session.householdId, "/planning-workspaces", session.spaceId);
+  useEffect(() => {
+    if (!refreshHandoffs || session.offline) return;
+    const update = () => { if (!document.hidden) setRefresh((value) => value + 1); };
+    const timer = window.setInterval(update, 15000);
+    document.addEventListener("visibilitychange", update);
+    return () => { window.clearInterval(timer); document.removeEventListener("visibilitychange", update); };
+  }, [refreshHandoffs, session.offline]);
+  const state = useLoad(async () => ({ url, list: await api<WorkspaceList>(url, { cache: "no-store" }) }), [url, session.tick, session.incomingRevision, refresh, session.offline]);
+  return { url, state, list: state.data?.url === url ? state.data.list : undefined };
+}
+
+export function WorkspaceLibrary<T extends WorkspacePayload>({ kind, empty, createTitle, render }: {
+  kind: T["kind"]; empty: T; createTitle: string;
+  render: (options: { value: T; change: (value: T) => void; record?: SavedWorkspace; list: WorkspaceList; busy: boolean }) => ReactNode;
+}) {
+  const session = useSession();
+  const workspace = useWorkspaces(kind === "handoff");
+  const [selection, setSelection] = useState("");
+  const [record, setRecord] = useState<SavedWorkspace>();
+  const [title, setTitle] = useState(createTitle);
+  const [value, setValue] = useState<T>(empty);
+  const [busy, setBusy] = useState(false);
+  const [feedback, setFeedback] = useState("");
+  const [error, setError] = useState("");
+  const [dirty, setDirty] = useState(false);
+  const available = workspace.list?.records.filter((item) => item.payload.kind === kind) ?? [];
+  const current = available.find((item) => item.id === selection);
+  const receivedMissing = !!record && !record.owned && (!current || session.offline);
+
+  function select(id: string) {
+    if (dirty && !window.confirm("Discard unsaved changes to this planning record?")) return;
+    const chosen = available.find((item) => item.id === id);
+    setSelection(id); setRecord(chosen); setTitle(chosen?.title ?? createTitle);
+    setValue(chosen ? chosen.payload as T : empty); setFeedback(""); setError(""); setDirty(false);
+  }
+
+  async function save() {
+    setBusy(true); setError(""); setFeedback("");
+    try {
+      const saved = await api<SavedWorkspace>(workspace.url, { method: "POST", body: JSON.stringify({ id: record?.id, version: record?.version, title, payload: value }) }, { queue: false });
+      setRecord(saved); setSelection(saved.id); setTitle(saved.title); setValue(saved.payload as T); setDirty(false); setFeedback("Saved."); session.bump();
+    } catch (caught) { setError(caught instanceof Error ? caught.message : "Could not save this planning record."); }
+    finally { setBusy(false); }
+  }
+
+  async function remove() {
+    if (!record || !window.confirm(`Delete ${record.title}?`)) return;
+    setBusy(true); setError("");
+    try {
+      await api(scoped(session.householdId, `/planning-workspaces/${record.id}?version=${record.version}`, session.spaceId), { method: "DELETE" }, { queue: false });
+      setRecord(undefined); setSelection(""); setTitle(createTitle); setValue(empty); setDirty(false); setFeedback("Deleted."); session.bump();
+    } catch (caught) { setError(caught instanceof Error ? caught.message : "Could not delete this planning record."); }
+    finally { setBusy(false); }
+  }
+
+  if (!workspace.list) return workspace.state.error ? <ErrorNote message={workspace.state.error} onRetry={session.bump} /> : <Loading label="Opening workspace" />;
+  const displayRecord = record?.owned ? record : current;
+  const received = !!displayRecord && !displayRecord.owned;
+  return <>
+    <div className="card row">
+      <Field label="Saved records"><select value={selection} disabled={busy} onChange={(event) => select(event.target.value)}>
+        <option value="">New record</option>
+        {record && !current ? <option value={record.id}>{record.title}</option> : null}
+        {available.map((item) => <option key={item.id} value={item.id}>{item.title}{item.owned ? "" : " · Shared with you"}</option>)}
+      </select></Field>
+      {received ? <strong>{displayRecord.title}</strong> : !receivedMissing ? <Field label="Record name"><input maxLength={150} value={title} disabled={busy} onChange={(event) => { setTitle(event.target.value); setDirty(true); }} /></Field> : null}
+    </div>
+    {receivedMissing ? <Notice kind="bad">This handoff is unavailable. Reconnect or ask the owner to verify access.</Notice> : <fieldset className="workspace-editor" disabled={busy}>
+      {render({ value: received ? displayRecord.payload as T : value, change: (next) => { setValue(next); setDirty(true); setFeedback(""); }, record: displayRecord, list: workspace.list, busy })}
+    </fieldset>}
+    {!received && !receivedMissing ? <div className="row workspace-save">
+      <button className="btn" type="button" disabled={busy || session.offline || !title.trim() || !dirty} onClick={save}>{kind === "handoff" && "recipientId" in value && value.recipientId ? "Save and share handoff" : "Save record"}</button>
+      {record?.owned ? <button className="btn-quiet" type="button" disabled={busy || session.offline} onClick={remove}>Delete record</button> : null}
+    </div> : null}
+    {workspace.state.error && <ErrorNote message={workspace.state.error} onRetry={session.bump} />}
+    {error && <ErrorNote message={error} />}{feedback && <p role="status">{feedback}</p>}
+  </>;
+}

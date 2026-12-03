@@ -24,7 +24,7 @@ export function CatchUp() {
     {account ? <><Field label="Account to pay from"><select value={account.id} onChange={e=>setChoice(e.target.value)}>{accounts.map(a=><option key={a.id} value={a.id}>{a.name}</option>)}</select></Field>
       {session.user?.privacyMode ? <Notice>Show amounts to open your plan.</Notice> : <AccountPlan key={url+account.id} accountId={account.id} currency={account.currency}/>}</> :
       data && <Notice>Add an on-budget cash account to build a plan.</Notice>}
-    <p><Link to="/paychecks">Manage expected paychecks</Link> · <Link to="/bills">Manage scheduled bills</Link></p>
+    <p><Link to="/payment-planner">Open the paycheck payment planner</Link> · <Link to="/paychecks">Manage expected paychecks</Link> · <Link to="/bills">Manage scheduled bills</Link></p>
   </Page>;
 }
 

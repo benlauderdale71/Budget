@@ -16,6 +16,7 @@ import { mountBillImport } from "./bill-import.js";
 import { statementDraft, statementFileType } from "./statement-pdf.js";
 import { readBillDocument } from "./bill-document-reader.js";
 import { mountHouseholdTools, coverageFor, correctFutureImport } from "./household-tools.js";
+import { mountPlanningWorkspaces } from "./planning-workspaces.js";
 import { mountPhysicalAssets } from "./physical-assets.js";
 import { mountBankRoutes } from "./providers/bank-routes.js";
 import { mountMarketRoutes } from "./providers/market.js";
@@ -3034,6 +3035,7 @@ export function createApp(db: Database) {
   mountIncome(app, db, incomeHooks());
   mountBillImport(app, db, { actor, assertSpace, mustAccount, createBill: (me, hid, raw) => createBill(db, me, hid, raw, incomeHooks()) });
   mountHouseholdTools(app, db, actor);
+  mountPlanningWorkspaces(app, db, actor);
   mountPhysicalAssets(app, db, actor, limit);
   mountLoans(app, db, {
     actor,
