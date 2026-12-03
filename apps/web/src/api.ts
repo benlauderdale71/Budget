@@ -142,11 +142,14 @@ export async function downloadFile(path: string, filename: string) {
   const token = sessionToken();
   const response = await fetch(path, { headers: token ? { authorization: `Bearer ${token}` } : {} });
   if (!response.ok) throw new ApiError(response.status, "The file could not be downloaded.");
-  const blob = await response.blob();
+  downloadBlob(await response.blob(),filename);
+}
+
+export function downloadBlob(blob: Blob, filename: string) {
   const url = URL.createObjectURL(blob);
   const link = document.createElement("a");
   link.href = url;
   link.download = filename;
   link.click();
-  URL.revokeObjectURL(url);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }

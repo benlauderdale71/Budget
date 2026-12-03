@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   groupImportRows,
+  mapAppleCardCsv,
   mapCsv,
   netOutflow,
   parseOfx,
@@ -8,6 +9,23 @@ import {
   planCategoryAssignments,
   rowsFromBank,
 } from "../src/importers.js";
+
+it("maps Apple Card liability signs and holds card payments for review", () => {
+  const csv = [
+    "Transaction Date,Clearing Date,Description,Merchant,Category,Type,Amount (USD),Purchased By",
+    "10/01/2025,10/03/2025,GROCERY,Local Market,Groceries,Purchase,12.25,Test",
+    "10/03/2025,10/04/2025,ACH CREDIT,Apple Card,Payment,Payment,-30.00,Test",
+    "10/04/2025,10/05/2025,RETURN,Local Market,Groceries,Return,-1.25,Test",
+  ].join("\n");
+  const rows = mapAppleCardCsv(csv);
+  expect(rows[0]).toMatchObject({ date:"2025-10-01",effectiveDate:"2025-10-03",currency:"USD",
+    amountMinor:-1225,payee:"Local Market",bankCategory:"Groceries",errors:[] });
+  expect(rows[0].splits).toBeUndefined();
+  expect(rows[1]).toMatchObject({ amountMinor:3000,requiresTransferReview:true,errors:[] });
+  expect(rows[2]).toMatchObject({ amountMinor:125,errors:[] });
+  expect(mapAppleCardCsv(csv.replace("Purchase,12.25","Purchase,-12.25"))[0].errors).toHaveLength(1);
+  expect(()=>mapAppleCardCsv("date,merchant,amount\n1/2/2025,Shop,5")).toThrow(/Apple Card CSV/);
+});
 
 describe("import splits and coverage", () => {
   it("keeps a proportional split exact and does not give a one-cent gap to the last category", () => {

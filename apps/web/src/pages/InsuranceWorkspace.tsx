@@ -7,7 +7,7 @@ import { todayISO } from "../format.js";
 import { scoped, useSession } from "../session.js";
 import type { Txn } from "../types.js";
 import { ErrorNote, Field, Money, Notice, Page, useLoad } from "../ui.js";
-import { AmountField } from "./HouseholdPlanning.js";
+import { AmountField } from "./PlanningWorkspace.js";
 import { WorkspaceLibrary, type SavedWorkspace, type WorkspaceList } from "./PlanningWorkspace.js";
 
 type Policy = Extract<WorkspacePayload, { kind: "policy" }>;

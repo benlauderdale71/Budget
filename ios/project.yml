@@ -1,0 +1,58 @@
+name: BudgetHQ
+options:
+  deploymentTarget:
+    iOS: "17.4"
+configs:
+  Debug: debug
+  Release: release
+  FinanceKit: release
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    CURRENT_PROJECT_VERSION: "1"
+targets:
+  BudgetHQ:
+    type: application
+    platform: iOS
+    sources: [BudgetHQ, Shared]
+    dependencies:
+      - target: BudgetWidget
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.budgethqpro.ios
+        INFOPLIST_FILE: BudgetHQ/Info.plist
+        CODE_SIGN_ENTITLEMENTS: BudgetHQ/BudgetHQ.entitlements
+        PROVISIONING_PROFILE_SPECIFIER: $(BHQ_APP_PROFILE)
+      configs:
+        FinanceKit:
+          CODE_SIGN_ENTITLEMENTS: BudgetHQ/FinanceKit.entitlements
+          SWIFT_ACTIVE_COMPILATION_CONDITIONS: FINANCEKIT_ENABLED
+  BudgetWidget:
+    type: app-extension
+    platform: iOS
+    sources: [BudgetWidget, Shared]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.budgethqpro.ios.widget
+        INFOPLIST_FILE: BudgetWidget/Info.plist
+        CODE_SIGN_ENTITLEMENTS: BudgetWidget/BudgetWidget.entitlements
+        PROVISIONING_PROFILE_SPECIFIER: $(BHQ_WIDGET_PROFILE)
+        APPLICATION_EXTENSION_API_ONLY: YES
+schemes:
+  BudgetHQ:
+    build:
+      targets:
+        BudgetHQ: all
+    run:
+      config: Debug
+    archive:
+      config: Release
+  BudgetHQ-FinanceKit:
+    build:
+      targets:
+        BudgetHQ: all
+    run:
+      config: FinanceKit
+    archive:
+      config: FinanceKit

@@ -13,7 +13,14 @@
     "./importers": "./src/importers.ts",
     "./dates": "./src/dates.ts",
     "./asset-identity": "./src/asset-identity.ts",
-    "./household-planning": "./src/household-planning.ts"
+    "./household-planning": "./src/household-planning.ts",
+    "./finance-expansion": "./src/finance-expansion.ts",
+    "./operations": "./src/operations.ts",
+    "./lifetime-plan": "./src/lifetime-plan.ts",
+    "./currency-report": "./src/currency-report.ts",
+    "./amazon-matching": "./src/amazon-matching.ts",
+    "./performance": "./src/performance.ts",
+    "./service-savings": "./src/service-savings.ts"
   },
   "scripts": {
     "test": "vitest run",

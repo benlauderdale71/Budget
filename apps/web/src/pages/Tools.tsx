@@ -3,8 +3,11 @@ import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { CsvSourceDetails, type SourceCell } from "../CsvSourceDetails.js";
 import { Link } from "react-router-dom";
 import { BankConnection } from "./BankConnection.js";
+import { FinancialConnector } from "./FinancialConnector.js";
+import { PlaidConnection } from "./PlaidConnection.js";
 import { LiveMessageTests } from "./LiveMessageTests.js";
-import { api, clearLocalSession, downloadFile } from "../api.js";
+import { api, clearLocalSession, downloadBlob, downloadFile } from "../api.js";
+import { backupForDevice, createVaultKey, openBackup, sealBackup } from "../vault-crypto.js";
 import { formatMoney, parseAmount } from "../format.js";
 import { scoped, useAccess, useSession } from "../session.js";
 import type { Dashboard, Txn } from "../types.js";
@@ -12,7 +15,7 @@ import { ErrorNote, Field, Loading, Money, Notice, Page, useFormError, useLoad }
 
 import { suiteGroups } from "../suite-navigation.js";
 import { isAppearanceMode } from "../appearance.js";
-import { deviceAppearance, isDeviceSuite, openDeviceTools, setDeviceAppearance, subscribeDeviceAppearance } from "../device-suite.js";
+import { deviceAppearance, isDeviceSuite, openDeviceTools, saveTextFile, setDeviceAppearance, subscribeDeviceAppearance } from "../device-suite.js";
 
 export function More() {
   const [query,setQuery]=useState("");
@@ -349,7 +352,7 @@ export function ImportPage() {
         <legend>How to read the file</legend>
         <div className="grid two">
 
-          <Field label="Source"><select name="profile" aria-label="Source"><option value="">Automatic columns</option><option value="amfirst">America’s First Federal Credit Union</option><option value="mint">Mint</option><option value="ynab">YNAB</option><option value="monarch">Monarch</option><option value="simplifi">Simplifi</option><option value="rocket">Rocket Money</option><option value="everydollar">EveryDollar</option><option value="empower">Empower</option><option value="goodbudget">Goodbudget</option></select></Field>
+          <Field label="Source"><select name="profile" aria-label="Source"><option value="">Automatic columns</option>{format==="csv"&&<option value="apple-card">Apple Card (Wallet CSV)</option>}<option value="amfirst">America’s First Federal Credit Union</option><option value="mint">Mint</option><option value="ynab">YNAB</option><option value="monarch">Monarch</option><option value="simplifi">Simplifi</option><option value="rocket">Rocket Money</option><option value="everydollar">EveryDollar</option><option value="empower">Empower</option><option value="goodbudget">Goodbudget</option></select></Field>
           <Field label="Date order"><select name="dateOrder" aria-label="Date order"><option value="mdy">Month/day/year</option><option value="dmy">Day/month/year</option></select></Field>
           <Field label="Decimal mark"><select name="decimal" aria-label="Decimal mark"><option value="period">1,234.56</option><option value="comma">1.234,56</option></select></Field>
           <Field label="Sign"><select name="inflowSign" aria-label="Sign"><option value="positive_in">Positive amounts enter the account</option><option value="positive_out">Positive amounts leave the account</option></select></Field>
@@ -502,6 +505,8 @@ export function Providers() {
   return (
     <Page title="Connections" lede="Connect a data source, review its history, and choose what enters your ledger. Provider setup and delivery status are listed below.">
       <BankConnection key={session.householdId} />
+      <PlaidConnection key={`plaid:${session.householdId}`} />
+      <FinancialConnector key={`${session.householdId}:${session.spaceId}`} />
       <article className="card" style={{ marginBottom: 12 }}>
         <h2>Sandbox bank</h2>
         <p>Connect imports the built-in test history into Sandbox Checking. Sync posts the pending line in place and adds the next fixture. This is not your bank.</p>
@@ -808,7 +813,7 @@ export function Settings() {
       </section>
       <section className="card" style={{ marginTop: 16 }}>
         <h2>Your data</h2>
-        <RestoreBackup />
+        <RestoreBackup key={`${session.user?.id}:${session.householdId}:${Boolean(session.user?.privacyMode)}`} />
         <div className="row">
           <button className="btn-secondary" onClick={() => downloadFile(scoped(session.householdId, "/backup"), "budget-hq-pro-backup.json")}>Download backup</button>
           <button className="btn-secondary" onClick={async () => {
@@ -831,38 +836,79 @@ function RestoreBackup() {
   const [error, setError] = useState("");
   const [preview, setPreview] = useState<{ backup: unknown; adds: Record<string, number>; skipped: number; warnings: string[]; note: string } | null>(null);
   const [done, setDone] = useState("");
+  const [busy,setBusy]=useState(false);
+  const [recovery,setRecovery]=useState("");
+  const [keySaved,setKeySaved]=useState(false);
+  const [decryptKey,setDecryptKey]=useState("");
+  const [encrypted,setEncrypted]=useState<File>();
+  const encryptedOptions=useRef<HTMLDetailsElement>(null);
+  const restore=scoped(session.householdId,"/restore");
+  async function checkBackup(read:()=>Promise<unknown>) {
+    setBusy(true);setError("");setDone("");setPreview(null);
+    try {
+      const backup=await read();
+      const result=await api<{adds:Record<string,number>;skipped:number;warnings:string[];note:string}>(restore,
+        {method:"POST",body:JSON.stringify({mode:"preview",backup}),cache:"no-store"},{queue:false});
+      setPreview({backup,...result});setDecryptKey("");setEncrypted(undefined);
+    } catch(caught) {setError(caught instanceof Error ? caught.message : "That file could not be read.");}
+    finally {setBusy(false);}
+  }
   return (
     <div>
-      <label className="btn-secondary file-button">Choose a backup file<input name="backup" type="file" accept="application/json,.json" aria-label="Choose a backup file" onChange={async (event) => {
+      {!session.user?.privacyMode&&<details ref={encryptedOptions}><summary>Encrypted household backup</summary>
+        <p>The browser encrypts the downloaded file. Keep its recovery key separately. Restoring sends the unlocked backup to Budget HQ Pro for preview and confirmation.</p>
+        {!recovery?<button type="button" className="btn-secondary" disabled={busy||session.offline} onClick={()=>{setRecovery(createVaultKey());setKeySaved(false);}}>Generate a backup recovery key</button>:<>
+          <Field label="Backup recovery key"><input value={recovery} readOnly autoComplete="off" /></Field>
+          <label><input type="checkbox" checked={keySaved} disabled={busy} onChange={(event)=>setKeySaved(event.target.checked)} /> I saved the recovery key separately.</label>
+          <p><button type="button" className="btn-secondary" disabled={busy||session.offline||!keySaved} onClick={async()=>{
+            setBusy(true);setError("");setDone("");
+            try {
+              const backup=await api(scoped(session.householdId,"/backup"),{cache:"no-store"});
+              const file=await sealBackup(backup,recovery);
+              const filename="budget-hq-pro.bhqbackup";
+              if(isDeviceSuite()) saveTextFile(await backupForDevice(file),filename,"application/octet-stream");
+              else downloadBlob(file,filename);
+              setRecovery("");setKeySaved(false);setDone("Encrypted download prepared.");
+            } catch(caught) {setError(caught instanceof Error?caught.message:"Could not create the encrypted backup.");}
+            finally {setBusy(false);}
+          }}>Download encrypted backup</button>{" "}<button type="button" className="btn-quiet" disabled={busy} onClick={()=>setRecovery("")}>Cancel</button></p>
+        </>}
+        {encrypted&&<form onSubmit={(event)=>{event.preventDefault();void checkBackup(()=>openBackup(encrypted,decryptKey));}}>
+          <p>{encrypted.name}</p>
+          <Field label="Recovery key for this file"><input type="password" autoComplete="off" required maxLength={43} value={decryptKey} onChange={(event)=>setDecryptKey(event.target.value)} disabled={busy} /></Field>
+          <button className="btn-secondary" disabled={busy||session.offline}>Unlock and preview restore</button>
+        </form>}
+      </details>}
+      <label className="btn-secondary file-button">Choose a backup file<input name="backup" type="file" accept="application/json,.json,.bhqbackup" disabled={busy||session.offline} aria-label="Choose a backup file" onChange={(event) => {
         const file = event.target.files?.[0];
         event.target.value = "";
         setError("");
         setDone("");
         setPreview(null);
+        setEncrypted(undefined);setDecryptKey("");
         if (!file) return;
-        try {
-          const backup = JSON.parse(await file.text()) as unknown;
-          const result = await api<{ adds: Record<string, number>; skipped: number; warnings: string[]; note: string }>(scoped(session.householdId, "/restore"), { method: "POST", body: JSON.stringify({ mode: "preview", backup }) });
-          setPreview({ backup, ...result });
-        } catch (caught) {
-          const reason = caught instanceof Error ? caught.message : "That file could not be read.";
-          setError(`${reason} Nothing was changed.`);
+        if(file.name.toLowerCase().endsWith(".bhqbackup")) {
+          if(session.user?.privacyMode) {setError("Show amounts to unlock an encrypted backup.");return;}
+          setEncrypted(file);
+          if(encryptedOptions.current) encryptedOptions.current.open=true;
+          return;
         }
+        void checkBackup(async()=>JSON.parse(await file.text()) as unknown);
       }} /></label>
       {error ? <Notice kind="bad">{error}</Notice> : null}
       {preview ? (
         <div>
           <p>{preview.note} This preview did not write anything. Would add {Object.entries(preview.adds).map(([name, count]) => `${name} ${count}`).join(", ") || "nothing"}. Skipped {preview.skipped}. {preview.warnings.join(" ")}</p>
-          <button className="btn" type="button" onClick={async () => {
-            setError("");
+          <button className="btn" type="button" disabled={busy||session.offline} onClick={async () => {
+            setBusy(true);setError("");
             try {
-              await api(scoped(session.householdId, "/restore"), { method: "POST", body: JSON.stringify({ mode: "add-missing", backup: preview.backup }) });
+              await api(restore, { method: "POST", body: JSON.stringify({ mode: "add-missing", backup: preview.backup }),cache:"no-store" },{queue:false});
               setPreview(null);
               setDone("Missing rows were added. Running the same file again does not create a second copy.");
               session.bump();
             } catch (caught) {
               setError(caught instanceof Error ? caught.message : "The restore was rejected. Nothing was changed.");
-            }
+            } finally {setBusy(false);}
           }}>Add the missing rows</button>
         </div>
       ) : null}

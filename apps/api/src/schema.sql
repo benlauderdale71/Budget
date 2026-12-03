@@ -278,7 +278,51 @@ CREATE TABLE IF NOT EXISTS bank_links (
   created_at text NOT NULL,
   last_fetch_at text,
   revoked_at text,
-  cache_json text
+  cache_json text,
+  cache_fetched_at text
+);
+CREATE TABLE IF NOT EXISTS bank_background_sync (
+  link_id text PRIMARY KEY REFERENCES bank_links(id) ON DELETE CASCADE,
+  enabled_at text NOT NULL,
+  next_attempt_at text NOT NULL,
+  last_attempt_at text,
+  last_error text
+);
+CREATE INDEX IF NOT EXISTS bank_background_sync_due ON bank_background_sync(next_attempt_at, link_id);
+CREATE TABLE IF NOT EXISTS plaid_link_tickets (
+  id text PRIMARY KEY,
+  household_id text NOT NULL REFERENCES households(id) ON DELETE CASCADE,
+  user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  secret text NOT NULL,
+  product text NOT NULL,
+  env text NOT NULL,
+  expires_at text NOT NULL,
+  claim_id text,
+  connection_id text
+);
+CREATE TABLE IF NOT EXISTS plaid_connections (
+  id text PRIMARY KEY,
+  household_id text NOT NULL REFERENCES households(id) ON DELETE CASCADE,
+  user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  secret text NOT NULL,
+  product text NOT NULL,
+  env text NOT NULL,
+  institution text NOT NULL,
+  item_hash text NOT NULL,
+  created_at text NOT NULL,
+  revoked_at text,
+  UNIQUE(household_id,user_id,item_hash)
+);
+CREATE TABLE IF NOT EXISTS bank_posting_rules (
+  id text PRIMARY KEY,
+  link_id text NOT NULL REFERENCES bank_background_sync(link_id) ON DELETE CASCADE,
+  external_account_id text NOT NULL,
+  account_id text NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+  payee text NOT NULL,
+  type text NOT NULL CHECK(type IN ('income','expense')),
+  starts_after text NOT NULL,
+  posted_count integer NOT NULL DEFAULT 0,
+  UNIQUE (link_id, external_account_id, payee, type)
 );
 CREATE TABLE IF NOT EXISTS bank_previews (
   id text PRIMARY KEY,
@@ -362,6 +406,28 @@ CREATE TABLE IF NOT EXISTS lot_sales (
   created_at text NOT NULL,
   UNIQUE (household_id, user_id, op_id)
 );
+CREATE TABLE IF NOT EXISTS lot_tax_adjustments (
+  sale_id text NOT NULL REFERENCES lot_sales(id) ON DELETE CASCADE,
+  lot_id text NOT NULL,
+  revision integer NOT NULL,
+  disallowed_minor bigint NOT NULL,
+  reference text NOT NULL,
+  actor_id text REFERENCES users(id) ON DELETE SET NULL,
+  created_at text NOT NULL,
+  PRIMARY KEY(sale_id,lot_id,revision)
+);
+CREATE TABLE IF NOT EXISTS wash_sale_replacements (
+  sale_id text NOT NULL REFERENCES lot_sales(id) ON DELETE CASCADE,
+  sold_lot_id text NOT NULL,
+  replacement_lot_id text NOT NULL,
+  revision integer NOT NULL,
+  basis_before_minor bigint NOT NULL,
+  quantity text NOT NULL,
+  tax_period_start text NOT NULL,
+  reversed_at text,
+  PRIMARY KEY(sale_id,sold_lot_id,revision)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS active_wash_sale_replacement ON wash_sale_replacements(replacement_lot_id) WHERE reversed_at IS NULL;
 
 CREATE TABLE IF NOT EXISTS quotes (
   id text PRIMARY KEY,
@@ -372,6 +438,100 @@ CREATE TABLE IF NOT EXISTS quotes (
   source text NOT NULL,
   delayed integer NOT NULL DEFAULT 1,
   currency text NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS brokerage_imports (
+  household_id text NOT NULL REFERENCES households(id) ON DELETE CASCADE,
+  user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  op_id text NOT NULL,
+  fingerprint text NOT NULL,
+  result_json text NOT NULL,
+  PRIMARY KEY(household_id,user_id,op_id)
+);
+CREATE TABLE IF NOT EXISTS brokerage_trades (
+  account_id text NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+  reference text NOT NULL,
+  trade_date text NOT NULL,
+  fingerprint text NOT NULL,
+  result_json text NOT NULL,
+  PRIMARY KEY(account_id,reference)
+);
+CREATE TABLE IF NOT EXISTS brokerage_trade_cash (
+  account_id text NOT NULL,
+  reference text NOT NULL,
+  transaction_id text NOT NULL UNIQUE REFERENCES transactions(id) ON DELETE CASCADE,
+  linked_at text NOT NULL,
+  PRIMARY KEY(account_id,reference),
+  FOREIGN KEY(account_id,reference) REFERENCES brokerage_trades(account_id,reference) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS brokerage_position_dates (
+  account_id text PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+  statement_date text NOT NULL
+);
+CREATE TABLE IF NOT EXISTS corporate_actions (
+  id text PRIMARY KEY,
+  household_id text NOT NULL REFERENCES households(id) ON DELETE CASCADE,
+  holding_id text NOT NULL REFERENCES holdings(id) ON DELETE CASCADE,
+  statement_reference text NOT NULL,
+  effective_date text NOT NULL,
+  kind text NOT NULL,
+  cash_transaction_id text REFERENCES transactions(id) ON DELETE SET NULL,
+  fingerprint text NOT NULL,
+  details_json text NOT NULL,
+  reversed_at text,
+  UNIQUE(holding_id,statement_reference)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS corporate_actions_active_cash ON corporate_actions(cash_transaction_id)
+  WHERE cash_transaction_id IS NOT NULL AND reversed_at IS NULL;
+CREATE TABLE IF NOT EXISTS portfolio_capture_settings (
+  account_id text NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+  user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  include_cash boolean NOT NULL,
+  next_attempt_at text NOT NULL,
+  last_error text,
+  PRIMARY KEY(account_id,user_id)
+);
+CREATE TABLE IF NOT EXISTS portfolio_historical_closes (
+  account_id text NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+  user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  symbol text NOT NULL,
+  currency text NOT NULL,
+  date text NOT NULL,
+  price_minor bigint NOT NULL,
+  PRIMARY KEY(account_id,user_id,symbol,currency,date)
+);
+CREATE TABLE IF NOT EXISTS wallet_exchange_connections (
+  household_id text NOT NULL REFERENCES households(id) ON DELETE CASCADE,
+  space_id text NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+  user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  sealed_key text NOT NULL,
+  created_at text NOT NULL,
+  PRIMARY KEY(household_id,space_id,user_id)
+);
+CREATE TABLE IF NOT EXISTS wallet_exchange_matches (
+  household_id text NOT NULL REFERENCES households(id) ON DELETE CASCADE,
+  space_id text NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+  user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  exchange_id text NOT NULL,
+  chain text NOT NULL,
+  hash text NOT NULL,
+  public_address text NOT NULL,
+  quantity text NOT NULL,
+  observed_at text NOT NULL,
+  PRIMARY KEY(household_id,user_id,exchange_id),
+  UNIQUE(household_id,user_id,chain,hash,public_address)
+);
+CREATE INDEX IF NOT EXISTS portfolio_capture_due ON portfolio_capture_settings(next_attempt_at);
+CREATE TABLE IF NOT EXISTS portfolio_captures (
+  account_id text NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+  user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  date text NOT NULL,
+  observed_at text NOT NULL,
+  currency text NOT NULL,
+  market_minor bigint NOT NULL,
+  cash_minor bigint NOT NULL,
+  include_cash boolean NOT NULL,
+  PRIMARY KEY(account_id,user_id,date,include_cash)
 );
 
 CREATE TABLE IF NOT EXISTS provider_rate_limits (
@@ -436,6 +596,24 @@ CREATE TABLE IF NOT EXISTS physical_assets (
   UNIQUE (household_id, owner_user_id, source_key)
 );
 CREATE INDEX IF NOT EXISTS physical_assets_household ON physical_assets (household_id);
+CREATE TABLE IF NOT EXISTS scheduled_asset_values (
+  asset_id text PRIMARY KEY REFERENCES physical_assets(id) ON DELETE CASCADE,
+  generation text NOT NULL,
+  active boolean NOT NULL,
+  days integer NOT NULL,
+  input_json text NOT NULL,
+  next_attempt_at text NOT NULL,
+  last_attempt_at text,
+  last_error text
+);
+CREATE INDEX IF NOT EXISTS scheduled_asset_due ON scheduled_asset_values(active,next_attempt_at);
+CREATE TABLE IF NOT EXISTS scheduled_asset_observations (
+  id text PRIMARY KEY,
+  asset_id text NOT NULL REFERENCES physical_assets(id) ON DELETE CASCADE,
+  generation text NOT NULL,
+  observed_at text NOT NULL,
+  result_json text NOT NULL
+);
 CREATE TABLE IF NOT EXISTS physical_asset_files (
   asset_id text NOT NULL REFERENCES physical_assets(id) ON DELETE CASCADE,
   document_id text NOT NULL REFERENCES physical_asset_documents(id) ON DELETE CASCADE,
@@ -1169,6 +1347,464 @@ CREATE TABLE IF NOT EXISTS planning_workspaces (
 );
 CREATE INDEX IF NOT EXISTS planning_workspaces_owner ON planning_workspaces(household_id,space_id,owner_user_id);
 CREATE INDEX IF NOT EXISTS planning_workspaces_recipient ON planning_workspaces(household_id,recipient_user_id,expires_on);
+CREATE TABLE IF NOT EXISTS service_contact_requests (
+  id text PRIMARY KEY,
+  case_id text NOT NULL REFERENCES planning_workspaces(id) ON DELETE CASCADE,
+  operation_id text NOT NULL,
+  operation_hash text NOT NULL,
+  token_hash text NOT NULL UNIQUE,
+  recipient text NOT NULL,
+  provider text NOT NULL,
+  intent text NOT NULL,
+  currency text NOT NULL,
+  message text NOT NULL,
+  account_reference text NOT NULL,
+  mail_id text NOT NULL REFERENCES outbox(id) ON DELETE CASCADE,
+  sent_at text NOT NULL,
+  expires_at text NOT NULL,
+  canceled_at text,
+  answered_at text,
+  response_json text,
+  UNIQUE(case_id,operation_id)
+);
+ALTER TABLE service_contact_requests ADD COLUMN IF NOT EXISTS offer_request_id text;
+ALTER TABLE service_contact_requests ADD COLUMN IF NOT EXISTS sealed_service_address text;
+ALTER TABLE service_contact_requests ADD COLUMN IF NOT EXISTS staff_review boolean NOT NULL DEFAULT false;
+ALTER TABLE service_contact_requests ADD COLUMN IF NOT EXISTS provider_reply_email text;
+CREATE UNIQUE INDEX IF NOT EXISTS service_contact_offer_acceptance ON service_contact_requests(offer_request_id)
+  WHERE offer_request_id IS NOT NULL AND canceled_at IS NULL;
+CREATE TABLE IF NOT EXISTS legal_document_cases (
+  id text PRIMARY KEY,
+  household_id text NOT NULL REFERENCES households(id) ON DELETE CASCADE,
+  space_id text NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+  owner_user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  kind text NOT NULL,
+  title text NOT NULL,
+  jurisdiction text NOT NULL,
+  tax_year integer,
+  document_type text NOT NULL,
+  status text NOT NULL DEFAULT 'draft',
+  revision integer NOT NULL DEFAULT 0,
+  version integer NOT NULL DEFAULT 1,
+  updated_at text NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS legal_one_return_per_authority ON legal_document_cases(household_id,space_id,owner_user_id,jurisdiction,tax_year)
+  WHERE kind='tax';
+ALTER TABLE legal_document_cases ADD COLUMN IF NOT EXISTS sealed_checklist text;
+ALTER TABLE legal_document_cases ADD COLUMN IF NOT EXISTS sealed_preparation text;
+CREATE TABLE IF NOT EXISTS legal_document_revisions (
+  case_id text NOT NULL REFERENCES legal_document_cases(id) ON DELETE CASCADE,
+  revision integer NOT NULL,
+  purpose text NOT NULL,
+  filename text NOT NULL,
+  media_type text NOT NULL,
+  encrypted_payload text NOT NULL,
+  sha256 text NOT NULL,
+  byte_count integer NOT NULL,
+  created_at text NOT NULL,
+  PRIMARY KEY(case_id,revision)
+);
+CREATE TABLE IF NOT EXISTS legal_document_events (
+  case_id text NOT NULL REFERENCES legal_document_cases(id) ON DELETE CASCADE,
+  version integer NOT NULL,
+  status text NOT NULL,
+  document_revision integer,
+  date text NOT NULL,
+  detail text NOT NULL,
+  created_at text NOT NULL,
+  PRIMARY KEY(case_id,version)
+);
+CREATE TABLE IF NOT EXISTS tax_filing_attempts (
+  id text PRIMARY KEY,
+  case_id text NOT NULL REFERENCES legal_document_cases(id) ON DELETE CASCADE,
+  token_hash text NOT NULL UNIQUE,
+  status text NOT NULL CHECK(status IN ('pending','claimed','submitted','accepted','rejected','closed')),
+  provider_ref text,
+  sealed_worksheet text,
+  created_at text NOT NULL,
+  expires_at text NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS tax_filing_one_active_attempt ON tax_filing_attempts(case_id)
+  WHERE status IN ('pending','claimed','submitted');
+CREATE TABLE IF NOT EXISTS tax_filing_partner_events (
+  attempt_id text NOT NULL REFERENCES tax_filing_attempts(id) ON DELETE CASCADE,
+  event_id text NOT NULL,
+  digest text NOT NULL,
+  PRIMARY KEY(attempt_id,event_id)
+);
+CREATE TABLE IF NOT EXISTS estate_witness_requests (
+  id text PRIMARY KEY,
+  case_id text NOT NULL,
+  revision integer NOT NULL,
+  witness_user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  signed_on text NOT NULL,
+  requested_at text NOT NULL,
+  expires_at text NOT NULL,
+  answered_at text,
+  decision text CHECK(decision IN ('confirmed','declined')),
+  withdrawn_at text,
+  FOREIGN KEY(case_id,revision) REFERENCES legal_document_revisions(case_id,revision) ON DELETE CASCADE
+);
+CREATE UNIQUE INDEX IF NOT EXISTS estate_witness_open_request ON estate_witness_requests(case_id,revision,witness_user_id)
+  WHERE withdrawn_at IS NULL;
+CREATE INDEX IF NOT EXISTS estate_witness_inbox ON estate_witness_requests(witness_user_id,expires_at);
+ALTER TABLE estate_witness_requests ADD COLUMN IF NOT EXISTS contact_code_hash text;
+CREATE TABLE IF NOT EXISTS estate_witness_codes (
+  user_id text PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+  code_hash text UNIQUE NOT NULL,
+  expires_at text NOT NULL
+);
+CREATE TABLE IF NOT EXISTS external_bank_payments (
+  id text PRIMARY KEY,
+  household_id text NOT NULL REFERENCES households(id) ON DELETE CASCADE,
+  space_id text NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+  user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  op_id text NOT NULL,
+  fingerprint text NOT NULL,
+  environment text NOT NULL,
+  kind text NOT NULL,
+  goal_id text,
+  source_key text NOT NULL,
+  destination_key text NOT NULL,
+  binding_hash text NOT NULL,
+  bank_labels_json text NOT NULL,
+  amount_minor bigint NOT NULL,
+  due_date text NOT NULL,
+  description text NOT NULL,
+  authorized_at text NOT NULL,
+  status text NOT NULL,
+  provider_id text,
+  dispatch_at text,
+  lease_until text,
+  checked_at text,
+  issue text,
+  cash_transaction_id text UNIQUE REFERENCES transactions(id) ON DELETE SET NULL,
+  UNIQUE(user_id,household_id,op_id),
+  UNIQUE(environment,provider_id)
+);
+CREATE INDEX IF NOT EXISTS external_bank_payments_due ON external_bank_payments(status,due_date,lease_until);
+CREATE TABLE IF NOT EXISTS encrypted_workspace_vaults (
+  user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  household_id text NOT NULL REFERENCES households(id) ON DELETE CASCADE,
+  space_id text NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+  version integer NOT NULL,
+  envelope text,
+  updated_at text NOT NULL,
+  PRIMARY KEY(user_id,household_id,space_id)
+);
+CREATE TABLE IF NOT EXISTS encrypted_ledger_copies (
+  user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  household_id text NOT NULL REFERENCES households(id) ON DELETE CASCADE,
+  space_id text NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+  version integer NOT NULL,
+  envelope text,
+  updated_at text NOT NULL,
+  PRIMARY KEY(user_id,household_id,space_id)
+);
+CREATE TABLE IF NOT EXISTS encrypted_shared_ledgers (
+  household_id text NOT NULL REFERENCES households(id) ON DELETE CASCADE,
+  space_id text NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+  version integer NOT NULL,
+  envelope text,
+  updated_at text NOT NULL,
+  PRIMARY KEY(household_id,space_id)
+);
+ALTER TABLE encrypted_shared_ledgers ADD COLUMN IF NOT EXISTS primary_enabled boolean NOT NULL DEFAULT false;
+ALTER TABLE encrypted_shared_ledgers ADD COLUMN IF NOT EXISTS migrated_at text;
+ALTER TABLE encrypted_shared_ledgers ADD COLUMN IF NOT EXISTS migration_source_proof text;
+CREATE TABLE IF NOT EXISTS credit_report_reviews (
+  id text PRIMARY KEY,
+  user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  household_id text NOT NULL REFERENCES households(id) ON DELETE CASCADE,
+  space_id text NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+  bureau text NOT NULL,
+  report_date text NOT NULL,
+  sealed_snapshot text NOT NULL,
+  created_at text NOT NULL,
+  UNIQUE(user_id,household_id,space_id,bureau,report_date)
+);
+CREATE TABLE IF NOT EXISTS credit_monitoring_enrollments (
+  id text PRIMARY KEY,
+  user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  household_id text NOT NULL REFERENCES households(id) ON DELETE CASCADE,
+  space_id text NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+  challenge_hash text NOT NULL UNIQUE,
+  status text NOT NULL CHECK (status IN ('pending','active','closed')),
+  created_at text NOT NULL,
+  expires_at text NOT NULL,
+  enrolled_at text,
+  email_alerts boolean NOT NULL DEFAULT false
+);
+CREATE UNIQUE INDEX IF NOT EXISTS credit_monitoring_open ON credit_monitoring_enrollments(user_id,household_id,space_id)
+  WHERE status IN ('active','pending');
+CREATE TABLE IF NOT EXISTS credit_monitoring_events (
+  enrollment_id text NOT NULL REFERENCES credit_monitoring_enrollments(id) ON DELETE CASCADE,
+  event_id text NOT NULL,
+  digest text NOT NULL,
+  bureau text,
+  event_date text,
+  alert text,
+  mail_id text REFERENCES outbox(id) ON DELETE SET NULL,
+  created_at text NOT NULL,
+  PRIMARY KEY(enrollment_id,event_id)
+);
+CREATE TABLE IF NOT EXISTS credit_monitoring_reports (
+  id text PRIMARY KEY,
+  user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  household_id text NOT NULL REFERENCES households(id) ON DELETE CASCADE,
+  space_id text NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+  enrollment_id text REFERENCES credit_monitoring_enrollments(id) ON DELETE CASCADE,
+  source text NOT NULL CHECK(source IN ('partner','manual')),
+  bureau text NOT NULL CHECK(bureau IN ('Equifax','Experian','TransUnion')),
+  report_date text NOT NULL,
+  sealed_details text NOT NULL,
+  created_at text NOT NULL
+);
+CREATE INDEX IF NOT EXISTS credit_monitoring_report_scope ON credit_monitoring_reports(user_id,household_id,space_id,report_date DESC);
+CREATE TABLE IF NOT EXISTS lithic_card_activity (
+  mode text NOT NULL CHECK (mode IN ('sandbox','production')),
+  token text NOT NULL,
+  card_key text NOT NULL,
+  household_id text NOT NULL REFERENCES households(id) ON DELETE CASCADE,
+  space_id text NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+  user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  bucket_id text NOT NULL,
+  requested_minor bigint NOT NULL DEFAULT 0,
+  approved boolean,
+  status text,
+  hold_minor bigint NOT NULL DEFAULT 0,
+  settlement_minor bigint NOT NULL DEFAULT 0,
+  created_at text NOT NULL,
+  updated_at text,
+  transaction_id text REFERENCES transactions(id) ON DELETE SET NULL,
+  PRIMARY KEY(mode,token),
+  UNIQUE(mode,transaction_id)
+);
+CREATE INDEX IF NOT EXISTS lithic_envelope_activity ON lithic_card_activity(mode,household_id,space_id,bucket_id);
+CREATE TABLE IF NOT EXISTS lithic_envelope_cards (
+  mode text NOT NULL CHECK (mode IN ('sandbox','production')),
+  user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  household_id text NOT NULL REFERENCES households(id) ON DELETE CASCADE,
+  space_id text NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+  issuer_account text NOT NULL,
+  issue_token text NOT NULL UNIQUE,
+  card_token text,
+  bucket_id text NOT NULL,
+  max_minor integer NOT NULL,
+  terms_url text NOT NULL,
+  terms_revision text NOT NULL,
+  created_at text NOT NULL,
+  PRIMARY KEY(mode,user_id,household_id,space_id),
+  UNIQUE(mode,issuer_account),
+  UNIQUE(mode,card_token)
+);
+CREATE TABLE IF NOT EXISTS lithic_envelope_funding (
+  mode text NOT NULL,
+  token text NOT NULL,
+  user_id text NOT NULL,
+  household_id text NOT NULL,
+  space_id text NOT NULL,
+  financial_account text NOT NULL,
+  bank_account text NOT NULL,
+  amount_minor integer NOT NULL,
+  status text NOT NULL DEFAULT 'UNCONFIRMED',
+  created_at text NOT NULL,
+  submitted_at text,
+  issuer_updated_at text,
+  PRIMARY KEY(mode,token),
+  FOREIGN KEY(mode,user_id,household_id,space_id) REFERENCES lithic_envelope_cards(mode,user_id,household_id,space_id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS lithic_envelope_funding_scope ON lithic_envelope_funding(mode,user_id,household_id,space_id,created_at);
+CREATE TABLE IF NOT EXISTS encrypted_vault_access (
+  user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  household_id text NOT NULL REFERENCES households(id) ON DELETE CASCADE,
+  space_id text NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+  reset_hash text NOT NULL,
+  PRIMARY KEY(user_id,household_id,space_id)
+);
+CREATE TABLE IF NOT EXISTS encrypted_vault_devices (
+  user_id text NOT NULL,
+  household_id text NOT NULL,
+  space_id text NOT NULL,
+  session_id text NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  label text NOT NULL,
+  requested_at text NOT NULL,
+  approved_at text,
+  revoked_at text,
+  pairing_hash text,
+  PRIMARY KEY(user_id,household_id,space_id,session_id),
+  FOREIGN KEY(user_id,household_id,space_id) REFERENCES encrypted_vault_access(user_id,household_id,space_id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS encrypted_bank_devices (
+  id text PRIMARY KEY,
+  token_hash text NOT NULL UNIQUE,
+  user_id text NOT NULL,
+  household_id text NOT NULL,
+  space_id text NOT NULL,
+  session_id text NOT NULL,
+  label text NOT NULL,
+  created_at text NOT NULL,
+  expires_at text NOT NULL,
+  revoked_at text,
+  FOREIGN KEY(user_id,household_id,space_id,session_id)
+    REFERENCES encrypted_vault_devices(user_id,household_id,space_id,session_id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS encrypted_bank_device_scope ON encrypted_bank_devices(household_id,space_id);
+CREATE TABLE IF NOT EXISTS issuer_authorization_reviews (
+  authorization_id text PRIMARY KEY,
+  household_id text NOT NULL REFERENCES households(id) ON DELETE CASCADE,
+  space_id text NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+  user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  bucket_id text NOT NULL,
+  card_key text NOT NULL,
+  amount_minor bigint NOT NULL,
+  approved boolean NOT NULL,
+  reason text NOT NULL,
+  created_at text NOT NULL
+);
+CREATE INDEX IF NOT EXISTS issuer_authorization_envelope ON issuer_authorization_reviews(household_id,space_id,bucket_id,created_at);
+CREATE TABLE IF NOT EXISTS issuer_authorization_states (
+  authorization_id text PRIMARY KEY REFERENCES issuer_authorization_reviews(authorization_id) ON DELETE CASCADE,
+  status text NOT NULL,
+  provider_approved boolean NOT NULL,
+  remaining_minor bigint NOT NULL,
+  event_time bigint NOT NULL
+);
+CREATE TABLE IF NOT EXISTS issuer_test_transactions (
+  transaction_id text PRIMARY KEY,
+  authorization_id text NOT NULL REFERENCES issuer_authorization_reviews(authorization_id) ON DELETE CASCADE,
+  kind text NOT NULL CHECK(kind IN ('capture','refund')),
+  amount_minor bigint NOT NULL
+);
+CREATE INDEX IF NOT EXISTS issuer_test_transactions_authorization ON issuer_test_transactions(authorization_id);
+CREATE TABLE IF NOT EXISTS issuer_test_unmatched_settlements (
+  transaction_id text PRIMARY KEY,
+  authorization_id text,
+  household_id text NOT NULL REFERENCES households(id) ON DELETE CASCADE,
+  space_id text NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+  user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  bucket_id text NOT NULL REFERENCES buckets(id) ON DELETE CASCADE,
+  card_key text NOT NULL,
+  kind text NOT NULL CHECK(kind IN ('capture','refund')),
+  amount_minor bigint NOT NULL,
+  settled_at text NOT NULL
+);
+CREATE INDEX IF NOT EXISTS issuer_test_unmatched_envelope ON issuer_test_unmatched_settlements(household_id,space_id,bucket_id);
+CREATE TABLE IF NOT EXISTS credit_review_schedules (
+  user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  household_id text NOT NULL REFERENCES households(id) ON DELETE CASCADE,
+  space_id text NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+  bureau text NOT NULL,
+  first_due text NOT NULL,
+  interval_days integer NOT NULL CHECK(interval_days BETWEEN 7 AND 366),
+  PRIMARY KEY(user_id,household_id,space_id,bureau)
+);
+ALTER TABLE credit_review_schedules ADD COLUMN IF NOT EXISTS email_enabled boolean NOT NULL DEFAULT false;
+ALTER TABLE credit_review_schedules ADD COLUMN IF NOT EXISTS emailed_due text;
+ALTER TABLE credit_review_schedules ADD COLUMN IF NOT EXISTS reminder_mail_id text REFERENCES outbox(id) ON DELETE SET NULL;
+CREATE TABLE IF NOT EXISTS external_bank_payment_events (
+  id text PRIMARY KEY,
+  payment_id text NOT NULL REFERENCES external_bank_payments(id) ON DELETE CASCADE,
+  status text NOT NULL,
+  created_at text NOT NULL
+);
+CREATE TABLE IF NOT EXISTS financial_read_keys (
+  id text PRIMARY KEY,
+  household_id text NOT NULL REFERENCES households(id) ON DELETE CASCADE,
+  space_id text NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+  owner_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  token_hash text NOT NULL UNIQUE,
+  label text NOT NULL,
+  scopes_json text NOT NULL,
+  expires_at text NOT NULL,
+  created_at text NOT NULL,
+  last_used_at text
+);
+CREATE INDEX IF NOT EXISTS financial_read_keys_owner ON financial_read_keys(household_id,owner_id,space_id);
+CREATE TABLE IF NOT EXISTS invoice_deliveries (
+  invoice_id text NOT NULL REFERENCES planning_workspaces(id) ON DELETE CASCADE,
+  operation_id text NOT NULL,
+  mail_id text NOT NULL REFERENCES outbox(id) ON DELETE CASCADE,
+  fingerprint text NOT NULL,
+  created_at text NOT NULL,
+  PRIMARY KEY(invoice_id,operation_id)
+);
+CREATE TABLE IF NOT EXISTS invoice_deposits (
+  invoice_id text NOT NULL REFERENCES planning_workspaces(id) ON DELETE CASCADE,
+  transaction_id text PRIMARY KEY REFERENCES transactions(id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS invoice_processor_receipts (
+  household_id text NOT NULL REFERENCES households(id) ON DELETE CASCADE,
+  processor text NOT NULL,
+  receipt_id text NOT NULL,
+  invoice_id text NOT NULL REFERENCES planning_workspaces(id) ON DELETE CASCADE,
+  payment_key text NOT NULL,
+  PRIMARY KEY(household_id,processor,receipt_id),
+  UNIQUE(invoice_id,payment_key)
+);
+CREATE TABLE IF NOT EXISTS invoice_stripe_tracking (
+  invoice_id text PRIMARY KEY REFERENCES planning_workspaces(id) ON DELETE CASCADE,
+  hook_id text UNIQUE NOT NULL,
+  client_reference text UNIQUE NOT NULL,
+  sealed_secret text NOT NULL,
+  checkout_url text NOT NULL,
+  live boolean NOT NULL,
+  payment_intent text,
+  review_reason text,
+  updated_at text NOT NULL
+);
+CREATE TABLE IF NOT EXISTS invoice_stripe_events (
+  hook_id text NOT NULL REFERENCES invoice_stripe_tracking(hook_id) ON DELETE CASCADE,
+  event_id text NOT NULL,
+  intent_hash text NOT NULL,
+  event_type text NOT NULL,
+  received_at text NOT NULL,
+  PRIMARY KEY(hook_id,event_id)
+);
+CREATE TABLE IF NOT EXISTS emergency_handoffs (
+  record_id text PRIMARY KEY REFERENCES planning_workspaces(id) ON DELETE CASCADE,
+  workspace_version integer NOT NULL,
+  generation text NOT NULL,
+  recipient_id text NOT NULL,
+  approver_a text NOT NULL,
+  approver_b text NOT NULL,
+  delay_hours integer NOT NULL,
+  access_days integer NOT NULL,
+  approved_a_at text,
+  approved_b_at text,
+  release_at text,
+  expires_at text,
+  received_at text,
+  cancelled_at text
+);
+CREATE TABLE IF NOT EXISTS group_expense_access (
+  record_id text NOT NULL REFERENCES planning_workspaces(id) ON DELETE CASCADE,
+  household_id text NOT NULL,
+  owner_user_id text NOT NULL,
+  member_user_id text NOT NULL,
+  permission text NOT NULL CHECK(permission IN ('view','edit')),
+  PRIMARY KEY(record_id,member_user_id),
+  FOREIGN KEY (household_id,owner_user_id) REFERENCES memberships(household_id,user_id) ON DELETE CASCADE,
+  FOREIGN KEY (household_id,member_user_id) REFERENCES memberships(household_id,user_id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS group_expense_access_member ON group_expense_access(household_id,member_user_id);
+CREATE TABLE IF NOT EXISTS report_read_tokens (
+  id text PRIMARY KEY,
+  record_id text NOT NULL REFERENCES planning_workspaces(id) ON DELETE CASCADE,
+  record_version integer NOT NULL,
+  token_hash text NOT NULL UNIQUE,
+  label text NOT NULL,
+  created_at text NOT NULL,
+  expires_at text NOT NULL,
+  last_read_at text
+);
+CREATE INDEX IF NOT EXISTS report_read_tokens_record ON report_read_tokens(record_id);
+CREATE TABLE IF NOT EXISTS recurring_suggestion_dismissals (
+  user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  space_id text NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+  merchant_key text NOT NULL,
+  PRIMARY KEY (user_id,space_id,merchant_key)
+);
 CREATE TABLE IF NOT EXISTS merchant_corrections (
   id text PRIMARY KEY, account_id text NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
   creator_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE, merchant_key text NOT NULL,

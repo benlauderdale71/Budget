@@ -1,10 +1,10 @@
 import { lazy, Suspense, useEffect, useState } from "react";
-import { NavLink, Navigate, Route, Routes, useNavigate } from "react-router-dom";
+import { NavLink, Navigate, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import { mobileTabs, suiteGroups } from "./suite-navigation.js";
 import { SuiteIcon } from "./SuiteIcon.js";
 import { api } from "./api.js";
 import { isDeviceSuite, openDeviceMarkets } from "./device-suite.js";
-import { useAccess, useSession } from "./session.js";
+import { encryptedHomeKey, scoped, useAccess, useSession } from "./session.js";
 import { DevMail, ResetPassword, VerifyEmail } from "./pages/AccountAccess.js";
 import { Auth } from "./pages/Auth.js";
 import { AndroidSignIn } from "./pages/AndroidSignIn.js";
@@ -26,7 +26,7 @@ import { Receipts } from "./pages/Receipts.js";
 import { Investments, Reports, Retirement, Wealth } from "./pages/Wealth.js";
 import { Assistant, Cases, Checklists, Credit, HelpCenter, Household, ImportPage, Learn, More, Providers, Rules, Settings } from "./pages/Tools.js";
 import { AccountDeletion, PrivacyPolicy } from "./pages/Legal.js";
-import { Loading } from "./ui.js";
+import { Loading, useLoad } from "./ui.js";
 
 const FinancialCalculators = lazy(() => import("./pages/FinancialCalculators.js").then((module) => ({ default: module.FinancialCalculators })));
 const PaycheckPaymentPlanner = lazy(() => import("./pages/HouseholdPlanning.js").then((module) => ({ default: module.PaycheckPaymentPlanner })));
@@ -34,6 +34,28 @@ const HouseholdScenarioPlanner = lazy(() => import("./pages/HouseholdPlanning.js
 const DataVerification = lazy(() => import("./pages/DataVerification.js").then((module) => ({ default: module.DataVerification })));
 const InsuranceWorkspace = lazy(() => import("./pages/InsuranceWorkspace.js").then((module) => ({ default: module.InsuranceWorkspace })));
 const FinancialHandoff = lazy(() => import("./pages/FinancialHandoff.js").then((module) => ({ default: module.FinancialHandoff })));
+const AdvisorWorkspace = lazy(() => import("./pages/AdvisorWorkspace.js").then((module) => ({ default: module.AdvisorWorkspace })));
+const ExpectedRefunds = lazy(() => import("./pages/FinanceTrackers.js").then((module) => ({ default: module.ExpectedRefunds })));
+const MileageTracker = lazy(() => import("./pages/FinanceTrackers.js").then((module) => ({ default: module.MileageTracker })));
+const PrivateInvestmentCommitments = lazy(() => import("./pages/InvestmentPlanning.js").then((module) => ({ default: module.PrivateInvestmentCommitments })));
+const EmployeeEquity = lazy(() => import("./pages/InvestmentPlanning.js").then((module) => ({ default: module.EmployeeEquity })));
+const GroupExpenses = lazy(() => import("./pages/GroupExpenses.js").then((module) => ({ default: module.GroupExpenses })));
+const Invoices = lazy(() => import("./pages/Invoices.js").then((module) => ({ default: module.Invoices })));
+const Rentals = lazy(() => import("./pages/Rentals.js").then((module) => ({ default: module.Rentals })));
+const TaxWorksheet = lazy(() => import("./pages/TaxWorksheet.js").then((module) => ({ default: module.TaxWorksheet })));
+const StatementMatching = lazy(() => import("./pages/StatementMatching.js").then((module) => ({ default: module.StatementMatching })));
+const LongRangePlan = lazy(() => import("./pages/LongRangePlan.js").then((module) => ({ default: module.LongRangePlan })));
+const CurrencyReport = lazy(() => import("./pages/CurrencyReport.js").then((module) => ({ default: module.CurrencyReport })));
+const BrokerageImport = lazy(() => import("./pages/BrokerageImport.js").then((module) => ({ default: module.BrokerageImport })));
+const WalletBalances = lazy(() => import("./pages/WalletBalances.js").then((module) => ({ default: module.WalletBalances })));
+const FundReview = lazy(() => import("./pages/FundReview.js").then((module) => ({ default: module.FundReview })));
+const InvestmentPerformance = lazy(() => import("./pages/InvestmentPerformance.js").then((module) => ({ default: module.InvestmentPerformance })));
+const ServiceReply = lazy(() => import("./pages/ServiceReply.js").then((module) => ({ default: module.ServiceReply })));
+const LegalDocuments = lazy(() => import("./pages/LegalDocuments.js").then((module) => ({ default: module.LegalDocuments })));
+const BankPayments = lazy(() => import("./pages/BankPayments.js").then((module) => ({ default: module.BankPayments })));
+const EncryptedVault = lazy(() => import("./pages/EncryptedVault.js").then((module) => ({ default: module.EncryptedVault })));
+const CreditReviews = lazy(() => import("./pages/CreditReviews.js").then((module) => ({ default: module.CreditReviews })));
+const CardAuthorizationReview = lazy(() => import("./pages/CardAuthorizationReview.js").then((module) => ({ default: module.CardAuthorizationReview })));
 
 interface InstallPrompt extends Event {
   prompt: () => Promise<void>;
@@ -155,19 +177,53 @@ function Shell({ children }: { children: React.ReactNode }) {
   );
 }
 
+function BudgetHome() {
+  const session=useSession(),location=useLocation();
+  if(!session.user?.id||new URLSearchParams(location.search).get("standard")==="1") return <Home/>;
+  return <PrimaryBudgetHome key={`${session.user.id}:${session.householdId}:${session.spaceId??""}`} viewer={session.user.id}/>;
+}
+
+function PrimaryBudgetHome({viewer}:{viewer:string}) {
+  const s=useSession();
+  const endpoint=scoped(s.householdId,"/encrypted-vault/shared-ledger/primary",s.spaceId);
+  const state=useLoad(()=>s.offline||!s.householdId?Promise.resolve(null):
+    api<{spaceId:string|null;enabled:boolean}>(endpoint,{cache:"no-store"}),[endpoint,s.offline,s.tick,s.householdId]);
+  useEffect(()=>{
+    if(!state.data?.spaceId) return;
+    if(state.data.enabled&&!s.spaceId) s.adoptSpace(state.data.spaceId);
+    try {
+      const key=encryptedHomeKey(viewer,s.householdId,state.data.spaceId)+":household";
+      if(state.data.enabled) localStorage.setItem(key,"yes");else localStorage.removeItem(key);
+    } catch { /* Browser storage can be unavailable. */ }
+  },[state.data,s.spaceId,s.householdId,s.adoptSpace,viewer]);
+  if(s.spaceId) {
+    const key=encryptedHomeKey(viewer,s.householdId,s.spaceId);
+    try {
+      if(localStorage.getItem(key)==="yes"||((s.offline||state.error)&&localStorage.getItem(key+":household")==="yes")) {
+        return <Navigate to="/encrypted-budget" replace/>;
+      }
+    } catch { /* Browser storage can be unavailable. */ }
+  }
+  if(state.data?.enabled) return s.spaceId?<Navigate to="/encrypted-budget" replace/>:<Loading/>;
+  if(state.loading&&!s.offline&&s.householdId) return <Loading/>;
+  return <Home/>;
+}
+
 export function App() {
   return (
     <Routes>
       <Route path="/login" element={<Auth />} />
       <Route path="/android/sign-in" element={<AndroidSignIn />} />
+      <Route path="/apple/sign-in" element={<AndroidSignIn />} />
       <Route path="/verify" element={<VerifyEmail />} />
       <Route path="/reset" element={<ResetPassword />} />
       <Route path="/dev/mail" element={<DevMail />} />
       <Route path="/privacy" element={<PrivacyPolicy />} />
       <Route path="/delete-account" element={<AccountDeletion />} />
       <Route path="/invite/:token" element={<Invite />} />
+      <Route path="/service-reply" element={<Suspense fallback={<Loading />}><ServiceReply /></Suspense>} />
       <Route path="*" element={<Shell><Routes>
-        <Route path="/" element={<Home />} />
+        <Route path="/" element={<BudgetHome />} />
         <Route path="/plan" element={<Plan />} />
         <Route path="/activity" element={<Activity />} />
         <Route path="/accounts" element={<Accounts />} />
@@ -182,6 +238,29 @@ export function App() {
         <Route path="/data-verification" element={<Suspense fallback={<Loading />}><DataVerification /></Suspense>} />
         <Route path="/insurance" element={<Suspense fallback={<Loading />}><InsuranceWorkspace /></Suspense>} />
         <Route path="/financial-handoff" element={<Suspense fallback={<Loading />}><FinancialHandoff /></Suspense>} />
+        <Route path="/advisor-workspace" element={<Suspense fallback={<Loading />}><AdvisorWorkspace /></Suspense>} />
+        <Route path="/expected-refunds" element={<Suspense fallback={<Loading />}><ExpectedRefunds /></Suspense>} />
+        <Route path="/mileage" element={<Suspense fallback={<Loading />}><MileageTracker /></Suspense>} />
+        <Route path="/private-commitments" element={<Suspense fallback={<Loading />}><PrivateInvestmentCommitments /></Suspense>} />
+        <Route path="/employee-equity" element={<Suspense fallback={<Loading />}><EmployeeEquity /></Suspense>} />
+        <Route path="/group-expenses" element={<Suspense fallback={<Loading />}><GroupExpenses /></Suspense>} />
+        <Route path="/invoices" element={<Suspense fallback={<Loading />}><Invoices /></Suspense>} />
+        <Route path="/rentals" element={<Suspense fallback={<Loading />}><Rentals /></Suspense>} />
+        <Route path="/tax-worksheet" element={<Suspense fallback={<Loading />}><TaxWorksheet /></Suspense>} />
+        <Route path="/tax-filing" element={<Suspense fallback={<Loading />}><LegalDocuments kind="tax" /></Suspense>} />
+        <Route path="/bank-payments" element={<Suspense fallback={<Loading />}><BankPayments /></Suspense>} />
+        <Route path="/encrypted-vault" element={<Suspense fallback={<Loading />}><EncryptedVault /></Suspense>} />
+        <Route path="/encrypted-budget" element={<Suspense fallback={<Loading />}><EncryptedVault budgetOnly /></Suspense>} />
+        <Route path="/credit-reviews" element={<Suspense fallback={<Loading />}><CreditReviews /></Suspense>} />
+        <Route path="/card-authorization-review" element={<Suspense fallback={<Loading />}><CardAuthorizationReview /></Suspense>} />
+        <Route path="/estate-documents" element={<Suspense fallback={<Loading />}><LegalDocuments kind="estate" /></Suspense>} />
+        <Route path="/statement-matching" element={<Suspense fallback={<Loading />}><StatementMatching /></Suspense>} />
+        <Route path="/long-range-plan" element={<Suspense fallback={<Loading />}><LongRangePlan /></Suspense>} />
+        <Route path="/currency-report" element={<Suspense fallback={<Loading />}><CurrencyReport /></Suspense>} />
+        <Route path="/brokerage-import" element={<Suspense fallback={<Loading />}><BrokerageImport /></Suspense>} />
+        <Route path="/wallet-balances" element={<Suspense fallback={<Loading />}><WalletBalances /></Suspense>} />
+        <Route path="/portfolio-review" element={<Suspense fallback={<Loading />}><FundReview /></Suspense>} />
+        <Route path="/investment-performance" element={<Suspense fallback={<Loading />}><InvestmentPerformance /></Suspense>} />
         <Route path="/receipts" element={<Receipts />} />
         <Route path="/paychecks" element={<Paychecks />} />
         <Route path="/calendar" element={<CalendarPage />} />

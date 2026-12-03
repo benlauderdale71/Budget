@@ -17,8 +17,18 @@ import { statementDraft, statementFileType } from "./statement-pdf.js";
 import { readBillDocument } from "./bill-document-reader.js";
 import { mountHouseholdTools, coverageFor, correctFutureImport } from "./household-tools.js";
 import { mountPlanningWorkspaces } from "./planning-workspaces.js";
+import { mountExternalPayments } from "./external-payments.js";
+import { mountEncryptedVault } from "./encrypted-vault.js";
+import { mountCreditReviews } from "./credit-reviews.js";
+import { mountCreditMonitoring } from "./credit-monitoring.js";
+import { mountEnvelopeIssuing } from "./envelope-issuing.js";
+import { mountIssuingSandbox } from "./issuing-sandbox.js";
+import { mountCurrencyReports } from "./currency-reports.js";
+import { mountBrokerageImports } from "./brokerage-import.js";
 import { mountPhysicalAssets } from "./physical-assets.js";
 import { mountBankRoutes } from "./providers/bank-routes.js";
+import { mountPlaidRoutes } from "./providers/plaid.js";
+import { mountCoinbaseWallet } from "./providers/coinbase-wallet.js";
 import { mountMarketRoutes } from "./providers/market.js";
 import { queueAccountMail, mailConfigured } from "./providers/mail.js";
 import { mountLiveMessages } from "./providers/live-messages.js";
@@ -58,6 +68,7 @@ import {
 } from "./finance.js";
 import { decorateGroups, decorateRows, importFingerprint, importLedger, importProviderId, readStoredImport, sourceGroups, summarizeCategories, type StoredImport } from "./import-batch.js";
 import { readerStatus } from "./ocr.js";
+import { mapAppleCardCsv } from "@budgetcents/domain";
 import { textPdf } from "./pdf.js";
 import { mountReceipts } from "./receipts.js";
 import { DEMO_EMAIL, DEMO_PASSWORD, ensureDemo } from "./seed.js";
@@ -295,7 +306,8 @@ export function createApp(db: Database) {
   });
 
   const mobileProof = z.string().regex(/^[A-Za-z0-9_-]{43}$/);
-  app.post("/api/auth/android/authorize", async (c) => {
+  for (const platform of ["android", "apple"] as const) {
+  app.post(`/api/auth/${platform}/authorize`, async (c) => {
     const { state, challenge } = z.object({ state: mobileProof, challenge: mobileProof }).parse(await c.req.json());
     const now = nowIso();
     const browser = await db.query(
@@ -303,37 +315,39 @@ export function createApp(db: Database) {
        WHERE s.token_hash = $1 AND s.revoked_at IS NULL AND s.expires_at > $2 AND u.deleted_at IS NULL`,
       [bearerHash(c), now],
     );
-    if (!browser.length) throw new ApiError(401, "Sign in on the website to connect the Android app.");
-    limit(`android-authorize:${browser[0].id}`, 15);
+    if (!browser.length) throw new ApiError(401, "Sign in on the website to connect the mobile app.");
+    limit(`mobile-authorize:${browser[0].id}`, 15);
     const code = randomToken();
     await db.tx(async () => {
       await db.query("DELETE FROM android_login_codes WHERE expires_at <= $1", [now]);
       await db.query(
-        `INSERT INTO android_login_codes (code_hash, browser_session_id, challenge, state, expires_at)
-         VALUES ($1,$2,$3,$4,$5)`,
-        [sha256(code), browser[0].id, challenge, state, new Date(Date.now() + 120_000).toISOString()],
+        `INSERT INTO android_login_codes (code_hash, browser_session_id, challenge, state, expires_at, platform)
+         VALUES ($1,$2,$3,$4,$5,$6)`,
+        [sha256(code), browser[0].id, challenge, state, new Date(Date.now() + 120_000).toISOString(),platform],
       );
     });
     return c.json({ code });
   });
 
-  app.post("/api/auth/android/exchange", async (c) => {
+  app.post(`/api/auth/${platform}/exchange`, async (c) => {
     const { code, verifier, state } = z.object({ code: mobileProof, verifier: mobileProof, state: mobileProof }).parse(await c.req.json());
     const challenge = createHash("sha256").update(verifier).digest("base64url");
     const result = await db.tx(async () => {
       const claimed = await db.query(
         `DELETE FROM android_login_codes c USING sessions s, users u
-         WHERE c.code_hash = $1 AND c.challenge = $2 AND c.state = $3 AND c.expires_at > $4
+         WHERE c.code_hash = $1 AND c.challenge = $2 AND c.state = $3 AND c.expires_at > $4 AND c.platform = $5
            AND s.id = c.browser_session_id AND u.id = s.user_id AND s.expires_at > $4 AND s.revoked_at IS NULL AND u.deleted_at IS NULL
          RETURNING s.user_id`,
-        [sha256(code), challenge, state, nowIso()],
+        [sha256(code), challenge, state, nowIso(),platform],
       );
       if (!claimed.length) throw new ApiError(401, "This phone sign-in link expired or was already used. Open website sign-in again.");
       const userId = String(claimed[0].user_id);
-      return { token: await startSession(userId, "Budget HQ Pro for Android"), user: await publicUser(userId) };
+      return { token: await startSession(userId, platform === "apple" ? "Budget HQ Pro for iOS" : "Budget HQ Pro for Android"), user: await publicUser(userId) };
     });
     return c.json(result);
   });
+
+  }
 
   app.post("/api/auth/demo", async (c) => {
     if (!demoLoginAllowed()) throw new ApiError(404, "Not found");
@@ -747,6 +761,7 @@ export function createApp(db: Database) {
     await db.tx(async () => {
       await db.query(`SELECT id FROM households WHERE id = $1 FOR UPDATE`, [member.householdId]);
       assertWrite(await requireMember(db, me.id, member.householdId));
+      await assertStandardAccountsWritable(member.householdId,[String(existing.account_id),str(existing.counter_account_id),accountId,counterAccountId]);
       const updated = await db.query(
         `UPDATE transactions SET date = COALESCE($1, date), payee = COALESCE($2, payee), notes = COALESCE($3, notes), amount_minor = COALESCE($4, amount_minor),
          review_status = COALESCE($5, review_status), bank_status = COALESCE($6, bank_status), flag = COALESCE($7, flag), category_locked = COALESCE($8, category_locked),
@@ -775,8 +790,12 @@ export function createApp(db: Database) {
     assertWrite(member);
     const existing = await mustTxn(me.id, member.householdId, c.req.param("id"));
     if (num(existing.reconciled) === 1) throw new ApiError(409, "Unreconcile this transaction before deleting it.");
-    await db.query(`UPDATE transactions SET deleted = 1, updated_at = $1 WHERE id = $2`, [nowIso(), existing.id]);
-    await audit(db, member.householdId, me.id, "transaction.delete", "Deleted transaction", "transaction", String(existing.id));
+    await db.tx(async()=>{
+      await lockHousehold(db,member.householdId);
+      await assertStandardAccountsWritable(member.householdId,[String(existing.account_id),str(existing.counter_account_id)]);
+      await db.query(`UPDATE transactions SET deleted = 1, updated_at = $1 WHERE id = $2`, [nowIso(), existing.id]);
+      await audit(db, member.householdId, me.id, "transaction.delete", "Deleted transaction", "transaction", String(existing.id));
+    });
     return c.json({ ok: true });
   });
 
@@ -1606,6 +1625,7 @@ export function createApp(db: Database) {
   }
   app.get("/api/households/:hid/backup",async c=>{
     const me=await actor(c),member=await requireMember(db,me.id,c.req.param("hid"));
+    c.header("Cache-Control","no-store");
     const rows=await db.tx(()=>backupFor(me,member));
     return c.json({version:3,exportedAt:nowIso(),householdId:member.householdId,currency:member.currency,...rows,
       note:"Includes statement evidence, catch-up terms, merchant corrections and visible inventory with accessible files and values. Private records you cannot access are omitted."});
@@ -1615,6 +1635,7 @@ export function createApp(db: Database) {
     const me = await actor(c);
     const member = await requireMember(db, me.id, c.req.param("hid"));
     assertAdmin(member);
+    c.header("Cache-Control","no-store");
     const body = z.object({ mode: z.enum(["preview", "add-missing"]), backup: z.unknown() }).parse(await c.req.json());
     return await db.tx(async()=>{
     if(body.mode==="add-missing")await lockHousehold(db,member.householdId);
@@ -1712,15 +1733,22 @@ export function createApp(db: Database) {
     const profileId = body.profile?.trim() || undefined;
     const profile = profileId ? IMPORT_PROFILES.find((item) => item.id === profileId) : undefined;
     if (profileId && !profile) throw new ApiError(400, "Choose a supported source.");
+    const appleCard = profileId === "apple-card";
+    if (appleCard && (body.format !== "csv" || !body.accountId)) {
+      throw new ApiError(400, "Choose an Apple Card CSV and its USD credit-card account.");
+    }
     await assertSpace(me.id, member.householdId, body.spaceId);
     if (body.accountId) {
       const account = await mustAccount(me.id, member.householdId, body.accountId);
       if (String(account.space_id) !== body.spaceId) throw new ApiError(400, "Choose an account in this space.");
+      if (appleCard && (account.kind !== "credit_card" || account.currency !== "USD" || num(account.archived) === 1)) {
+        throw new ApiError(400, "Choose an active USD credit-card account for Apple Card.");
+      }
     }
-    const map: ColumnMap = { ...(profile?.map ?? {}), ...cleanImportColumns(body.mapping) };
+    const map: ColumnMap = { ...(profile?.map ?? {}), ...(appleCard ? {} : cleanImportColumns(body.mapping)) };
     let rows;
     try { rows = body.format === "csv"
-      ? mapCsv(body.text, map, { dateOrder: body.dateOrder, decimal: body.decimal, inflowSign: body.inflowSign })
+      ? appleCard ? mapAppleCardCsv(body.text) : mapCsv(body.text, map, { dateOrder: body.dateOrder, decimal: body.decimal, inflowSign: body.inflowSign })
       : rowsFromBank(body.format === "ofx" ? parseOfx(body.text) : parseQif(body.text));
     } catch (error) { throw new ApiError(400, error instanceof Error ? error.message : "The file could not be read."); }
     if (rows.length > 5000) throw new ApiError(400, "This file has more than 5,000 rows. Split it and import each part. Nothing was imported.");
@@ -1736,7 +1764,8 @@ export function createApp(db: Database) {
     ]).absent;
     const report = importFieldReport(rows, []);
     const columns = body.format === "csv" ? resolvedColumnMap(body.text, map) : null;
-    const stored: StoredImport = { version: 2, rows, groups };
+    const stored: StoredImport = { version: 2, rows, groups,
+      accountScope: appleCard && body.accountId ? { owner: me.id, account: body.accountId } : undefined };
     const batchId = id();
     await db.query(`INSERT INTO import_batches (id, household_id, space_id, source, status, preview_json, created_at) VALUES ($1,$2,$3,$4,'preview',$5,$6)`, [batchId, member.householdId, body.spaceId, profileId ?? body.format, JSON.stringify(stored), nowIso()]);
     return c.json({
@@ -1783,6 +1812,7 @@ export function createApp(db: Database) {
     );
     if (!rows.length) return c.json({ batch: null });
     const stored = readStoredImport(String(rows[0].preview_json));
+    if (stored.accountScope && stored.accountScope.owner !== me.id) return c.json({ batch: null });
     const status = String(rows[0].status);
     let commit = stored.commit ?? null;
     if (commit?.accountId) {
@@ -1827,6 +1857,13 @@ export function createApp(db: Database) {
       await assertSpace(me.id, member.householdId, String(batches[0].space_id));
       if (String(account.space_id) !== String(batches[0].space_id)) throw new ApiError(400, "Choose an account in the same space as the import.");
       const stored = readStoredImport(String(batches[0].preview_json));
+      if (stored.accountScope) {
+        if (stored.accountScope.owner !== me.id) throw new ApiError(404, "Not found");
+        if (stored.accountScope.account !== body.accountId || account.kind !== "credit_card" ||
+          account.currency !== "USD" || num(account.archived) === 1) {
+          throw new ApiError(400, "Preview the Apple Card CSV again for the active destination account.");
+        }
+      }
       const status = String(batches[0].status);
       if (status === "reverted") throw new ApiError(409, "This import was undone. Preview the file again. Nothing was imported.");
       if (status === "committed") {
@@ -1999,10 +2036,11 @@ export function createApp(db: Database) {
       const batches = await db.query(`SELECT * FROM import_batches WHERE id = $1 AND household_id = $2 FOR UPDATE`, [c.req.param("batchId"), member.householdId]);
       if (!batches.length) throw new ApiError(404, "Not found");
       await assertSpace(me.id, member.householdId, String(batches[0].space_id));
+      const stored = readStoredImport(String(batches[0].preview_json));
+      if (stored.accountScope && stored.accountScope.owner !== me.id) throw new ApiError(404, "Not found");
       const status = String(batches[0].status);
       if (status === "reverted") return { reverted: 0, kept: [], keptCategories: [], archivedCategories: [], already: true, note: "This import was already undone." };
       if (status !== "committed") throw new ApiError(400, "Preview the file and confirm it before undoing it. Nothing was changed.");
-      const stored = readStoredImport(String(batches[0].preview_json));
       const txns = await db.query(`SELECT * FROM transactions WHERE household_id = $1 AND import_batch_id = $2 AND deleted = 0`, [member.householdId, batches[0].id]);
       const kept: { id: string; reason: string }[] = [];
       const remove: string[] = [];
@@ -2864,7 +2902,15 @@ export function createApp(db: Database) {
     }));
   }
 
-  async function insertTransaction(me: Actor, householdId: string, body: z.infer<typeof transactionSchema>, categorization?: {
+  async function assertStandardAccountsWritable(householdId:string,accountIds:(string|undefined)[]) {
+    const [protectedAccount]=await db.query(`SELECT 1 FROM accounts a JOIN encrypted_shared_ledgers l
+      ON l.household_id=a.household_id AND l.space_id=a.space_id AND l.primary_enabled
+      WHERE a.household_id=$1 AND a.visibility='shared' AND a.id=ANY($2::text[]) LIMIT 1`,
+      [householdId,accountIds.filter(Boolean)]);
+    if(protectedAccount) throw new ApiError(409,"Manage shared transactions in this household's primary encrypted budget.");
+  }
+
+  async function insertTransaction(me: Pick<Actor, "id">, householdId: string, body: z.infer<typeof transactionSchema>, categorization?: {
     estimate: ReturnType<typeof importedCategoryEstimator>;
     bankCategory?: string;
   }) {
@@ -2926,7 +2972,7 @@ export function createApp(db: Database) {
       validateTransaction(draft, accounts, draft.currency);
     }
     return db.tx(async () => {
-      if (draft.providerTransactionId || draft.importBatchId) await lockHousehold(db,householdId);
+      await lockHousehold(db,householdId);
       if (body.opId) {
         const claimed = await db.query(
           `INSERT INTO applied_ops (household_id, op_id, created_at) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING RETURNING op_id`,
@@ -2937,6 +2983,7 @@ export function createApp(db: Database) {
           return { id: existing[0] ? String(existing[0].id) : null, duplicate: true as const };
         }
       }
+      await assertStandardAccountsWritable(householdId,[draft.accountId,draft.counterAccountId]);
       if (prior.length) {
         if (prior[0].account_id!==draft.accountId) throw new ApiError(409,"This provider transaction belongs to a different account.");
         const [updated]=await db.query(
@@ -3035,7 +3082,15 @@ export function createApp(db: Database) {
   mountIncome(app, db, incomeHooks());
   mountBillImport(app, db, { actor, assertSpace, mustAccount, createBill: (me, hid, raw) => createBill(db, me, hid, raw, incomeHooks()) });
   mountHouseholdTools(app, db, actor);
-  mountPlanningWorkspaces(app, db, actor);
+  mountPlanningWorkspaces(app, db, actor, limit);
+  mountExternalPayments(app, db, actor, limit);
+  mountEncryptedVault(app, db, actor, limit);
+  mountCreditMonitoring(app, db, actor, limit);
+  mountCreditReviews(app, db, actor);
+  mountIssuingSandbox(app, db, actor);
+  mountEnvelopeIssuing(app, db, actor, limit);
+  mountCurrencyReports(app, db, actor, limit);
+  mountBrokerageImports(app, db, actor);
   mountPhysicalAssets(app, db, actor, limit);
   mountLoans(app, db, {
     actor,
@@ -3107,7 +3162,9 @@ export function createApp(db: Database) {
     return { version: num(updated[0].version) };
   }
 
-  mountBankRoutes(app, db, actor, (user, householdId, body) => insertTransaction(user, householdId, transactionSchema.parse(body)).then((result) => ({ id: result.id ?? undefined })));
+  const pollBanks = mountBankRoutes(app, db, actor, (user, householdId, body) => insertTransaction(user, householdId, transactionSchema.parse(body)).then((result) => ({ id: result.id ?? undefined })));
+  mountPlaidRoutes(app, db, actor, limit);
+  mountCoinbaseWallet(app, db, actor, limit);
   mountMarketRoutes(app, db, actor);
   mountLiveMessages(app, db, actor);
   mountContinuation(app, db, {
@@ -3131,7 +3188,7 @@ export function createApp(db: Database) {
     uploadDir,
   });
 
-  return app;
+  return Object.assign(app, { pollBanks });
 }
 
 function cleanImportColumns(mapping: Record<string, string> | undefined): ColumnMap {

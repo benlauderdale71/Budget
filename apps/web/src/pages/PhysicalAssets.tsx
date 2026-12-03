@@ -11,6 +11,7 @@ import { Modal as Dialog, ErrorNote, Field, Loading, Money, Notice, Page, useLoa
 import { ASSET_CATEGORIES, SOURCE_TYPES, inventorySummary, type PhysicalAsset, type AssetEstimate } from "../asset-tools.js";
 
 import { AssetResearch } from "./AssetResearch.js";
+import { ScheduledAssetValues } from "./ScheduledAssetValues.js";
 import { priceIndexSource } from "../asset-reference.js";
 import { searchDescription } from "../asset-valuation.js";
 const ACCEPT=".png,.jpg,.jpeg,.webp,.pdf,.csv,.xls,.xlsx,.tsv,.txt,.json";
@@ -160,6 +161,8 @@ function AssetDetails({initial,marketplace,specialists,close,edit}:{initial:Phys
     <div className="card"><h3>Latest dated estimate</h3>{asset.estimate?<><p className="figure"><Money minor={asset.estimate.amountMinor*asset.quantity}/></p><p><Money minor={asset.estimate.amountMinor}/> per item · {asset.estimate.asOf} · {estimateBasis(asset.estimate)}</p><Source estimate={asset.estimate}/><SaleDetails estimate={asset.estimate}/></>:<p>No value has been recorded.</p>}</div>
     <h3>Research the current value</h3>
     <AssetResearch purchased={asset.purchaseDate} purchaseMinor={asset.purchaseMinor} description={searchDescription(asset)} identity={asset} brand={asset.brand} marketplace={marketplace} specialists={specialists} category={asset.category} condition={asset.condition} onEstimate={setResearched}/>
+    {asset.canChangeVisibility && (asset.category === "Vehicles" || asset.category === "Real estate") &&
+      <ScheduledAssetValues asset={asset} onEstimate={setResearched} />}
     {access.canWrite&&researched&&<button className="btn" disabled={action.busy} onClick={()=>void action.run(async()=>{
       const {asset:updated}=await api<{asset:PhysicalAsset}>(`${base}/estimates`,{method:"POST",body:JSON.stringify({...researched,version:asset.version})});update(updated);setResearched(null);
     })}>Save researched estimate</button>}

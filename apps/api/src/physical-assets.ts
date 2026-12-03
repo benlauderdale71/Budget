@@ -13,6 +13,7 @@ import { assetAttributesSchema, assetVisionAvailable, identifyAssets, readAssetP
 import { decodeVehicle, ebayAskingPrices, marketplaceAvailable } from "./asset-providers.js";
 import { estimateCompletedSales, evidenceSchema } from "./asset-evidence.js";
 import { specialistEstimate, specialistOptions, specialistQuery } from "./asset-specialist.js";
+import { mountScheduledAssetValues } from "./scheduled-asset-values.js";
 
 const text = (max: number) => z.string().trim().max(max).default("");
 const money = z.number().int().min(0).max(999999999999);
@@ -42,6 +43,7 @@ type Document = { id:string; household_id:string; owner_user_id:string; filename
 type Draft = {id:string; household_id:string; user_id:string; document_id:string; preview_json:string; result_json:string|null; confirm_hash:string|null; expires_at:string};
 
 export function mountPhysicalAssets(app: Hono, db: Database, actor: (c: Context) => Promise<Actor>, limit: (key: string, maximum: number) => void) {
+  mountScheduledAssetValues(app, db, actor);
   const base = "/api/households/:hid/physical-assets";
   app.use(`${base}/*`, bodyLimit({maxSize:9_000_000,onError:c=>c.json({error:"Choose a file no larger than 8 MB."},413)}));
   app.use(base, bodyLimit({maxSize:100_000,onError:c=>c.json({error:"This asset record is too large."},413)}));

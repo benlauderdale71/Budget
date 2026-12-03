@@ -3,10 +3,10 @@ import { Link } from "react-router-dom";
 import { addDays } from "@budgetcents/domain/dates";
 import { compareHouseholdScenario, paymentPlan, type PlanningSnapshot, type PlanningTask, type ScenarioChange, type WorkspacePayload } from "@budgetcents/domain/household-planning";
 import { api } from "../api.js";
-import { minorToInput, parseAmount, todayISO } from "../format.js";
+import { todayISO } from "../format.js";
 import { scoped, useSession } from "../session.js";
 import { ErrorNote, Field, Money, Notice, Page, Spark, useLoad } from "../ui.js";
-import { WorkspaceLibrary } from "./PlanningWorkspace.js";
+import { AmountField, WorkspaceLibrary } from "./PlanningWorkspace.js";
 
 type Payments = Extract<WorkspacePayload, { kind: "payments" }>;
 type Scenario = Extract<WorkspacePayload, { kind: "scenario" }>;
@@ -21,23 +21,6 @@ function useSnapshot(account: string, days: number) {
   const url = scoped(session.householdId, `/planning-workspaces/snapshot?${query}`, session.spaceId);
   const state = useLoad(async () => ({ url, snapshot: await api<Snapshot>(url, { cache: "no-store" }) }), [url, session.tick, session.incomingRevision]);
   return { snapshot: state.data?.url === url ? state.data.snapshot : undefined, state };
-}
-
-export function AmountField({ label, value, onValue, signed = false }: { label: string; value: number | null; onValue: (value: number | null) => void; signed?: boolean }) {
-  const { currency, user } = useSession();
-  const [draft, setDraft] = useState<string | null>(null);
-  const [error, setError] = useState("");
-  if (user?.privacyMode) return <Field label={label}><input value="Hidden" readOnly disabled /></Field>;
-  return <Field label={label}><input inputMode="decimal" value={draft ?? (value == null ? "" : minorToInput(value, currency))} aria-invalid={!!error} onChange={(event) => {
-    const input = event.target.value;
-    setDraft(input); setError("");
-    if (!input.trim()) { onValue(null); return; }
-    try {
-      const amount = parseAmount(input, currency);
-      if ((!signed && amount < 0) || Math.abs(amount) > 1e13) throw new Error("outside range");
-      onValue(amount);
-    } catch { setError("Enter a valid amount."); }
-  }} onBlur={() => { setDraft(null); setError(""); }} />{error && <small role="status">{error} The previous valid value is kept.</small>}</Field>;
 }
 
 function SnapshotNotes({ snapshot }: { snapshot: Snapshot }) {

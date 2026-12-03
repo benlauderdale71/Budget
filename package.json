@@ -9,6 +9,7 @@
     "apps/web"
   ],
   "scripts": {
+    "encrypted-bank-sync": "node --import tsx scripts/encrypted-bank-sync.ts",
     "dev": "concurrently -n api,web -c cyan,green \"npm run dev -w @budgetcents/api\" \"npm run dev -w @budgetcents/web\"",
     "test": "npm run test -w @budgetcents/domain && npm run test -w @budgetcents/api && npm run test -w @budgetcents/web",
     "typecheck": "npm run typecheck --workspaces --if-present",

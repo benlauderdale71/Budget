@@ -12,6 +12,9 @@ import { flushAccountMail, mailConfigured } from "./providers/mail.js";
 import { fcmConfigured } from "./providers/fcm.js";
 import { runRemoteAlerts } from "./alerts.js";
 import { mountMarketPulse } from "./market-session.js";
+import { captureDuePortfolios } from "./portfolio-capture.js";
+import { revalueDueAssets } from "./scheduled-asset-values.js";
+import { queueDueCreditReviewReminders } from "./credit-reviews.js";
 
 const db = await openDatabase();
 if (process.env.SEED_DEMO !== "false") await ensureDemo(db);
@@ -59,6 +62,38 @@ serve({ fetch: app.fetch, port, hostname: process.env.HOST }, () => {
   console.log(`Budget HQ PRO API listening on http://127.0.0.1:${port}`);
   console.log(`Serving the web build from ${webRoot}`);
   if (demoLoginAllowed()) console.log("Sample household login is enabled for this environment.");
+  let portfolioPollRunning = false;
+  const pollPortfolios = async () => {
+    if (portfolioPollRunning) return;
+    portfolioPollRunning = true;
+    try { await captureDuePortfolios(db); }
+    catch { console.error("The scheduled portfolio capture could not finish."); }
+    finally { portfolioPollRunning = false; }
+  };
+  void pollPortfolios();
+  setInterval(pollPortfolios, 60_000).unref();
+  let assetPollRunning = false;
+  const pollAssetValues = async () => {
+    if (assetPollRunning) return;
+    assetPollRunning = true;
+    try { await revalueDueAssets(db); }
+    catch { console.error("The scheduled asset valuation could not finish."); }
+    finally { assetPollRunning = false; }
+  };
+  void pollAssetValues();
+  setInterval(pollAssetValues, 60_000).unref();
+  if (/^[0-9a-f]{64}$/i.test(process.env.BUDGETCENTS_PROVIDER_KEY ?? "")) {
+    let bankPollRunning = false;
+    const pollBanks = async () => {
+      if (bankPollRunning) return;
+      bankPollRunning = true;
+      try { await app.pollBanks(); }
+      catch { console.error("The background bank sync poll could not finish."); }
+      finally { bankPollRunning = false; }
+    };
+    void pollBanks();
+    setInterval(pollBanks, 60_000).unref();
+  }
   if (mailConfigured()) {
     const pollMail = () => flushAccountMail(db).catch(() => console.error("Account email queue could not be processed. Check mail configuration."));
     void pollMail();
@@ -69,7 +104,10 @@ serve({ fetch: app.fetch, port, hostname: process.env.HOST }, () => {
     const pollAlerts = async () => {
       if (alertPollRunning) return;
       alertPollRunning = true;
-      try { await runRemoteAlerts(db); } catch { console.error("Remote alert check could not finish."); }
+      try {
+        const checks=await Promise.allSettled([runRemoteAlerts(db),queueDueCreditReviewReminders(db)]);
+        if(checks.some((result)=>result.status==="rejected")) console.error("A scheduled alert check could not finish.");
+      }
       finally { alertPollRunning = false; }
     };
     void pollAlerts(); setInterval(pollAlerts, 60000).unref();

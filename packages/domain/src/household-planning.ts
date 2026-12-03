@@ -1,5 +1,11 @@
 import { addDays, isIsoDate } from "./dates.js";
 import { projectCash, type ForecastEvent } from "./forecast.js";
+import type { CommitmentRecord, GrantRecord, GroupExpenseRecord, InvoiceRecord, MileageRecord, RefundRecord } from "./finance-expansion.js";
+import type { SpendingFilters, SpendingLayout } from "./spending-report.js";
+import type { CommerceRecord, FundReview, RentalRecord, TaxRecord, WalletBook } from "./operations.js";
+import type { LongPlan } from "./lifetime-plan.js";
+import type { InvestmentPerformance } from "./performance.js";
+import type { ServiceSavings } from "./service-savings.js";
 
 export type PlanningGoal = "deadline" | "fees" | "interest" | "smallest";
 export type PlanningEvent = ForecastEvent & { accountId?: string; bucketId?: string | null };
@@ -73,13 +79,19 @@ export function paymentPlan(snapshot: PlanningSnapshot, options: {
 
 export type PlanningTask = { key: string; label: string; date: string; owner: string; done: boolean; amountMinor?: number };
 export type WorkspacePayload =
+  | ServiceSavings
+  | { kind: "advisor-case"; recipientId: string; expires: string; agenda: string; meeting: string;
+    metrics: Array<{ key: string; label: string; amountMinor: number; currency: string }>;
+    messages: Array<{ id: string; by: "owner" | "advisor"; sentAt: string; text: string }> }
+  | RefundRecord | MileageRecord | CommitmentRecord | GrantRecord | GroupExpenseRecord | InvoiceRecord | TaxRecord | RentalRecord | CommerceRecord | LongPlan | WalletBook | FundReview | InvestmentPerformance
+  | { kind: "spending-report"; period: "fixed" | "month" | "last-month" | "90-days" | "year" | "last-year"; filters: SpendingFilters; layout?: SpendingLayout }
   | { kind: "payments"; accountId: string; days: number; bufferMinor: number; essentialsMinor: number; useExpectedPay: boolean; rules: Array<PaymentRule & { id: string }>; goal: PlanningGoal; tasks: PlanningTask[] }
   | { kind: "scenario"; accountId: string; days: number; includeExpectedIncome: boolean; changes: ScenarioChange[]; tasks: PlanningTask[] }
   | { kind: "policy"; insurer: string; policyReference: string; contact: string; renews: string; deductibleMinor: number; limitMinor: number; basis: "replacement" | "actual-cash-value" | "unknown"; riders: string; notes: string }
   | { kind: "claim"; policyId: string; incidentDate: string; reference: string; status: "preparing" | "submitted" | "settled"; items: Array<{ assetId: string; name: string; serial: string; condition: string; quantity: number; resaleMinor: number | null; replacementMinor: number | null; valuationDate: string; documentIds: string[] }>; expenseIds: string[]; reimbursementIds: string[]; notes: string }
   | { kind: "handoff"; recipientId: string; expires: string; tasks: PlanningTask[]; contacts: string; instructions: string; documentIds: string[] };
 
-export type WorkspaceRecord = { id: string; title: string; version: number; updatedAt: string; owned: boolean; payload: WorkspacePayload };
+export type WorkspaceRecord = { id: string; title: string; version: number; updatedAt: string; owned: boolean; canEdit?: boolean; payload: WorkspacePayload };
 
 export function compareHouseholdScenario(snapshot: PlanningSnapshot, changes: ScenarioChange[], includeExpectedIncome: boolean) {
   const events = snapshot.events.filter((event) => event.kind !== "plan" && event.kind !== "transfer");

@@ -7,6 +7,7 @@ import { formatMoney, todayISO } from "../format.js";
 import { scoped, useSession } from "../session.js";
 import { ErrorNote, Field, Loading, Money, Notice, Page, useLoad } from "../ui.js";
 import { AnnualSpending } from "./AnnualSpending.js";
+import { SavedSpendingReports } from "./SavedSpendingReports.js";
 import { presetSpendingRange, spendingFilterKeys as filterKeys, spendingFiltersFrom, spendingQuery as queryFor, updateSpendingFilters } from "../spending-filters.js";
 
 const PAGE_SIZE = 25;
@@ -42,6 +43,7 @@ function SpendingReportBody() {
   </div>}>
     {error?<ErrorNote message={error}/>:null}
     {session.offline?<Notice>This report may use previously loaded data while you are offline. Connect to refresh or export.</Notice>:null}
+    <SavedSpendingReports current={filtersFrom(params)} onApply={apply} />
     <form className="card report-no-print" onSubmit={event=>{event.preventDefault();apply(draft);}}>
       <div className="report-filters">
         <Field label="Date shortcut"><select defaultValue="" onChange={event=>{if(event.target.value)setDraft(current=>({...current,...presetRange(event.target.value)}));event.target.value="";}}><option value="">Choose dates…</option><option value="month">This month to date</option><option value="last-month">Last month</option><option value="90-days">Last 90 days</option><option value="year">This year to date</option><option value="last-year">Last year</option></select></Field>

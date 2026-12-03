@@ -1,0 +1,36 @@
+name: Verify web and API
+
+on:
+  pull_request:
+    paths:
+      - 'apps/**'
+      - 'packages/**'
+      - 'package*.json'
+      - '.github/workflows/verify-web-api.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - name: Install PDF and OCR tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-eng poppler-utils python3-pil fonts-dejavu-core
+          echo "BUDGETCENTS_TEST_PYTHON=/usr/bin/python3" >> "$GITHUB_ENV"
+      - run: npm ci --include=dev
+      - run: npm run build
+      - run: npm run test -w @budgetcents/domain
+      - run: npm run test -w @budgetcents/web
+      - run: npm run test -w @budgetcents/api -- --silent

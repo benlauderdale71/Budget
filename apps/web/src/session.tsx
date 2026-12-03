@@ -290,3 +290,7 @@ export function scoped(householdId: string, suffix: string, spaceId?: string) {
   return `${path}${suffix.includes("?") ? "&" : "?"}spaceId=${encodeURIComponent(spaceId)}`;
 }
 
+export function encryptedHomeKey(viewer:string,household:string,space:string) {
+  return `budget-encrypted-home:${viewer}:${household}:${space}`;
+}
+

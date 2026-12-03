@@ -7,6 +7,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import com.budgetcents.app.BudgetApi
+import com.budgetcents.app.hasText
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -56,6 +57,9 @@ internal fun SimplefinScreen(api: BudgetApi, hid: String, privacy: Boolean, onCh
     var busy by remember { mutableStateOf(false) }
     var note by remember(hid) { mutableStateOf("") }
     var disconnect by remember(hid) { mutableStateOf("") }
+    var stopBackground by remember(hid) { mutableStateOf("") }
+    var approvePosting by remember(hid) { mutableStateOf(false) }
+    val providerPath = "/api/households/$hid/providers/simplefin"
     suspend fun refresh() {
         val loaded = withContext(Dispatchers.IO) {
             Triple(api.request("GET", "/api/households/$hid/providers/simplefin"), api.request("GET", "/api/households/$hid/accounts"), api.request("GET", "/api/households/$hid/transactions?limit=500"))
@@ -82,12 +86,43 @@ internal fun SimplefinScreen(api: BudgetApi, hid: String, privacy: Boolean, onCh
         } }) { Text("Connect bank feed") }
     } else Text("The server needs its bank encryption key configured. Manual entry and file imports are available.")
     (state.optJSONArray("links") ?: JSONArray()).objects().forEach { link ->
+        val connection = link.getString("id")
+        val enabled = link.hasText("auto_enabled_at")
         Text(link.optString("label"))
-        Button(enabled = !busy, onClick = { act {
-            val result = withContext(Dispatchers.IO) { api.request("POST", "/api/households/$hid/providers/simplefin/${link.getString("id")}/preview", JSONObject()) }
-            preview = result; linkId = link.getString("id"); sourceId = ""; rowId = ""; page = 0; note = result.optString("note")
-        } }) { Text("Preview posted history") }
-        TextButton(enabled = !busy, onClick = { disconnect = link.getString("id") }) { Text("Disconnect ${link.optString("label")}") }
+        if (link.hasText("cache_fetched_at")) Text("Last refresh ${link.getString("cache_fetched_at")}")
+        if (enabled && link.hasText("next_attempt_at")) Text("Next scheduled check ${link.getString("next_attempt_at")}")
+        if (link.hasText("last_error")) Text(link.getString("last_error"))
+        fun openPreview(saved: Boolean) = act {
+            val suffix = if (saved) "?saved=1" else ""
+            val result = withContext(Dispatchers.IO) { api.request("POST", "$providerPath/$connection/preview$suffix", JSONObject()) }
+            preview = result; linkId = connection; sourceId = ""; targetId = ""; rowId = ""; page = 0; approvePosting = false
+            note = result.optString("note"); refresh()
+        }
+        Button(enabled = !busy, onClick = { openPreview(false) }) { Text("Preview posted history") }
+        if (link.hasText("cache_fetched_at")) TextButton(enabled = !busy, onClick = { openPreview(true) }) { Text("Review saved refresh") }
+        if (enabled) TextButton(enabled = !busy, onClick = { stopBackground = connection }) { Text("Turn off background refresh") }
+        else if (state.optBoolean("configured")) TextButton(enabled = !busy, onClick = { act {
+            withContext(Dispatchers.IO) { api.request("POST", "$providerPath/$connection/background", JSONObject().put("enabled", true)) }
+            refresh(); note = "Background refresh enabled. Open a preview to authorize automatic posting."
+        } }) { Text("Enable background refresh") }
+        (state.optJSONArray("rules") ?: JSONArray()).objects().filter { it.optString("link_id") == connection }.forEach { rule ->
+            Text("${rule.optString("payee")} · ${rule.optString("type")} into ${rule.optString("account_name")} · after ${rule.optString("starts_after")} (UTC) · ${rule.optInt("posted_count")} posted")
+            TextButton(enabled = !busy, onClick = { act {
+                val ruleId = rule.getString("id")
+                withContext(Dispatchers.IO) { api.request("DELETE", "$providerPath/$connection/posting-rules/$ruleId") }
+                refresh(); note = "Posting rule removed. Ledger entries remain."
+            } }) { Text("Remove posting rule") }
+        }
+        TextButton(enabled = !busy, onClick = { disconnect = connection }) { Text("Disconnect ${link.optString("label")}") }
+    }
+    if (stopBackground.isNotBlank()) {
+        AlertDialog(onDismissRequest = { if (!busy) stopBackground = "" }, title = { Text("Turn off background refresh?") },
+            text = { Text("This deletes the connection’s posting rules. Ledger entries remain.") },
+            confirmButton = { TextButton(enabled = !busy, onClick = { act {
+                withContext(Dispatchers.IO) { api.request("POST", "$providerPath/$stopBackground/background", JSONObject().put("enabled", false)) }
+                stopBackground = ""; refresh(); note = "Background refresh turned off and posting rules removed."
+            } }) { Text("Turn off") } },
+            dismissButton = { TextButton(enabled = !busy, onClick = { stopBackground = "" }) { Text("Keep enabled") } })
     }
     if (disconnect.isNotBlank()) {
         Text("Disconnect this feed? Imported transactions stay in your register.")
@@ -110,17 +145,19 @@ internal fun SimplefinScreen(api: BudgetApi, hid: String, privacy: Boolean, onCh
                 FinancePick("Ledger account", accounts.filter { it.optString("currency") == currency }, targetId) { targetId = it }
                 val rows = (source.optJSONArray("rows") ?: JSONArray()).objects()
                 rows.drop(page * 20).take(20).forEach { row ->
-                    TextButton(enabled = !busy && row.optString("status") == "new", onClick = { rowId = row.getString("externalId"); kind = if (row.optLong("amountMinor") < 0) "expense" else "income"; otherId = ""; refundId = "" }) {
+                    TextButton(enabled = !busy, onClick = { rowId = row.getString("externalId"); kind = if (row.optLong("amountMinor") < 0) "expense" else "income"; otherId = ""; refundId = "" }) {
                         Text("${if (rowId == row.optString("externalId")) "Selected · " else ""}${row.optString("date")} · ${row.optString("payee")} · ${money(row.optLong("amountMinor"), privacy)} · ${row.optString("status")}")
                     }
                 }
                 if (page > 0) TextButton(onClick = { page-- }) { Text("Previous transactions") }
                 if ((page + 1) * 20 < rows.size) TextButton(onClick = { page++ }) { Text("Next transactions") }
                 if (rowId.isNotBlank()) {
+                    val selected = rows.find { it.optString("externalId") == rowId }
+                    val enabled = (state.optJSONArray("links") ?: JSONArray()).objects().any { it.optString("id") == linkId && it.hasText("auto_enabled_at") }
                     listOf("expense", "income", "refund", "transfer").forEach { option -> TextButton(onClick = { kind = option }) { Text(if (kind == option) "Selected: $option" else option) } }
                     if (kind == "transfer") FinancePick("Other account", accounts.filter { it.optString("id") != targetId && it.optString("currency") == currency }, otherId) { otherId = it }
                     if (kind == "refund") FinancePick("Original purchase", purchases.filter { it.optString("currency") == currency }.map { JSONObject(it.toString()).put("name", "${it.optString("date")} · ${it.optString("payee")}") }, refundId) { refundId = it }
-                    Button(enabled = !busy && targetId.isNotBlank() && (kind != "transfer" || otherId.isNotBlank()) && (kind != "refund" || refundId.isNotBlank()), onClick = { act {
+                    Button(enabled = !busy && selected?.optString("status") == "new" && targetId.isNotBlank() && (kind != "transfer" || otherId.isNotBlank()) && (kind != "refund" || refundId.isNotBlank()), onClick = { act {
                         val selection = JSONObject().put("externalId", rowId).put("type", kind)
                         if (kind == "transfer") selection.put("counterAccountId", otherId)
                         if (kind == "refund") selection.put("refundOfId", refundId)
@@ -129,6 +166,23 @@ internal fun SimplefinScreen(api: BudgetApi, hid: String, privacy: Boolean, onCh
                         rows.find { it.optString("externalId") == rowId }?.put("status", "imported")
                         rowId = ""; note = "${result.optInt("imported")} imported; ${result.optInt("duplicates")} already imported. ${result.optString("note")}"; onChanged(); refresh()
                     } }) { Text("Confirm this transaction import") }
+                    val amount = selected?.optLong("amountMinor") ?: 0L
+                    val matchesDirection = (amount < 0 && kind == "expense") || (amount > 0 && kind == "income")
+                    if (enabled && matchesDirection && selected != null && selected.hasText("payee")) {
+                        TextButton(enabled = !busy && targetId.isNotBlank(), onClick = { approvePosting = true }) { Text("Set up automatic posting") }
+                        if (approvePosting) AlertDialog(
+                            onDismissRequest = { if (!busy) approvePosting = false },
+                            title = { Text("Authorize automatic posting?") },
+                            text = { Text("Future matches for ${selected.optString("payee")} and this payment direction will be added to the chosen ledger account. Review transfers and refunds manually.") },
+                            confirmButton = { TextButton(enabled = !busy, onClick = { act {
+                                val body = JSONObject().put("previewId", data.getString("previewId")).put("externalAccountId", sourceId)
+                                    .put("accountId", targetId).put("exampleId", rowId).put("type", kind).put("consent", true)
+                                val result = withContext(Dispatchers.IO) { api.request("POST", "$providerPath/$linkId/posting-rules", body) }
+                                approvePosting = false; refresh(); note = "Posting rule saved. Entries must be dated after ${result.optString("startsAfter")} (UTC)."
+                            } }) { Text("Authorize") } },
+                            dismissButton = { TextButton(enabled = !busy, onClick = { approvePosting = false }) { Text("Cancel") } }
+                        )
+                    }
                 }
             }
         }

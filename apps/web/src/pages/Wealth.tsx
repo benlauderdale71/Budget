@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { MonthlyDistribution } from "./MonthlyRetirement.js";
 import { InvestmentLots } from "./InvestmentLots.js";
+import { CorporateActions } from "./CorporateActions.js";
 import { Link } from "react-router-dom";
 import { api, downloadFile } from "../api.js";
 import { parseAmount } from "../format.js";
@@ -61,6 +62,7 @@ export function Investments() {
       <ul>{state.data.allocation.map((slice) => <li key={slice.key}>{slice.key}: {(slice.weightBps / 100).toFixed(1)}% · <Money minor={slice.valueMinor} /></li>)}</ul>
       <LotForm positions={state.data.positions.map((position) => ({ id: position.holdingId, symbol: position.symbol, currency: position.currency }))} />
       <InvestmentLots key={session.householdId} />
+      <CorporateActions key={`${session.householdId}:${session.spaceId}`} />
       <MarketPriceForm positions={state.data.positions.filter((position) => position.currency === "USD").map((position) => ({ id: position.holdingId, symbol: position.symbol }))} />
       <form className="card" onSubmit={(event) => form.run(event, async () => {
         const data = new FormData(event.currentTarget);

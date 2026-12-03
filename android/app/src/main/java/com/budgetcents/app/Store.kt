@@ -27,6 +27,14 @@ class Store(private val context: Context) {
         const val DEFAULT_SERVER = "https://budgethqpro.com"
     }
 
+    internal fun mileageDrafts(owner: String, household: String): JSONArray {
+        return runCatching { JSONArray(prefs.getString("mileage:$owner:$household", "[]")) }.getOrDefault(JSONArray())
+    }
+
+    internal fun saveMileageDrafts(owner: String, household: String, summaries: JSONArray) {
+        prefs.edit().putString("mileage:$owner:$household", summaries.toString()).apply()
+    }
+
     var baseUrl: String
         get() = prefs.getString("base", null)?.takeIf { it.isNotBlank() } ?: DEFAULT_SERVER
         set(value) { prefs.edit().putString("base", value.trim().trimEnd('/')).apply() }

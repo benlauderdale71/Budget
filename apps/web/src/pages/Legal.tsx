@@ -15,8 +15,8 @@ export function PrivacyPolicy() {
         <li>Household names, roles, invitations, and the financial records you add: accounts, transactions, categories, goals, bills, holdings, and notes.</li>
         <li>Receipt files you attach. The file is stored and can be read on the Budget HQ PRO server with Tesseract. It is not sent to an external OCR service, and it does not become a transaction until you confirm it.</li>
       </ul>
-      <h2>What is not connected</h2>
-      <p>Bank aggregation, live market prices, credit monitoring, bill negotiation, subscription cancellation, tax filing, and estate-document services are not active. A screen that says a provider is not configured has not contacted that provider. Manual credit scores and manual prices stay labeled as entries you typed.</p>
+      <h2>Provider connections and private documents</h2>
+      <p>When you consent to a connection or send a provider request, the selected provider or email delivery service receives the information needed to handle it. Provider requests include the details you choose to share. Uploaded tax and estate PDFs are encrypted on the server and available through your own document case. You file returns and complete legal signing with the relevant authority or professional.</p>
       <h2>Who can see a record</h2>
       <p>Household members see shared spaces according to their role. A private account is left out of other members’ dashboards, exports, search, and assistant answers. The assistant answers from records the signed-in person is allowed to see.</p>
       <h2>Sharing and retention</h2>

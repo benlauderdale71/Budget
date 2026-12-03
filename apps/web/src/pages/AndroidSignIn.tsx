@@ -11,7 +11,10 @@ export function AndroidSignIn() {
   const challenge = params.get("challenge") ?? "";
   const state = params.get("state") ?? "";
   const app = params.get("app");
-  const scheme = app === "regular" ? "com.budgetcents.app" :
+  const apple = location.pathname === "/apple/sign-in";
+  const platform = apple ? "apple" : "android";
+  const display = apple ? "iPhone" : "Android";
+  const scheme = apple ? "com.budgethqpro.ios" : app === "regular" ? "com.budgetcents.app" :
     app === "test" ? "com.budgetcents.app.test" :
     app === "preview" ? "com.budgetcents.app.preview" : null;
   const validProof = /^[A-Za-z0-9_-]{43}$/;
@@ -25,7 +28,7 @@ export function AndroidSignIn() {
   }, [location.search, session.user?.id]);
 
   if (!validProof.test(challenge) || !validProof.test(state) || !scheme) {
-    return <main className="content legal"><h1>Open Budget HQ Pro on your phone</h1><p>Tap <strong>Sign in</strong> in the Android app to continue with your web account.</p></main>;
+    return <main className="content legal"><h1>Open Budget HQ Pro on your phone</h1><p>Tap <strong>Sign in</strong> in the {display} app to continue with your web account.</p></main>;
   }
   if (!session.ready) return <p className="state">Opening your account…</p>;
   if (!session.user) return <Navigate replace to={`/login?next=${encodeURIComponent(location.pathname + location.search)}`} />;
@@ -35,7 +38,7 @@ export function AndroidSignIn() {
     setBusy(true);
     setError("");
     try {
-      const result = await api<{code: string}>("/api/auth/android/authorize", {
+      const result = await api<{code: string}>(`/api/auth/${platform}/authorize`, {
         method: "POST", body: JSON.stringify({ state, challenge }),
       }, { queue: false });
       const query = new URLSearchParams({ code: result.code, state });
@@ -44,17 +47,17 @@ export function AndroidSignIn() {
       setCallback(uri);
       window.location.assign(uri);
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Could not connect the Android app.");
+      setError(e instanceof Error ? e.message : "Could not connect the mobile app.");
     } finally {
       setBusy(false);
     }
   }
   return <main className="content legal">
-    <h1>Sign in to Budget HQ Pro for Android</h1>
+    <h1>Sign in to Budget HQ Pro for {display}</h1>
     <p>Continue on this phone as <strong>{session.user.email}</strong>.</p>
     {error && <p role="alert">{error}</p>}
     {callback
-      ? <p><a className="btn" href={callback}>Return to the Android app</a></p>
+      ? <p><a className="btn" href={callback}>Return to the app</a></p>
       : <button className="btn" disabled={busy} onClick={() => void connect()}>{busy ? "Connecting…" : "Continue in Android"}</button>}
     <p><button className="btn-secondary" onClick={() => void session.signOut()}>Use a different account</button></p>
   </main>;

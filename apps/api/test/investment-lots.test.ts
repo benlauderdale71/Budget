@@ -38,6 +38,15 @@ it("previews without writing, saves a concurrent sale once, retains history and 
   expect(history.lots[0]).toMatchObject({ quantityMicro: 1500000, costBasisMinor: 3000 });
   expect((await db.query(`SELECT quantity, cost_basis_minor FROM holdings WHERE id = $1`, [holding.id]))[0]).toMatchObject({ quantity: "1.500000", cost_basis_minor: 3000 });
   expect((await request(`/lots/${history.lots[0].id}`, { costBasisMinor: 1, expectedRevision: 2 }, "PATCH")).status).toBe(409);
+  const loss = await (await request("/lots/sell", { ...sale, proceedsMinor: 1000, expectedRevision: 3, opId: "sale-at-loss" })).json();
+  expect(loss.gainMinor).toBe(-2000);
+  const adjustment = { lotId: loss.sales[0].lotId, disallowedMinor: 700, expectedRevision: 0, reference: "Broker statement" };
+  const adjustPath = `/lots/sales/${loss.id}/tax-adjustment`;
+  expect((await request(adjustPath, { ...adjustment, disallowedMinor: 2001 })).status).toBe(400);
+  expect(await (await request(adjustPath, adjustment)).json()).toEqual({ revision: 1 });
+  expect((await request(adjustPath, adjustment)).status).toBe(409);
+  const gains = await (await request("/lots/gains?year=2026")).text();
+  expect(gains).toContain("'-2000,700,'-1300,Broker statement");
   const other = await (await app.request("/api/auth/register", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ email: "lots-editor@example.test", password: "lots-test-password", displayName: "Editor", householdName: "Other" }) })).json();
   await db.query(`INSERT INTO memberships (household_id,user_id,role,created_at) VALUES ($1,$2,'editor',$3)`, [hid, other.user.id, new Date().toISOString()]);
   const otherHeaders = { ...headers, authorization: `Bearer ${other.token}` };
