@@ -1,0 +1,37 @@
+name: Stage Android Preview for local signing
+on:
+  push:
+    branches: ['transfer/android-preview-1-4-0']
+    paths: ['.github/workflows/stage-android-preview.yml']
+permissions:
+  actions: read
+  contents: write
+jobs:
+  stage:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SOURCE_RUN: '47171208879'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Stage verified unsigned APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          for attempt in {1..55}; do
+            status=$(gh run view "$SOURCE_RUN" --json status --jq .status)
+            if [[ "$status" == 'completed' ]]; then break; fi
+            sleep 10
+          done
+          test "$(gh run view "$SOURCE_RUN" --json conclusion --jq .conclusion)" = success
+          gh run download "$SOURCE_RUN" --name budget-1.4.0-unsigned --dir "$RUNNER_TEMP/budget-apk"
+          apk="$RUNNER_TEMP/budget-apk/app-devRelease-unsigned.apk"
+          expected=$(cut -d ' ' -f 1 "$apk.sha256")
+          test "$(sha256sum "$apk" | cut -d ' ' -f 1)" = "$expected"
+          mkdir -p apk-transfer
+          base64 -w0 "$apk" | split -b 262144 -d -a 3 - apk-transfer/part-
+          printf '%s\n' "$expected" > apk-transfer/unsigned.sha256
+          git add apk-transfer
+          git -c user.name=github-actions -c user.email=41898282+github-actions[bot]@users.noreply.github.com commit -m 'Stage unsigned Android Preview for local signing'
+          git push origin HEAD:refs/heads/transfer/android-preview-1-4-0
