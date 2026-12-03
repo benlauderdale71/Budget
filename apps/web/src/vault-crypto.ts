@@ -1,5 +1,5 @@
 export type VaultEnvelope = { format: 1; owner: string; space: string; iv: string; ciphertext: string };
-export type LedgerEnvelope = Omit<VaultEnvelope,"format"> & { format:2 };
+export type LedgerEnvelope = Omit<VaultEnvelope,"format"> & { format:2; compression?:"gzip" };
 const codec = new TextEncoder();
 function encode(bytes: Uint8Array) {
   let raw = "";
@@ -35,22 +35,55 @@ export async function openVault(envelope: VaultEnvelope, owner: string, space: s
   } catch { throw new Error("Could not unlock the vault. Check its recovery key and encrypted file."); }
 }
 
-const ledgerContext=(owner:string,space:string)=>codec.encode(JSON.stringify(["budget-ledger",2,owner,space]));
+const ledgerContext=(owner:string,space:string,compression?:LedgerEnvelope["compression"])=>
+  codec.encode(JSON.stringify(compression?["budget-ledger",2,owner,space,compression]:["budget-ledger",2,owner,space]));
+const maxLedgerBytes=600_000;
+const maxLedgerJsonBytes=16_000_000;
 
-export async function sealLedger(owner:string,space:string,source:unknown,recovery:string):Promise<LedgerEnvelope> {
-  const plain=codec.encode(JSON.stringify(source));
-  if(plain.length>600000) throw new Error("This ledger copy exceeds the 600 KB sync limit.");
+async function ledgerBytes(stream:ReadableStream<Uint8Array>,max:number) {
+  const reader=stream.getReader(),chunks:Uint8Array[]=[];
+  let size=0;
+  try {
+    while(true) {
+      const chunk=await reader.read();
+      if(chunk.done) break;
+      size+=chunk.value.length;
+      if(size>max) {
+        await reader.cancel();
+        throw new Error("This ledger exceeds its encrypted sync size limit.");
+      }
+      chunks.push(chunk.value);
+    }
+  } finally {reader.releaseLock();}
+  const merged=new Uint8Array(size);
+  let offset=0;
+  for(const chunk of chunks) {merged.set(chunk,offset);offset+=chunk.length;}
+  return merged;
+}
+
+export async function sealLedger(owner:string,space:string,source:unknown,recovery:string,large=false):Promise<LedgerEnvelope> {
+  let plain=codec.encode(JSON.stringify(source));
+  let compression: LedgerEnvelope["compression"];
+  if(plain.length>maxLedgerBytes) {
+    if(!large) throw new Error("This ledger copy exceeds the 600 KB sync limit.");
+    if(plain.length>maxLedgerJsonBytes) throw new Error("This budget exceeds the 16 MB uncompressed migration limit.");
+    plain=await ledgerBytes(new Blob([plain]).stream().pipeThrough(new CompressionStream("gzip")),maxLedgerBytes);
+    compression="gzip";
+  }
   const iv=crypto.getRandomValues(new Uint8Array(12));
-  const ciphertext=await crypto.subtle.encrypt({name:"AES-GCM",iv,additionalData:ledgerContext(owner,space)},await key(recovery),plain);
-  return {format:2,owner,space,iv:encode(iv),ciphertext:encode(new Uint8Array(ciphertext))};
+  const ciphertext=await crypto.subtle.encrypt({name:"AES-GCM",iv,additionalData:ledgerContext(owner,space,compression)},await key(recovery),plain);
+  return {format:2,owner,space,iv:encode(iv),ciphertext:encode(new Uint8Array(ciphertext)),...(compression?{compression}:{})};
 }
 
 export async function openLedger(envelope:LedgerEnvelope,owner:string,space:string,recovery:string):Promise<unknown> {
   if(envelope.format!==2||envelope.owner!==owner||envelope.space!==space) throw new Error("This copy belongs to a different ledger.");
   try {
-    const plain=await crypto.subtle.decrypt({name:"AES-GCM",iv:decode(envelope.iv),additionalData:ledgerContext(owner,space)},
+    if(envelope.compression!==undefined&&envelope.compression!=="gzip") throw new Error("Unknown ledger compression.");
+    const plain=await crypto.subtle.decrypt({name:"AES-GCM",iv:decode(envelope.iv),additionalData:ledgerContext(owner,space,envelope.compression)},
       await key(recovery),decode(envelope.ciphertext));
-    return JSON.parse(new TextDecoder("utf-8",{fatal:true}).decode(plain));
+    const decoded=envelope.compression?
+      await ledgerBytes(new Blob([plain]).stream().pipeThrough(new DecompressionStream("gzip")),maxLedgerJsonBytes):plain;
+    return JSON.parse(new TextDecoder("utf-8",{fatal:true}).decode(decoded));
   } catch {throw new Error("Could not unlock the ledger copy. Check its separate recovery key.");}
 }
 
@@ -63,10 +96,12 @@ export async function readLedgerBackup(file:Blob):Promise<LedgerEnvelope> {
   const envelope=value as Partial<LedgerEnvelope>;
   if(envelope.format!==2||typeof envelope.owner!=="string"||typeof envelope.space!=="string"||
     typeof envelope.iv!=="string"||!/^[-\w]{16}$/.test(envelope.iv)||
-    typeof envelope.ciphertext!=="string"||!/^[-\w]{22,800022}$/.test(envelope.ciphertext)) {
+    typeof envelope.ciphertext!=="string"||!/^[-\w]{22,800022}$/.test(envelope.ciphertext)||
+    (envelope.compression!==undefined&&envelope.compression!=="gzip")) {
     throw new Error("The encrypted ledger backup is invalid.");
   }
-  return {format:2,owner:envelope.owner,space:envelope.space,iv:envelope.iv,ciphertext:envelope.ciphertext};
+  return {format:2,owner:envelope.owner,space:envelope.space,iv:envelope.iv,ciphertext:envelope.ciphertext,
+    ...(envelope.compression?{compression:envelope.compression}:{})};
 }
 
 export const backupMaxBytes = 150_000_000;

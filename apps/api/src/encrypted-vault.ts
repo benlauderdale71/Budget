@@ -2,7 +2,7 @@ import type { Context, Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { z } from "zod";
 import { timingSafeEqual } from "node:crypto";
-import { nowIso, sha256 } from "./crypto.js";
+import { id, nowIso, randomToken, sha256 } from "./crypto.js";
 import type { Database } from "./db.js";
 import { ApiError, assertWrite, loadSpace, lockHousehold, requireMember, type Actor, type Loaded } from "./finance.js";
 
@@ -153,7 +153,10 @@ export function mountEncryptedVault(app: Hono, db: Database, actor: (c: Context)
   })));
   const sharedRoute=`${route}/shared-ledger`;
   const sharedVersion=z.number().int().min(0).max(2147483646);
-  const sharedEnvelope=envelope.extend({format:z.literal(2)});
+  const sharedEnvelope=envelope.extend({format:z.literal(2),compression:z.literal("gzip").optional()}).strict();
+  const helperManagement=`${sharedRoute}/bank-devices`;
+  const primaryRoute=`${sharedRoute}/primary`;
+  const helperSync="/api/encrypted-bank-sync";
   async function isHouseholdSpace(ids:string[]) {
     const [space]=await db.query("SELECT id FROM spaces WHERE household_id=$1 AND id=$2 AND kind='household'",ids);
     return Boolean(space);
@@ -162,14 +165,14 @@ export function mountEncryptedVault(app: Hono, db: Database, actor: (c: Context)
     const {key,loaded}=await authorizeCloud(c,true);
     const ids=key.slice(1);
     if(!await isHouseholdSpace(ids)) throw new ApiError(404,"Shared encrypted ledgers are available in household spaces.");
-    const [row]=await db.query<{version:number;envelope:string|null;updated_at:string}>(`SELECT version,envelope,updated_at
+    const [row]=await db.query<{version:number;envelope:string|null;updated_at:string;primary_enabled:boolean;migrated_at:string|null;migration_source_proof:string|null}>(
+      `SELECT version,envelope,updated_at,primary_enabled,migrated_at,migration_source_proof
       FROM encrypted_shared_ledgers WHERE household_id=$1 AND space_id=$2`,ids);
-    return {ids,loaded,member:loaded.member,row};
+    return {ids,key,loaded,member:loaded.member,row};
   }
   app.get(`${sharedRoute}/source`,async(c)=>c.json(await db.tx(async()=>{
-    const {loaded,row}=await sharedState(c);
+    const {loaded}=await sharedState(c);
     if(loaded.member.role!=="owner") throw new ApiError(403,"Only the household owner can prepare a shared ledger copy.");
-    if(row?.envelope) throw new ApiError(409,"An encrypted register already exists.");
     const source=ledgerSource(loaded,true);
     return {source,sourceProof:sha256(JSON.stringify(source))};
   })));
@@ -177,6 +180,100 @@ export function mountEncryptedVault(app: Hono, db: Database, actor: (c: Context)
     const {row}=await sharedState(c);
     return {version:row?.version??0,envelope:row?.envelope?JSON.parse(row.envelope):null,updatedAt:row?.updated_at??null};
   })));
+  app.get(primaryRoute,async(c)=>{
+    c.header("Cache-Control","no-store");
+    const actorUser=await actor(c),household=c.req.param("hid")!;
+    await requireMember(db,actorUser.id,household);
+    const [row]=await db.query<{id:string;primary_enabled:boolean|null;migrated_at:string|null}>(`
+      SELECT s.id,l.primary_enabled,l.migrated_at FROM spaces s LEFT JOIN encrypted_shared_ledgers l
+        ON l.household_id=s.household_id AND l.space_id=s.id
+      WHERE s.household_id=$1 AND s.kind='household' AND ($2::text IS NULL OR s.id=$2)
+      ORDER BY s.created_at,s.id LIMIT 1`,[household,c.req.query("spaceId")??null]);
+    return c.json({spaceId:row?.id??null,enabled:row?.primary_enabled??false,migrated:!!row?.migrated_at});
+  });
+  app.put(primaryRoute,bodyLimit({maxSize:512}),async(c)=>{
+    const input=z.object({enabled:z.boolean()}).strict().parse(await c.req.json());
+    return c.json(await db.tx(async()=>{
+      const {ids,row,member,loaded}=await sharedState(c);
+      if(member.role!=="owner") throw new ApiError(403,"The household owner can change the primary budget.");
+      if(!row?.envelope||(!row.migrated_at&&input.enabled)) throw new ApiError(409,"Migrate the shared standard budget before making it primary.");
+      if(input.enabled&&!row.primary_enabled&&row.migration_source_proof!==sha256(JSON.stringify(ledgerSource(loaded,true)))) {
+        throw new ApiError(409,"The standard budget changed after migration. Review and migrate it again before switching Home.");
+      }
+      await db.query("UPDATE encrypted_shared_ledgers SET primary_enabled=$3 WHERE household_id=$1 AND space_id=$2",[...ids,input.enabled]);
+      return {spaceId:ids[1],enabled:input.enabled,migrated:!!row.migrated_at};
+    }));
+  });
+  app.get(helperManagement,async(c)=>c.json(await db.tx(async()=>{
+    const {ids,member}=await sharedState(c);
+    if(member.role!=="owner") throw new ApiError(403,"The household owner manages bank sync devices.");
+    return db.query(`SELECT id,label,created_at,expires_at FROM encrypted_bank_devices
+      WHERE household_id=$1 AND space_id=$2 AND revoked_at IS NULL AND expires_at>$3 ORDER BY created_at DESC LIMIT 12`,
+      [...ids,nowIso()]);
+  })));
+  app.post(helperManagement,bodyLimit({maxSize:1024}),async(c)=>{
+    const input=z.discriminatedUnion("action",[
+      z.object({action:z.literal("create"),label}).strict(),
+      z.object({action:z.literal("revoke"),deviceId}).strict(),
+    ]).parse(await c.req.json());
+    return c.json(await db.tx(async()=>{
+      const {ids,member,row,key}=await sharedState(c);
+      if(member.role!=="owner") throw new ApiError(403,"The household owner manages bank sync devices.");
+      limit(`encrypted-bank-device:${key[0]}`,20);
+      if(input.action==="revoke") {
+        await db.query(`UPDATE encrypted_bank_devices SET revoked_at=$1
+          WHERE household_id=$2 AND space_id=$3 AND id=$4 AND revoked_at IS NULL`,[nowIso(),...ids,input.deviceId]);
+        return {revoked:true};
+      }
+      if(!row?.envelope) throw new ApiError(409,"Create and sync an encrypted budget first.");
+      const at=nowIso(),sessionId=await activeSession(c,key[0]);
+      const [count]=await db.query<{count:number}>(`SELECT count(*)::int AS count FROM encrypted_bank_devices
+        WHERE household_id=$1 AND space_id=$2 AND revoked_at IS NULL AND expires_at>$3`,[...ids,at]);
+      if(count.count>=12) throw new ApiError(409,"Revoke an unused bank sync device before adding another.");
+      const token=randomToken(),expiresAt=new Date(Date.parse(at)+30*86400000).toISOString();
+      await db.query(`INSERT INTO encrypted_bank_devices(id,token_hash,user_id,household_id,space_id,session_id,label,created_at,expires_at)
+        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)`,[id(),sha256(token),...key,sessionId,input.label,at,expiresAt]);
+      return {token,expiresAt};
+    }));
+  });
+  async function bankDeviceLedger(c:Context) {
+    c.header("Cache-Control","no-store");
+    const value=(c.req.header("authorization")??"").match(/^Bearer ([A-Za-z0-9_-]{43})$/)?.[1];
+    if(!value) throw new ApiError(401,"Use the encrypted bank sync device token.");
+    const hash=sha256(value),at=nowIso();
+    const [scope]=await db.query<{household_id:string}>("SELECT household_id FROM encrypted_bank_devices WHERE token_hash=$1",[hash]);
+    if(!scope) throw new ApiError(401,"This bank sync device is unavailable.");
+    await lockHousehold(db,scope.household_id);
+    const [row]=await db.query<{household_id:string;space_id:string;version:number;envelope:string;updated_at:string}>(`
+      SELECT a.household_id,a.space_id,l.version,l.envelope,l.updated_at FROM encrypted_bank_devices a
+      JOIN encrypted_vault_devices d ON d.user_id=a.user_id AND d.household_id=a.household_id AND
+        d.space_id=a.space_id AND d.session_id=a.session_id AND d.approved_at IS NOT NULL AND d.revoked_at IS NULL
+      JOIN sessions s ON s.id=a.session_id AND s.user_id=a.user_id AND s.revoked_at IS NULL AND s.expires_at>$2
+      JOIN memberships m ON m.household_id=a.household_id AND m.user_id=a.user_id AND m.role='owner'
+      JOIN users u ON u.id=a.user_id AND u.deleted_at IS NULL AND u.privacy_mode=0
+      JOIN encrypted_shared_ledgers l ON l.household_id=a.household_id AND l.space_id=a.space_id AND l.envelope IS NOT NULL
+      WHERE a.token_hash=$1 AND a.revoked_at IS NULL AND a.expires_at>$2`,[hash,at]);
+    if(!row) throw new ApiError(401,"This bank sync device is unavailable.");
+    limit(`encrypted-bank-sync:${hash}`,120);
+    return row;
+  }
+  app.get(helperSync,async(c)=>c.json(await db.tx(async()=>{
+    const row=await bankDeviceLedger(c);
+    return {version:row.version,envelope:JSON.parse(row.envelope),updatedAt:row.updated_at};
+  })));
+  app.put(helperSync,bodyLimit({maxSize:920000}),async(c)=>{
+    const input=z.object({version:sharedVersion,envelope:sharedEnvelope}).strict().parse(await c.req.json());
+    return c.json(await db.tx(async()=>{
+      const row=await bankDeviceLedger(c);
+      if(input.envelope.owner!==row.household_id||input.envelope.space!==row.space_id) {
+        throw new ApiError(400,"This encrypted budget belongs to a different device scope.");
+      }
+      if(input.version!==row.version) throw new ApiError(409,"The encrypted budget changed. Refresh the current version.");
+      await db.query(`UPDATE encrypted_shared_ledgers SET version=$3,envelope=$4,updated_at=$5
+        WHERE household_id=$1 AND space_id=$2`,[row.household_id,row.space_id,row.version+1,JSON.stringify(input.envelope),nowIso()]);
+      return {version:row.version+1};
+    }));
+  });
   app.put(sharedRoute,bodyLimit({maxSize:920000}),async(c)=>{
     const input=z.object({version:sharedVersion,envelope:sharedEnvelope.nullable(),rotate:z.boolean().default(false),
       sourceProof:z.string().regex(/^[0-9a-f]{64}$/).optional()}).strict().parse(await c.req.json());
@@ -188,7 +285,7 @@ export function mountEncryptedVault(app: Hono, db: Database, actor: (c: Context)
         throw new ApiError(400,"The encrypted ledger belongs to a different household or space.");
       }
       if((row?.version??0)!==input.version) throw new ApiError(409,"The encrypted ledger changed. Sync again to review edits.");
-      if(input.sourceProof&&(member.role!=="owner"||!input.envelope||row?.envelope||
+      if(input.sourceProof&&(member.role!=="owner"||!input.envelope||
         input.sourceProof!==sha256(JSON.stringify(ledgerSource(loaded,true))))) {
         throw new ApiError(409,"The eligible transactions changed. Review the shared copy again.");
       }
@@ -196,11 +293,18 @@ export function mountEncryptedVault(app: Hono, db: Database, actor: (c: Context)
         VALUES($1,$2,$3,$4,$5) ON CONFLICT(household_id,space_id) DO UPDATE SET version=EXCLUDED.version,
         envelope=EXCLUDED.envelope,updated_at=EXCLUDED.updated_at RETURNING version`,
         [...ids,input.version+1,input.envelope?JSON.stringify(input.envelope):null,nowIso()]);
+      if(input.sourceProof||!input.envelope) {
+        await db.query(`UPDATE encrypted_shared_ledgers SET migrated_at=$3,migration_source_proof=$4,
+          primary_enabled=CASE WHEN $3::text IS NULL THEN false ELSE primary_enabled END WHERE household_id=$1 AND space_id=$2`,
+          [...ids,input.sourceProof?nowIso():null,input.sourceProof??null]);
+      }
+      if(input.rotate||!input.envelope) await db.query(`UPDATE encrypted_bank_devices SET revoked_at=$3
+        WHERE household_id=$1 AND space_id=$2 AND revoked_at IS NULL`,[...ids,nowIso()]);
       return stored;
     }));
   });
   for (const [path,table,ledger] of [[route,"encrypted_workspace_vaults",false],[ledgerRoute,"encrypted_ledger_copies",true]] as const) {
-    const payload=ledger?envelope.extend({format:z.literal(2)}):envelope;
+    const payload=ledger?sharedEnvelope:envelope;
     app.get(path,async(c)=>c.json(await db.tx(async()=>{
       const {key}=await authorizeCloud(c,ledger);
       const [row]=await db.query<{version:number;envelope:string|null;updated_at:string}>(
@@ -232,16 +336,37 @@ function ledgerSource({input,spaceId,budget,accounts:storedAccounts}:Loaded,shar
   const visible=new Set(accounts.map((account)=>account.id));
   const names=new Map(input.buckets.filter((bucket)=>!bucket.hidden).map((bucket)=>[bucket.id,bucket.name]));
   const entries=input.transactions.filter((entry)=>sharedOnly
-    ? visible.has(entry.accountId)&&(!entry.counterAccountId||visible.has(entry.counterAccountId))
+    ? visible.has(entry.accountId)&&(!entry.counterAccountId||visible.has(entry.counterAccountId))&&
+      (!entry.businessSpaceId||entry.businessSpaceId===spaceId)
     : visible.has(entry.accountId)||visible.has(entry.counterAccountId??""))
     .sort((left,right)=>right.date.localeCompare(left.date)||right.id.localeCompare(left.id));
-  return {asOf:input.asOf,currency:input.currency,totalEntries:entries.length,
+  const categories=input.buckets.filter(bucket=>bucket.kind==="expense"&&!bucket.hidden&&!bucket.systemRole)
+    .sort((a,b)=>a.id.localeCompare(b.id));
+  const categoryIds=new Set(categories.map(category=>category.id));
+  const allocations=new Map<string,{id:string;kind:"assignment";categoryId:string;month:string;amountMinor:number}>();
+  if(sharedOnly) for(const row of input.assignments) {
+    if(!categoryIds.has(row.bucketId)) continue;
+    const id=`${row.bucketId}-${row.periodKey}`;
+    const previous=allocations.get(id)?.amountMinor??0;
+    allocations.set(id,{id,kind:"assignment",categoryId:row.bucketId,month:row.periodKey,amountMinor:previous+row.amountMinor});
+  }
+  const base={asOf:input.asOf,currency:input.currency,totalEntries:entries.length,
     accounts:accounts.map(({id,name,currency})=>({id,name,currency})),
     envelopes:sharedOnly?[]:budget.buckets.filter(({bucketId})=>names.has(bucketId)).sort((left,right)=>left.bucketId.localeCompare(right.bucketId))
       .map(({bucketId,availableMinor})=>({name:names.get(bucketId),availableMinor})),
-    entries:entries.slice(0,1000).map(({id,date,payee,amountMinor,currency,accountId,counterAccountId,type,bankStatus})=>({
+    entries:(sharedOnly?entries:entries.slice(0,1000)).map((entry)=>{const {id,date,payee,amountMinor,currency,accountId,counterAccountId,type,bankStatus}=entry;return {
       id,date,payee:visible.has(accountId)?payee:"Transfer",amountMinor,currency,accountId:visible.has(accountId)?accountId:null,
       counterAccountId:visible.has(counterAccountId??"")?counterAccountId:null,type,bankStatus,
-    })),
+      ...(sharedOnly?{
+        notes:entry.notes,tags:entry.tags,excludeFromReports:entry.excludeFromReports,sourceId:entry.providerTransactionId,
+        splits:entry.splits.filter(split=>!split.businessSpaceId||split.businessSpaceId===spaceId).map(split=>({
+          categoryId:split.bucketId&&categoryIds.has(split.bucketId)?split.bucketId:undefined,amountMinor:split.amountMinor,role:split.role,
+        })),
+      }:{}),
+    };}),
   };
+  if(!sharedOnly) return base;
+  const items=[...categories.map(({id,name})=>({id,kind:"category" as const,name})),...allocations.values()]
+    .sort((a,b)=>a.id.localeCompare(b.id));
+  return {...base,budgetEdits:Object.fromEntries(items.map(entry=>[`${entry.kind}:${entry.id}`,{revision:"migration",entry}]))};
 }

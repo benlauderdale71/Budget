@@ -10,9 +10,10 @@ import { revalueDueAssets } from "../src/scheduled-asset-values.js";
 import { queueDueCreditReviewReminders } from "../src/credit-reviews.js";
 import { alabamaWageLines, federalWageLines } from "../src/legal-preparation.js";
 import { editPrivateLedger, mergePrivateLedgerEdits, privateLedgerEntries, type LedgerEntry, type PrivateLedger } from "../../web/src/private-ledger.js";
-import { editLedgerBudget, ledgerHasPending, readPrivateLedger } from "../../web/src/private-ledger.js";
+import { editLedgerBudget, ledgerHasPending, migrateSharedLedger, readPrivateLedger } from "../../web/src/private-ledger.js";
 import { encryptedBudgetReport, previewEncryptedStatement, saveEncryptedStatement } from "../../web/src/encrypted-budget.js";
 import { createVaultKey, openLedger, sealLedger } from "../../web/src/vault-crypto.js";
+import { refreshEncryptedBank, type BankDeviceConfig } from "../../../scripts/encrypted-bank-engine.js";
 import { alabamaDirectiveDocument, type Directive } from "../../web/src/alabama-directive.js";
 import { alabamaPowerDocument, type AlabamaPower } from "../../web/src/alabama-power-document.js";
 import { tennesseeDirectiveDocument, type TennesseeDirective } from "../../web/src/tennessee-directive-document.js";
@@ -370,6 +371,9 @@ it("shares encrypted register ciphertext only with approved household members an
   const shared=`${f.root}/encrypted-vault/shared-ledger?spaceId=${f.spaceId}`;
   const personal=`${f.root}/encrypted-vault/ledger?spaceId=${f.spaceId}`;
   const source=`${f.root}/encrypted-vault/shared-ledger/source?spaceId=${f.spaceId}`;
+  const primary=`${f.root}/encrypted-vault/shared-ledger/primary?spaceId=${f.spaceId}`;
+  const helpers=`${f.root}/encrypted-vault/shared-ledger/bank-devices?spaceId=${f.spaceId}`;
+  const background="/api/encrypted-bank-sync";
   await db.query("UPDATE memberships SET role='editor' WHERE household_id=$1 AND user_id=$2",[f.hid,f.other.id]);
   expect((await f.call(shared,owner)).status).toBe(403);
   for(const [token,letter] of [[owner,"o"],[reader,"r"],[editor,"e"]]) {
@@ -381,6 +385,7 @@ it("shares encrypted register ciphertext only with approved household members an
     {name,visibility,kind:"checking",spaceId:f.spaceId});
   const privateAccount=await account("Private reserve","private");
   const sharedAccount=await account("Shared salary","shared");
+  expect((await f.call(helpers,owner,{action:"create",label:"Home PC"})).status).toBe(409);
   const post=(accountId:string,payee:string,counterAccountId?:string)=>f.call(`${f.root}/transactions`,owner,{
     spaceId:f.spaceId,accountId,payee,date:f.today,amountMinor:counterAccountId?-300:300,
     type:counterAccountId?"transfer":"income",counterAccountId,bankStatus:"posted",splits:[],
@@ -399,7 +404,12 @@ it("shares encrypted register ciphertext only with approved household members an
   expect((await f.call(shared,editor,{version:0,envelope},"PUT")).status).toBe(403);
   expect((await f.call(shared,owner,{version:0,envelope:{...envelope,owner:f.owner.id}},"PUT")).status).toBe(400);
   expect((await f.call(shared,owner,{version:0,envelope,sourceProof:refreshed.data.sourceProof},"PUT")).data).toEqual({version:1});
-  expect((await f.call(source,owner)).status).toBe(409);
+  expect((await f.call(source,owner)).status).toBe(200);
+  expect((await f.call(primary,reader,{enabled:true},"PUT")).status).toBe(403);
+  expect((await f.call(primary,owner,{enabled:true},"PUT")).data).toEqual({spaceId:f.spaceId,migrated:true,enabled:true});
+  expect((await f.call(primary,reader)).data.enabled).toBe(true);
+  expect((await post(sharedAccount.data.id,"New standard write")).status).toBe(409);
+  expect((await post(privateAccount.data.id,"Still private")).status).toBe(201);
   expect((await f.call(shared,reader)).data.envelope).toEqual(envelope);
   expect((await f.call(personal,reader)).data.envelope).toBeNull();
   const edited={...envelope,ciphertext:"B".repeat(50)};
@@ -409,9 +419,107 @@ it("shares encrypted register ciphertext only with approved household members an
   expect((await f.call(shared,editor,{version:1,envelope:edited},"PUT")).data).toEqual({version:2});
   expect((await f.call(shared,owner,{version:1,envelope},"PUT")).status).toBe(409);
   expect((await f.call(shared,owner)).data.envelope).toEqual(edited);
+  expect((await f.call(helpers,reader,{action:"create",label:"Reader"})).status).toBe(403);
+  const granted=await f.call(helpers,owner,{action:"create",label:"Home PC"});
+  expect(granted.status).toBe(200);
+  const token=granted.data.token;
+  expect(JSON.stringify(await db.query("SELECT * FROM encrypted_bank_devices"))).not.toContain(token);
+  expect((await f.call(background,owner)).status).toBe(401);
+  expect((await f.call(background,token)).data).toMatchObject({version:2,envelope:edited});
+  expect((await f.call(f.root+"/dashboard",token)).status).toBe(401);
+  expect((await f.call(background,token,{version:2,envelope:{...edited,owner:f.owner.id}},"PUT")).status).toBe(400);
+  expect((await f.call(background,token,{version:1,envelope},"PUT")).status).toBe(409);
+  expect((await f.call(background,token,{version:2,envelope},"PUT")).data).toEqual({version:3});
+  const [listed]= (await f.call(helpers,owner)).data;
+  expect(listed).toMatchObject({label:"Home PC"});
+  expect((await f.call(helpers,owner,{action:"revoke",deviceId:listed.id})).status).toBe(200);
+  expect((await f.call(background,token)).status).toBe(401);
+  const again=await f.call(helpers,owner,{action:"create",label:"Home PC again"});
   await db.query("DELETE FROM memberships WHERE household_id=$1 AND user_id=$2",[f.hid,f.helper.id]);
   expect((await f.call(shared,reader)).status).toBe(404);
-  expect((await f.call(shared,owner,{version:2,envelope,rotate:true},"PUT")).data).toEqual({version:3});
+  expect((await f.call(shared,owner,{version:3,envelope,rotate:true},"PUT")).data).toEqual({version:4});
+  expect((await f.call(background,again.data.token)).status).toBe(401);
+});
+
+it("migrates shared envelope history without a transaction cap and preserves edited encrypted rows",async()=>{
+  const f=await fixture(),owner=f.owner.token;
+  const devices=`${f.root}/encrypted-vault/devices?spaceId=${f.spaceId}`,source=`${f.root}/encrypted-vault/shared-ledger/source?spaceId=${f.spaceId}`;
+  expect((await f.call(devices,owner,{action:"enable",label:"Browser",resetCode:"o".repeat(43)})).status).toBe(200);
+  const account=await f.call(f.root+"/accounts",owner,{name:"Shared ledger",kind:"checking",spaceId:f.spaceId,visibility:"shared"});
+  const [bucket]=await db.query<{id:string}>(`SELECT id FROM buckets WHERE space_id=$1 AND kind='expense' AND system_role IS NULL LIMIT 1`,[f.spaceId]);
+  const [revision]=await db.query<{plan_revision:number}>("SELECT plan_revision FROM households WHERE id=$1",[f.hid]);
+  const plan=await f.call(f.root+"/assignments",owner,{spaceId:f.spaceId,bucketId:bucket.id,periodKey:f.today.slice(0,7),
+    amountMinor:5000,planRevision:revision.plan_revision});
+  expect(plan.status).toBe(200);
+  const split=await f.call(f.root+"/transactions",owner,{spaceId:f.spaceId,accountId:account.data.id,payee:"Allocation sample",
+    date:f.today,amountMinor:-300,type:"expense",bankStatus:"posted",notes:"Retained shared notes",
+    splits:[{bucketId:bucket.id,amountMinor:300,role:"expense"}]});
+  expect(split.status).toBe(201);
+  await db.query(`INSERT INTO transactions(id,household_id,space_id,account_id,date,amount_minor,currency,type,payee,bank_status,review_status,created_at,updated_at)
+    SELECT 'migration-'||n,$1,$2,$3,$4,-100,'USD','expense','Older shared transaction','posted','reviewed',$5,$5
+    FROM generate_series(1,1001) n`,[f.hid,f.spaceId,account.data.id,f.today,new Date().toISOString()]);
+  const draft=await f.call(source,owner);
+  expect(draft.status).toBe(200);
+  const snapshot=readPrivateLedger(draft.data.source);
+  expect(snapshot.entries).toHaveLength(1002);
+  expect(snapshot.entries.find(row=>row.payee==="Allocation sample")).toMatchObject({
+    notes:"Retained shared notes",splits:[{categoryId:bucket.id,amountMinor:300,role:"expense"}],
+  });
+  expect(encryptedBudgetReport(snapshot,f.today.slice(0,7),f.today).categories.find(row=>row.id===bucket.id))
+    .toMatchObject({assigned:5000,spent:300});
+  const existing={...snapshot,entries:[],edits:{[split.data.id]:{revision:"local",entry:null}}};
+  expect(privateLedgerEntries(migrateSharedLedger(snapshot,existing)).some(row=>row.id===split.data.id)).toBe(false);
+  const shared=`${f.root}/encrypted-vault/shared-ledger?spaceId=${f.spaceId}`;
+  const primary=`${f.root}/encrypted-vault/shared-ledger/primary?spaceId=${f.spaceId}`;
+  const key=createVaultKey(),envelope=await sealLedger(f.hid,f.spaceId,snapshot,key,true);
+  expect((await f.call(shared,owner,{version:0,envelope,sourceProof:draft.data.sourceProof},"PUT")).status).toBe(200);
+  await db.query("UPDATE transactions SET payee='Updated standard description' WHERE id=$1",[split.data.id]);
+  expect((await f.call(primary,owner,{enabled:true},"PUT")).status).toBe(409);
+  expect((await f.call(primary,owner)).data.enabled).toBe(false);
+});
+
+it("refreshes SimpleFIN locally and retries encrypted writes without duplicating transactions",async()=>{
+  const recoveryKey=createVaultKey(),initial:PrivateLedger={asOf:"2025-12-11",currency:"USD",totalEntries:0,
+    accounts:[{id:"ledger-account",name:"Private checking",currency:"USD"}],envelopes:[],entries:[]};
+  const config:BankDeviceConfig={recoveryKey,token:"b".repeat(43),access:"https://bank-user:bank-pass@bridge.simplefin.org/simplefin",
+    rules:[{externalAccountId:"source-bank",ledgerAccountId:"ledger-account",payee:"utility merchant",direction:"outflow",startsAfter:"2025-12-10"}]};
+  const testNow=Date.parse("2025-12-12T12:00:00Z"),posted=Date.parse("2025-12-11T12:00:00Z")/1000;
+  let version=1,puts=0,bankRequests=0;
+  let envelope=await sealLedger("house","space",initial,recoveryKey,true);
+  const stub:typeof fetch=async(input,init)=>{
+    const url=new URL(String(input));
+    const headers=new Headers(init?.headers);
+    if(url.origin==="https://bridge.simplefin.org") {
+      bankRequests++;
+      expect(headers.get("Authorization")).toBe("Basic "+Buffer.from("bank-user:bank-pass").toString("base64"));
+      return Response.json({accounts:[{id:"source-bank",name:"Bank",currency:"USD",balance:"0","balance-date":posted,
+        transactions:[{id:"id-1",posted,amount:"-21.00",description:"Utility merchant"}]}]});
+    }
+    expect(url.pathname).toBe("/api/encrypted-bank-sync");
+    expect(headers.get("Authorization")).toBe("Bearer "+config.token);
+    if(init?.method==="PUT") {
+      expect(String(init.body)).not.toMatch(/utility merchant|bank-pass|source-bank|ledger-account/i);
+      const body=JSON.parse(String(init.body));
+      expect(body.version).toBe(version);
+      if(++puts===1) {
+        version++;
+        const manual=editPrivateLedger(initial,"manual",{id:"manual",date:"2025-12-11",payee:"Manual entry",
+          accountId:"ledger-account",counterAccountId:null,currency:"USD",amountMinor:1200,type:"income",bankStatus:"posted"});
+        envelope=await sealLedger("house","space",mergePrivateLedgerEdits(initial,manual).ledger,recoveryKey,true);
+        return new Response(null,{status:409});
+      }
+      envelope=body.envelope;
+      version++;
+    }
+    return Response.json({version,envelope});
+  };
+  expect(await refreshEncryptedBank("https://budget.example",config,{request:stub,now:testNow})).toMatchObject({posted:1,held:0});
+  expect(bankRequests).toBe(1);
+  expect(puts).toBe(2);
+  const opened=readPrivateLedger(await openLedger(envelope,"house","space",recoveryKey));
+  expect(privateLedgerEntries(opened).map(row=>row.payee)).toEqual(["Utility merchant","Manual entry"]);
+  expect(await refreshEncryptedBank("https://budget.example",config,{request:stub,now:testNow})).toMatchObject({posted:0,held:0});
+  expect(puts).toBe(2);
 });
 
 it("imports an Apple Card statement only to the reviewed account and holds card payments",async()=>{

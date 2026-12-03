@@ -1509,6 +1509,9 @@ CREATE TABLE IF NOT EXISTS encrypted_shared_ledgers (
   updated_at text NOT NULL,
   PRIMARY KEY(household_id,space_id)
 );
+ALTER TABLE encrypted_shared_ledgers ADD COLUMN IF NOT EXISTS primary_enabled boolean NOT NULL DEFAULT false;
+ALTER TABLE encrypted_shared_ledgers ADD COLUMN IF NOT EXISTS migrated_at text;
+ALTER TABLE encrypted_shared_ledgers ADD COLUMN IF NOT EXISTS migration_source_proof text;
 CREATE TABLE IF NOT EXISTS credit_report_reviews (
   id text PRIMARY KEY,
   user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -1632,6 +1635,21 @@ CREATE TABLE IF NOT EXISTS encrypted_vault_devices (
   PRIMARY KEY(user_id,household_id,space_id,session_id),
   FOREIGN KEY(user_id,household_id,space_id) REFERENCES encrypted_vault_access(user_id,household_id,space_id) ON DELETE CASCADE
 );
+CREATE TABLE IF NOT EXISTS encrypted_bank_devices (
+  id text PRIMARY KEY,
+  token_hash text NOT NULL UNIQUE,
+  user_id text NOT NULL,
+  household_id text NOT NULL,
+  space_id text NOT NULL,
+  session_id text NOT NULL,
+  label text NOT NULL,
+  created_at text NOT NULL,
+  expires_at text NOT NULL,
+  revoked_at text,
+  FOREIGN KEY(user_id,household_id,space_id,session_id)
+    REFERENCES encrypted_vault_devices(user_id,household_id,space_id,session_id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS encrypted_bank_device_scope ON encrypted_bank_devices(household_id,space_id);
 CREATE TABLE IF NOT EXISTS issuer_authorization_reviews (
   authorization_id text PRIMARY KEY,
   household_id text NOT NULL REFERENCES households(id) ON DELETE CASCADE,

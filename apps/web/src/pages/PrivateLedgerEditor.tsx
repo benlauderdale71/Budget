@@ -44,7 +44,16 @@ export function PrivateLedgerEditor({ ledger, busy, canEdit, update, shared = fa
         <div className="workspace-grid">
           <Field label="Date"><input type="date" required value={draft.date} onChange={(event) => setDraft({ ...draft, date: event.target.value })}/></Field>
           <Field label="Payee"><input required maxLength={200} value={draft.payee} onChange={(event) => setDraft({ ...draft, payee: event.target.value })}/></Field>
-          <AmountField label="Amount" currency={draft.currency} value={amount} onValue={setAmount}/>
+          <fieldset disabled={!!draft.splits?.length}>
+            <AmountField label="Amount" currency={draft.currency} value={amount} onValue={setAmount}/>
+          </fieldset>
+          {!!draft.splits?.length&&<div>
+            <ul>{draft.splits.map((split,index)=><li key={index}>
+              {categories.find(item=>item.id===split.categoryId)?.name??"Unassigned"} · {split.role}{" "}
+              <Money minor={split.amountMinor} currency={draft.currency}/>
+            </li>)}</ul>
+            <button type="button" className="btn-quiet" onClick={()=>setDraft({...draft,splits:undefined})}>Replace split allocation</button>
+          </div>}
           {draft.bankStatus === "private" && <>
             <Field label="Type"><select value={draft.type} onChange={(event) => setDraft({ ...draft, type: event.target.value,
               categoryId:undefined,counterAccountId:null })}>
@@ -68,7 +77,7 @@ export function PrivateLedgerEditor({ ledger, busy, canEdit, update, shared = fa
             {accounts.filter(account=>account.id!==draft.accountId&&account.currency===draft.currency)
               .map(account=><option key={account.id} value={account.id}>{account.name}</option>)}
           </select></Field>}
-          {shared&&draft.currency===ledger.currency&&categories.length>0&&["expense","income"].includes(draft.type)&&
+          {shared&&!draft.splits?.length&&draft.currency===ledger.currency&&categories.length>0&&["expense","income"].includes(draft.type)&&
             <Field label="Envelope"><select value={draft.categoryId??""}
               onChange={event=>setDraft({...draft,categoryId:event.target.value||undefined})}>
               <option value="">Unassigned</option>
@@ -84,6 +93,10 @@ export function PrivateLedgerEditor({ ledger, busy, canEdit, update, shared = fa
       <strong>{entry.payee || entry.type}</strong>
       <span>{entry.date} · {entry.type} · {[ordinal.get(entry.accountId ?? "")?.name, ordinal.get(entry.counterAccountId ?? "")?.name].filter(Boolean).join(" → ") || "Unassigned"}</span>
       <Money minor={entry.amountMinor} currency={entry.currency}/>
+      {(entry.notes||entry.tags?.length)?<details><summary>Notes and tags</summary>
+        {entry.notes&&<p>{entry.notes}</p>}
+        {entry.tags?.length?<p>{entry.tags.join(", ")}</p>:null}
+      </details>:null}
       {canEdit && <div className="row">
         <button type="button" className="btn-quiet" disabled={busy || !!draft} onClick={() => open(entry)}>Edit</button>
         <button type="button" className="btn-quiet" disabled={busy || !!draft} onClick={() => setRemoving(entry.id)}>Remove</button>

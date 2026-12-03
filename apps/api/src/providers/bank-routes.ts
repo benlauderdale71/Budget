@@ -34,6 +34,8 @@ export function mountBankRoutes(app: Hono, db: Database, actor: (c: Context) => 
     if (!row || !canSeeAccount(userId, { visibility: String(row.visibility), owner_user_id: row.owner_user_id == null ? null : String(row.owner_user_id) })) throw new ApiError(404, "Account not found.");
     const spaces = await db.query(`SELECT kind, owner_user_id FROM spaces WHERE id = $1 AND household_id = $2`, [row.space_id, hid]);
     if (!spaces[0] || (spaces[0].kind === "personal" && spaces[0].owner_user_id != null && spaces[0].owner_user_id !== userId)) throw new ApiError(404, "Account not found.");
+    if(row.visibility==="shared"&&(await db.query(`SELECT 1 FROM encrypted_shared_ledgers WHERE household_id=$1 AND space_id=$2 AND primary_enabled`,
+      [hid,row.space_id])).length) throw new ApiError(400,"Use the encrypted budget's bank sync for this account.");
     if (row.currency !== currency) throw new ApiError(400, "The bank and ledger account currencies must match.");
     return row;
   }

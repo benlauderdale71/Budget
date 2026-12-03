@@ -4,7 +4,7 @@ import { mobileTabs, suiteGroups } from "./suite-navigation.js";
 import { SuiteIcon } from "./SuiteIcon.js";
 import { api } from "./api.js";
 import { isDeviceSuite, openDeviceMarkets } from "./device-suite.js";
-import { encryptedHomeKey, useAccess, useSession } from "./session.js";
+import { encryptedHomeKey, scoped, useAccess, useSession } from "./session.js";
 import { DevMail, ResetPassword, VerifyEmail } from "./pages/AccountAccess.js";
 import { Auth } from "./pages/Auth.js";
 import { AndroidSignIn } from "./pages/AndroidSignIn.js";
@@ -26,7 +26,7 @@ import { Receipts } from "./pages/Receipts.js";
 import { Investments, Reports, Retirement, Wealth } from "./pages/Wealth.js";
 import { Assistant, Cases, Checklists, Credit, HelpCenter, Household, ImportPage, Learn, More, Providers, Rules, Settings } from "./pages/Tools.js";
 import { AccountDeletion, PrivacyPolicy } from "./pages/Legal.js";
-import { Loading } from "./ui.js";
+import { Loading, useLoad } from "./ui.js";
 
 const FinancialCalculators = lazy(() => import("./pages/FinancialCalculators.js").then((module) => ({ default: module.FinancialCalculators })));
 const PaycheckPaymentPlanner = lazy(() => import("./pages/HouseholdPlanning.js").then((module) => ({ default: module.PaycheckPaymentPlanner })));
@@ -179,13 +179,33 @@ function Shell({ children }: { children: React.ReactNode }) {
 
 function BudgetHome() {
   const session=useSession(),location=useLocation();
-  if(session.user?.id&&session.spaceId&&new URLSearchParams(location.search).get("standard")!=="1") {
+  if(!session.user?.id||new URLSearchParams(location.search).get("standard")==="1") return <Home/>;
+  return <PrimaryBudgetHome key={`${session.user.id}:${session.householdId}:${session.spaceId??""}`} viewer={session.user.id}/>;
+}
+
+function PrimaryBudgetHome({viewer}:{viewer:string}) {
+  const s=useSession();
+  const endpoint=scoped(s.householdId,"/encrypted-vault/shared-ledger/primary",s.spaceId);
+  const state=useLoad(()=>s.offline||!s.householdId?Promise.resolve(null):
+    api<{spaceId:string|null;enabled:boolean}>(endpoint,{cache:"no-store"}),[endpoint,s.offline,s.tick,s.householdId]);
+  useEffect(()=>{
+    if(!state.data?.spaceId) return;
+    if(state.data.enabled&&!s.spaceId) s.adoptSpace(state.data.spaceId);
     try {
-      if(localStorage.getItem(encryptedHomeKey(session.user.id,session.householdId,session.spaceId))==="yes") {
+      const key=encryptedHomeKey(viewer,s.householdId,state.data.spaceId)+":household";
+      if(state.data.enabled) localStorage.setItem(key,"yes");else localStorage.removeItem(key);
+    } catch { /* Browser storage can be unavailable. */ }
+  },[state.data,s.spaceId,s.householdId,s.adoptSpace,viewer]);
+  if(s.spaceId) {
+    const key=encryptedHomeKey(viewer,s.householdId,s.spaceId);
+    try {
+      if(localStorage.getItem(key)==="yes"||((s.offline||state.error)&&localStorage.getItem(key+":household")==="yes")) {
         return <Navigate to="/encrypted-budget" replace/>;
       }
     } catch { /* Browser storage can be unavailable. */ }
   }
+  if(state.data?.enabled) return s.spaceId?<Navigate to="/encrypted-budget" replace/>:<Loading/>;
+  if(state.loading&&!s.offline&&s.householdId) return <Loading/>;
   return <Home/>;
 }
 

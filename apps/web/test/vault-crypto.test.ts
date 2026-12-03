@@ -30,6 +30,16 @@ test("ledger snapshots use their own authenticated format and can be opened on a
   await assert.rejects(readLedgerBackup(new Blob([new Uint8Array(805_001)])),/expected size/);
 });
 
+test("large budget migrations use authenticated compression and preserve older backup format",async()=>{
+  const key=createVaultKey(),source={long:"Household statement history".repeat(40_000)};
+  const envelope=await sealLedger("owner","space",source,key,true);
+  assert.equal(envelope.compression,"gzip");
+  const restored=await readLedgerBackup(new Blob([JSON.stringify(envelope)]));
+  assert.deepEqual(await openLedger(restored,"owner","space",key),source);
+  await assert.rejects(openLedger({...envelope,compression:undefined},"owner","space",key));
+  await assert.rejects(sealLedger("owner","space","a".repeat(16_000_001),key,true),/16 MB/);
+});
+
 test("household backups authenticate the file and use an independent key and fresh nonce",async()=>{
   const key=createVaultKey(), backup={version:3,accounts:[{name:"My household checking"}]};
   const file=await sealBackup(backup,key), second=await sealBackup(backup,key);

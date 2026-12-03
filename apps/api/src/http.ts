@@ -761,6 +761,7 @@ export function createApp(db: Database) {
     await db.tx(async () => {
       await db.query(`SELECT id FROM households WHERE id = $1 FOR UPDATE`, [member.householdId]);
       assertWrite(await requireMember(db, me.id, member.householdId));
+      await assertStandardAccountsWritable(member.householdId,[String(existing.account_id),str(existing.counter_account_id),accountId,counterAccountId]);
       const updated = await db.query(
         `UPDATE transactions SET date = COALESCE($1, date), payee = COALESCE($2, payee), notes = COALESCE($3, notes), amount_minor = COALESCE($4, amount_minor),
          review_status = COALESCE($5, review_status), bank_status = COALESCE($6, bank_status), flag = COALESCE($7, flag), category_locked = COALESCE($8, category_locked),
@@ -789,8 +790,12 @@ export function createApp(db: Database) {
     assertWrite(member);
     const existing = await mustTxn(me.id, member.householdId, c.req.param("id"));
     if (num(existing.reconciled) === 1) throw new ApiError(409, "Unreconcile this transaction before deleting it.");
-    await db.query(`UPDATE transactions SET deleted = 1, updated_at = $1 WHERE id = $2`, [nowIso(), existing.id]);
-    await audit(db, member.householdId, me.id, "transaction.delete", "Deleted transaction", "transaction", String(existing.id));
+    await db.tx(async()=>{
+      await lockHousehold(db,member.householdId);
+      await assertStandardAccountsWritable(member.householdId,[String(existing.account_id),str(existing.counter_account_id)]);
+      await db.query(`UPDATE transactions SET deleted = 1, updated_at = $1 WHERE id = $2`, [nowIso(), existing.id]);
+      await audit(db, member.householdId, me.id, "transaction.delete", "Deleted transaction", "transaction", String(existing.id));
+    });
     return c.json({ ok: true });
   });
 
@@ -2897,6 +2902,14 @@ export function createApp(db: Database) {
     }));
   }
 
+  async function assertStandardAccountsWritable(householdId:string,accountIds:(string|undefined)[]) {
+    const [protectedAccount]=await db.query(`SELECT 1 FROM accounts a JOIN encrypted_shared_ledgers l
+      ON l.household_id=a.household_id AND l.space_id=a.space_id AND l.primary_enabled
+      WHERE a.household_id=$1 AND a.visibility='shared' AND a.id=ANY($2::text[]) LIMIT 1`,
+      [householdId,accountIds.filter(Boolean)]);
+    if(protectedAccount) throw new ApiError(409,"Manage shared transactions in this household's primary encrypted budget.");
+  }
+
   async function insertTransaction(me: Pick<Actor, "id">, householdId: string, body: z.infer<typeof transactionSchema>, categorization?: {
     estimate: ReturnType<typeof importedCategoryEstimator>;
     bankCategory?: string;
@@ -2959,7 +2972,7 @@ export function createApp(db: Database) {
       validateTransaction(draft, accounts, draft.currency);
     }
     return db.tx(async () => {
-      if (draft.providerTransactionId || draft.importBatchId) await lockHousehold(db,householdId);
+      await lockHousehold(db,householdId);
       if (body.opId) {
         const claimed = await db.query(
           `INSERT INTO applied_ops (household_id, op_id, created_at) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING RETURNING op_id`,
@@ -2970,6 +2983,7 @@ export function createApp(db: Database) {
           return { id: existing[0] ? String(existing[0].id) : null, duplicate: true as const };
         }
       }
+      await assertStandardAccountsWritable(householdId,[draft.accountId,draft.counterAccountId]);
       if (prior.length) {
         if (prior[0].account_id!==draft.accountId) throw new ApiError(409,"This provider transaction belongs to a different account.");
         const [updated]=await db.query(

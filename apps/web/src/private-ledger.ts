@@ -12,6 +12,10 @@ export type LedgerEntry = {
   bankStatus: string;
   categoryId?: string;
   sourceId?: string;
+  notes?:string;
+  tags?:string[];
+  excludeFromReports?:boolean;
+  splits?:{categoryId?:string;amountMinor:number;role:string}[];
 };
 
 export type BudgetRecord =
@@ -94,6 +98,16 @@ export function ledgerAccounts(ledger: PrivateLedger) {
 
 export function ledgerHasPending(ledger: PrivateLedger) {
   return Object.keys(ledger.pending ?? {}).length > 0 || Object.keys(ledger.budgetPending ?? {}).length > 0;
+}
+
+export function migrateSharedLedger(source:PrivateLedger,cloud:PrivateLedger|undefined):PrivateLedger {
+  if(!cloud) return source;
+  const entries=new Map(source.entries.map(entry=>[entry.id,entry]));
+  for(const entry of cloud.entries) entries.set(entry.id,{...entries.get(entry.id),...entry});
+  const accounts=new Map(source.accounts.map(account=>[account.id,account]));
+  for(const account of cloud.accounts) accounts.set(account.id,account);
+  return {...cloud,asOf:source.asOf,totalEntries:entries.size,entries:[...entries.values()],
+    accounts:[...accounts.values()],budgetEdits:{...source.budgetEdits,...cloud.budgetEdits}};
 }
 
 export function privateLedgerEntries(ledger: PrivateLedger) {

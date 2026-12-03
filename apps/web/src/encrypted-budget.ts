@@ -30,14 +30,22 @@ export function encryptedBudgetReport(ledger: PrivateLedger, month: string, asOf
     if (entry.counterAccountId && currencies.get(entry.counterAccountId)===entry.currency) {
       balances.set(entry.counterAccountId,(balances.get(entry.counterAccountId) ?? 0) - entry.amountMinor);
     }
-    if (!entry.date.startsWith(`${month}-`) || entry.counterAccountId || transfers.has(entry.type) ||
+    if (!entry.date.startsWith(`${month}-`) || entry.excludeFromReports || entry.counterAccountId || transfers.has(entry.type) ||
       entry.type === "opening" || entry.type === "adjustment") continue;
     const flow = totals.get(entry.currency) ?? {inflow:0,outflow:0};
     if (entry.amountMinor > 0) flow.inflow += entry.amountMinor;
     else flow.outflow -= entry.amountMinor;
     totals.set(entry.currency,flow);
-    const category = entry.categoryId ? available.get(entry.categoryId) : undefined;
-    if (category && entry.currency === ledger.currency) category.spent -= entry.amountMinor;
+    if (entry.currency === ledger.currency) {
+      const category = entry.categoryId ? available.get(entry.categoryId) : undefined;
+      if(category) category.spent -= entry.amountMinor;
+      else for(const split of entry.splits??[]) {
+        const matches=split.categoryId?available.get(split.categoryId):undefined;
+        if(matches&&split.role!=="transfer"&&split.role!=="income") {
+          matches.spent += split.role==="refund"?-split.amountMinor:split.amountMinor;
+        }
+      }
+    }
   }
   return {
     currencies: [...totals].map(([currency,total])=>({currency,...total})),

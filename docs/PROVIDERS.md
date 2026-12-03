@@ -100,7 +100,28 @@ The 2025 wage worksheets use the published federal Form 1040 and Alabama Form 40
 
 The tax preparer packet exports the latest worksheet, checklist and latest PDF for each document purpose from a private case. Alabama financial power-of-attorney and Tennessee advance-directive cases also offer printable documents for review alongside the linked official forms.
 
-### Hosted filing partner
+## Encrypted budget and Windows bank refresh
+
+Open **Encrypted budget** in a household space and enable device approval. The owner can review and migrate the shared account and transaction history, envelope categories, assignments and split amounts. Transfers involving a private or hidden account and records assigned to other spaces are excluded. Repeat migration preserves prior encrypted edits and fills missing history. The shared budget accepts up to 16 MB of JSON that must fit in a 600 KB encrypted payload after optional compression. A migration that exceeds the limit fails before it is published.
+
+After a successful migration the owner can set the encrypted budget as the household Home view. The standard dashboard remains accessible from the encrypted budget. Standard SimpleFIN posting to shared accounts in the migrated space is suspended while the encrypted budget is primary. Review or disconnect older standard bank connections separately if they are no longer needed.
+
+To refresh a supported SimpleFIN account, use the **Encrypted bank sync devices** section to issue a token. On the trusted Windows PC, run the repository helper with Node.js 22 and the repository dependencies installed.
+
+| Command | Action |
+| --- | --- |
+| `npm run encrypted-bank-sync -- configure` | Enter the device token, saved budget recovery key and a new SimpleFIN Bridge setup token at the private prompts. The helper protects the profile with the current Windows user's DPAPI. |
+| `npm run encrypted-bank-sync -- list` | Claim the setup token locally and list bank account IDs, encrypted account IDs, and recent payees and directions. |
+| `npm run encrypted-bank-sync -- authorize` | Approve future ordinary income or expenses for an exact payee, direction and matching account pair. Enter transfers separately. |
+| `npm run encrypted-bank-sync -- once` | Refresh locally and push ciphertext only. The helper skips pending rows, pre-authorization history and ambiguous existing matches. |
+| `npm run encrypted-bank-sync -- schedule` | Register an hourly Windows task for the next 30 days while the same Windows user is signed in. Rerun to renew the schedule. |
+| `npm run encrypted-bank-sync -- renew` | Replace the expired device token and keep the locally approved posting rules. |
+| `npm run encrypted-bank-sync -- clear-rules` | Remove the local posting authorizations. |
+| `npm run encrypted-bank-sync -- unschedule` | Remove the Windows task. Revoke the device token from the encrypted budget to stop further access. |
+
+The token expires after 30 days at most and stays tied to its approving owner session. Revoking that session or its device, rotating the recovery key or deleting the cloud budget revokes access. The helper keeps the SimpleFIN access credential, recovery key and rules on the PC and sends the Budget HQ Pro server only the scoped device token and encrypted ledger. It can post only rows that match a rule on that device. Test the first refresh with a verified SimpleFIN connection before enabling the schedule. [SimpleFIN protocol](https://www.simplefin.org/protocol.html) · [Windows secure string storage](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.security/convertfrom-securestring)
+
+## Hosted filing partner
 
 Use an approved e-file provider that has agreed to the integration below and to the applicable tax-data consent and retention terms. Set `BUDGETCENTS_TAX_FILING_URL` to its HTTPS entry page, `BUDGETCENTS_TAX_FILING_SECRET` to a dedicated 32-byte hex signing key, and `BUDGETCENTS_TAX_FILING_COVERAGE` to its verified authority/year pairs such as `US:2025,AL:2025`. Use the same provider encryption key as the tax workspace. Federal and state approvals and production requirements apply through the provider. [IRS filing software approval](https://www.irs.gov/e-file-providers/how-tax-preparation-software-is-approved-for-electronic-filing) · [Alabama developer approval](https://www.revenue.alabama.gov/wp-content/uploads/2021/12/810-3-27-.07a-1.pdf)
 
