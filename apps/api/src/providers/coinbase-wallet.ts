@@ -246,7 +246,7 @@ export function mountCoinbaseWallet(app: Hono, db: Database, actor: (c: Context)
   async function cryptoState(c: Context) {
     const kind = c.req.param("kind");
     if (kind !== "crypto-app" && kind !== "crypto-exchange") throw new ApiError(404, "Wallet provider not found.");
-    return { kind, ...(await read(c, kind)) };
+    return read(c, kind);
   }
   app.get(cryptoRoute, async c => {
     const state = await cryptoState(c);
@@ -260,7 +260,7 @@ export function mountCoinbaseWallet(app: Hono, db: Database, actor: (c: Context)
     const input = cryptoComKey.extend({ consent: z.literal(true) }).safeParse(await c.req.json().catch(() => null));
     if (!input.success) throw new ApiError(400, "Enter the API key and secret from the selected Crypto.com account and confirm read-only access.");
     const key = { key: input.data.key, secret: input.data.secret };
-    const snapshot = await walletReaders[state.kind](key, request);
+    const snapshot = await walletReaders[state.walletScope[3]](key, request);
     await db.tx(async () => {
       await lockHousehold(db, state.hid);
       assertWrite((await loadSpace(db, state.me, state.hid, state.loaded.spaceId)).member);
@@ -274,7 +274,7 @@ export function mountCoinbaseWallet(app: Hono, db: Database, actor: (c: Context)
     const state = await cryptoState(c);
     assertWrite(state.loaded.member);
     limit(`crypto-read:${state.me.id}`, 15);
-    return c.json(await refreshWallet(db, state.walletScope, walletReaders[state.kind], { immediate: true, request }));
+    return c.json(await refreshWallet(db, state.walletScope, walletReaders[state.walletScope[3]], { immediate: true, request }));
   });
   app.delete(cryptoRoute, async c => {
     const state = await cryptoState(c);
