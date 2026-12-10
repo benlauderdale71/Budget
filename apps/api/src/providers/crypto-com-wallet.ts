@@ -1,0 +1,113 @@
+import { createHmac } from "node:crypto";
+import { z } from "zod";
+import { ApiError } from "../finance.js";
+import type { Snapshot } from "./wallet-sync.js";
+
+const keyPart = z.string().trim().min(12).max(300).regex(/^[A-Za-z0-9._+\/=-]+$/);
+export const cryptoComKey = z.object({ key: keyPart, secret: keyPart });
+const decimal = z.string().regex(/^-?\d{1,30}(?:\.\d{1,30})?$/);
+const currency = z.string().regex(/^[A-Za-z0-9._-]{2,24}$/);
+const amount = z.object({ amount: decimal, currency: currency.optional() });
+const id = z.string().min(1).max(160);
+const init = { redirect: "error" as const };
+
+function format<T>(schema: z.ZodType<T>, value: unknown): T {
+  const result = schema.safeParse(value);
+  if (!result.success) throw new ApiError(502, "Crypto.com returned an unfamiliar response. Your last sync was kept.");
+  return result.data;
+}
+async function requestJson(request: typeof fetch, url: string, options: RequestInit) {
+  const response = await request(url, { ...init, ...options, signal: AbortSignal.timeout(10_000) }).catch(() => null);
+  if (response?.status === 401 || response?.status === 403)
+    throw new ApiError(422, "Crypto.com refused this key. Check its permissions, expiry and restrictions, or replace it.");
+  if (!response?.ok) throw new ApiError(response?.status === 429 ? 429 : 502, "Crypto.com is temporarily unavailable. Your saved data is kept.");
+  return await response.json().catch(() => null);
+}
+const object = (value: unknown) => value && typeof value === "object" ? value as Record<string, unknown> : {};
+const getText = (value: unknown) => typeof value === "string" ? value.slice(0, 160) : null;
+function date(value: unknown) {
+  if (typeof value !== "string") return "";
+  const stamp = /^\d{16,20}$/.test(value) ? Number(BigInt(value) / 1_000_000n) : Date.parse(value);
+  return Number.isFinite(stamp) && Math.abs(stamp) <= 8.64e15 ? new Date(stamp).toISOString() : "";
+}
+
+export async function readCryptoApp(raw: unknown, request: typeof fetch): Promise<Snapshot> {
+  const key = format(cryptoComKey, raw);
+  async function read(path: "/v1/crypto-account" | "/v1/fiat-account" | "/v1/transactions") {
+    const stamp = String(Date.now());
+    const sig = createHmac("sha256", key.secret).update(stamp + "GET" + path).digest("base64");
+    const payload = object(await requestJson(request, "https://wapi.crypto.com" + path, { headers: {
+      "Cdc-Api-Key": key.key, "Cdc-Api-Timestamp": stamp, "Cdc-Api-Signature": sig, Accept: "application/json",
+    } }));
+    if (payload.ok !== true) {
+      if (["key_not_active","api_key_not_found","unauthorized"].includes(String(payload.error ?? payload.code)))
+        throw new ApiError(422, "The Crypto.com App Agent Key is expired, revoked or lacks access. Replace it to resume syncing.");
+      throw new ApiError(502, "Crypto.com App could not return data. Your last sync was kept.");
+    }
+    return payload;
+  }
+  const [crypto, fiat, history] = await Promise.all([read("/v1/crypto-account"), read("/v1/fiat-account"), read("/v1/transactions")]);
+  const wallets = format(z.array(z.object({ currency, balance: amount.optional(), available: amount.optional() })).max(1000), object(crypto.account).wallets);
+  const cash = format(z.array(z.object({ currency: currency.optional(), amount })).max(150), object(fiat.account).balances);
+  const activity = format(z.array(z.record(z.string(), z.unknown())).max(300), history.transactions);
+  return { observedAt: new Date().toISOString(), next: null, accounts: [
+    ...wallets.flatMap(row => {
+      const value = row.balance ?? row.available;
+      return value ? [{ id: "crypto:" + row.currency, name: row.currency + (row.balance ? "" : " available"),
+        balance: { amount: value.amount, currency: row.currency } }] : [];
+    }),
+    ...cash.flatMap(row => {
+      const symbol = row.currency ?? row.amount.currency;
+      return symbol ? [{ id: "fiat:" + symbol, name: symbol + " cash", balance: { amount: row.amount.amount, currency: symbol } }] : [];
+    }),
+  ], recent: activity.flatMap(row => {
+    const eventId = id.safeParse(row.id ?? row.transaction_id);
+    if (!eventId.success) return [];
+    const value = amount.safeParse(row.amount);
+    return [{ id: eventId.data, date: date(row.created_at ?? row.updated_at),
+      label: getText(row.type ?? row.transaction_type ?? row.status) ?? "Transaction",
+      amount: value.success ? value.data.amount : null, currency: value.success ? value.data.currency ?? null : null }];
+  }) };
+}
+
+export async function readCryptoExchange(raw: unknown, request: typeof fetch): Promise<Snapshot> {
+  const key = format(cryptoComKey, raw);
+  async function call(method: "private/user-balance" | "private/get-transactions", params: Record<string, string | number> = {}) {
+    const nonce = Date.now();
+    const paramsText = Object.entries(params).sort(([a],[b]) => a.localeCompare(b, "en")).map(([k,v]) => k + v).join("");
+    const sig = createHmac("sha256", key.secret).update(method + nonce + key.key + paramsText + nonce).digest("hex");
+    const payload = object(await requestJson(request, "https://api.crypto.com/exchange/v1/" + method, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id: nonce, method, params, nonce, api_key: key.key, sig }),
+    }));
+    if (String(payload.code) !== "0") {
+      if (["10002","10003","40101","40102","40103","40104"].includes(String(payload.code)))
+        throw new ApiError(422, "Crypto.com Exchange refused the key. Check Can Read access and any IP restrictions.");
+      throw new ApiError(502, "Crypto.com Exchange could not return data. Your last sync was kept.");
+    }
+    return object(payload.result);
+  }
+  const now = Date.now();
+  const [balance, history] = await Promise.all([call("private/user-balance"), call("private/get-transactions", {
+    start_time: String(BigInt(now - 7 * 86_400_000) * 1_000_000n), end_time: String(BigInt(now) * 1_000_000n), limit: 100,
+  })]);
+  const positions = z.array(z.object({ instrument_name: currency, quantity: decimal })).max(500);
+  const groups = format(z.array(z.object({ position_balances: positions, isolated_positions: z.array(z.object({
+    position_balances: positions, isolation_id: id,
+  })).max(100).optional() })).max(100), balance.data);
+  const events = format(z.array(z.record(z.string(), z.unknown())).max(100), history.data);
+  return { observedAt: new Date().toISOString(), next: null, accounts: groups.flatMap((row,i) => [
+    ...row.position_balances.map(p => ({ id: "wallet:" + i + ":" + p.instrument_name, name: p.instrument_name,
+      balance: { amount: p.quantity, currency: p.instrument_name } })),
+    ...(row.isolated_positions ?? []).flatMap(wallet => wallet.position_balances.map(p => ({
+      id: wallet.isolation_id + ":" + p.instrument_name, name: p.instrument_name + " isolated",
+      balance: { amount: p.quantity, currency: p.instrument_name },
+    }))),
+  ]), recent: events.flatMap(row => {
+    const journal = id.safeParse(row.journal_id);
+    if (!journal.success) return [];
+    return [{ id: [journal.data,row.event_timestamp_ns,row.isolation_id,row.instrument_name].join(":"),
+      date: date(row.event_timestamp_ns) || date(row.event_date), label: getText(row.journal_type) ?? "Transaction",
+      amount: decimal.safeParse(row.transaction_qty).data ?? null, currency: getText(row.instrument_name) }];
+  }) };
+}

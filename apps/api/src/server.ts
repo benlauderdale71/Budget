@@ -15,6 +15,8 @@ import { mountMarketPulse } from "./market-session.js";
 import { captureDuePortfolios } from "./portfolio-capture.js";
 import { revalueDueAssets } from "./scheduled-asset-values.js";
 import { queueDueCreditReviewReminders } from "./credit-reviews.js";
+import { walletReaders } from "./providers/coinbase-wallet.js";
+import { pollWalletProviders } from "./providers/wallet-sync.js";
 
 const db = await openDatabase();
 if (process.env.SEED_DEMO !== "false") await ensureDemo(db);
@@ -83,6 +85,16 @@ serve({ fetch: app.fetch, port, hostname: process.env.HOST }, () => {
   void pollAssetValues();
   setInterval(pollAssetValues, 60_000).unref();
   if (/^[0-9a-f]{64}$/i.test(process.env.BUDGETCENTS_PROVIDER_KEY ?? "")) {
+    let walletPollRunning = false;
+    const pollWallets = async () => {
+      if (walletPollRunning) return;
+      walletPollRunning = true;
+      try { await pollWalletProviders(db, walletReaders); }
+      catch { console.error("The background wallet sync poll could not finish."); }
+      finally { walletPollRunning = false; }
+    };
+    void pollWallets();
+    setInterval(pollWallets, 60_000).unref();
     let bankPollRunning = false;
     const pollBanks = async () => {
       if (bankPollRunning) return;
