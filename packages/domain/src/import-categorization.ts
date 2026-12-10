@@ -30,8 +30,11 @@ export function canEstimateImportedCategory(txn: Transaction, revisit = false): 
   return !!(txn.importBatchId || txn.providerTransactionId) && canEstimateCategory(txn, revisit);
 }
 
+// Merchant correction rules persist these keys. Keep their original normalization.
+const correctionWords = (value: string) => value.normalize("NFKC").toLowerCase().replace(/['’]/g, "").replace(/[^a-z0-9]+/g, " ").trim();
+
 function warehouseKey(txn:Candidate) {
-  const description=words(txn.payee+" "+(txn.originalDescription??""));
+  const description=correctionWords(txn.payee+" "+(txn.originalDescription??""));
   const brand=/\bsams(?:\s*club(?:gas|fuel)?|\s+(?:gas|fuel))\b/.test(description) ? "samsclub" : /\b(costco|walmart|kroger)\b/.exec(description)?.[1];
   const fuel=/\b(?:fuel|gas|gasoline|pump)\b|samsclub(?:gas|fuel)/.test(description);
   return brand ? {brand,fuel} : undefined;
@@ -40,9 +43,9 @@ function merchantKeys(txn: Candidate) {
   const warehouse=warehouseKey(txn);
   if(warehouse) return [warehouse.fuel ? "fuel:"+warehouse.brand : warehouse.brand];
   const raw = [txn.payee, txn.originalDescription ?? ""]
-    .map(value => words(value).replace(/^(?:(?:pos|debit card|checkcard|check card|card purchase|purchase|point of sale)\s+)+/, "")
+    .map(value => correctionWords(value).replace(/^(?:(?:pos|debit card|checkcard|check card|card purchase|purchase|point of sale)\s+)+/, "")
       .replace(/\s+(?:store\s+)?\d{3,}(?:\s.*)?$/, ""));
-  const brands = [txn.payee, txn.originalDescription ?? ""].map(value => words(spendingMerchantName(value)));
+  const brands = [txn.payee, txn.originalDescription ?? ""].map(value => correctionWords(spendingMerchantName(value)));
   const keys = [...new Set([...raw, ...brands])].filter(key => /[a-z]{3}/.test(key)
     && !/^(?:unknown merchant|unknown|imported|check(?: \d+)?|withdrawal|deposit|transfer|ach|debit|credit|payment)$/.test(key));
   const isFuel = keys.some(key => /\b(?:gas|fuel|pay at (?:the )?pump)\b/.test(key));
@@ -60,11 +63,13 @@ function isMovement(descriptors: string[], label = ""): boolean {
 }
 
 function evidenceKeys(txn: Candidate): string[] {
-  if (warehouseKey(txn)) return merchantKeys(txn);
+  const legacyKeys = merchantKeys(txn);
+  if (warehouseKey(txn)) return legacyKeys;
   const names = [txn.payee, txn.originalDescription ?? ""].map(merchantText).filter(name => (
     /[a-z]{3}/.test(name) && !/^(?:unknown merchant|unknown|imported|debit|credit|online|pending)$/.test(name)
   ));
-  return [...new Set([...names, ...merchantKeys(txn)])];
+  const fuel = legacyKeys.some(key => key.startsWith("fuel:"));
+  return [...new Set([...names.map(name => fuel ? "fuel:" + name : name), ...legacyKeys])];
 }
 
 function merchantPattern(key: string): string | undefined {
@@ -183,12 +188,12 @@ export function importedCategoryEstimator(buckets: Bucket[], transactions: Trans
 export function correctionMerchant(txn: Candidate): string | undefined {
   const kind = kindOf(txn);
   if (!kind) return;
-  const descriptors = [txn.payee,txn.originalDescription ?? ""].map(words);
+  const descriptors = [txn.payee,txn.originalDescription ?? ""].map(correctionWords);
   if (descriptors.some(s=>/\b(?:transfer|xfer|zelle|venmo|cash app|withdrawal|refund|reversal|payment thank you)\b/.test(s))) return;
   const keys = merchantKeys(txn);
   if (!keys.length) return;
-  const brand = words(spendingMerchantName(txn.payee));
-  const key = brand !== words(txn.payee) && keys.some(k=>k.replace(/^fuel:/,"")===brand) ? brand : keys[0].replace(/^fuel:/,"");
+  const brand = correctionWords(spendingMerchantName(txn.payee));
+  const key = brand !== correctionWords(txn.payee) && keys.some(k=>k.replace(/^fuel:/,"")===brand) ? brand : keys[0].replace(/^fuel:/,"");
   const warehouse=warehouseKey(txn)?.brand;
   const fuel = descriptors.some(d=>/\b(?:fuel|gas|gasoline|pump)\b/.test(d) || /samsclub(?:gas|fuel)/.test(d));
   return [kind, warehouse ?? key, fuel ? "fuel" : "store"].join("|");
