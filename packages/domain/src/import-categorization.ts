@@ -11,6 +11,23 @@ export function categoryEstimateStrength(basis: string): number {
   return estimateBases.findIndex(value => value === basis);
 }
 
+export function missingCategorySuggestions(buckets: Bucket[]): Bucket[] {
+  const names = new Set(buckets.map(bucket => words(bucket.name)));
+  const expense = ["Medical", "Pets", "Clothing", "Software", "Child Care", "Education", "Travel", "Bank Fees", "Taxes"];
+  const income = ["Other Income"];
+  const suggestions: Bucket[] = [];
+  for (const [kind, choices] of [["expense", expense], ["income", income]] as const) {
+    for (const name of choices) {
+      const key = words(name);
+      if (names.has(key)) continue;
+      suggestions.push({ id: `suggested:${key}`, name, kind, group: kind === "income" ? "Income" : "Spending",
+        flexRole: kind === "income" ? "income" : "flexible", envelopeStyle: kind === "income" ? "none" : "regular",
+        rollover: kind === "income" ? "none" : "both" });
+    }
+  }
+  return suggestions;
+}
+
 function kindOf(txn: Candidate): Kind | undefined {
   if (txn.type === "income" && txn.amountMinor > 0) return "income";
   if (["expense", "fee"].includes(txn.type) && txn.amountMinor < 0) return "expense";

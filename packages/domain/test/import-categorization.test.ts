@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { canEstimateCategory, importedCategoryEstimator } from "../src/import-categorization.js";
+import { canEstimateCategory, importedCategoryEstimator, missingCategorySuggestions } from "../src/import-categorization.js";
 import type { Bucket, Transaction } from "../src/types.js";
 
 function bucket(name: string, kind: Bucket["kind"] = "expense"): Bucket {
@@ -38,6 +38,9 @@ describe("merchant categorization", () => {
     ["Chewy.com", "Pets"],
     ["GEICO AUTO BILL", "Insurance"],
     ["Old Navy #7", "Clothing"],
+    ["DEBIT CARD PURCHASE MARATHON *** 448192", "Fuel"],
+    ["ACH Withdrawal Company: Firecrawl.dev Entry: Purchase", "Software"],
+    ["Payment to AT&T", "Housing"],
   ])("uses the merchant on %s", (payee, expected) => {
     expect(importedCategoryEstimator(buckets, [])(purchase(payee))).toMatchObject({ bucketId: expected, basis: "merchant" });
   });
@@ -64,6 +67,16 @@ describe("merchant categorization", () => {
     expect(conflict(purchase("Kroger"))).toBeUndefined();
     const unconfirmed = importedCategoryEstimator(better, history.map(txn => ({ ...txn, reviewStatus: "needs_review" })));
     expect(unconfirmed(purchase("Riverstone Studio Cooperative"))).toBeUndefined();
+  });
+
+  it("proposes named categories for known merchants without duplicating archived names", () => {
+    const current = [bucket("Household"), { ...bucket("Clothing"), archived: true }];
+    const missing = missingCategorySuggestions(current);
+    expect(missing.some(entry => entry.name === "Clothing")).toBe(false);
+    const estimate = importedCategoryEstimator([...current, ...missing], []);
+    expect(estimate(purchase("Petco"))?.bucketId).toBe("suggested:pets");
+    expect(estimate(purchase("Christian School Tuition"))?.bucketId).toBe("suggested:education");
+    expect(estimate(purchase("Unknown purchase"))).toBeUndefined();
   });
 
   it("uses existing broad categories when available and leaves unknown or protected items for review", () => {

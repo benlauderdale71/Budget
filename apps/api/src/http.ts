@@ -1,6 +1,6 @@
 import { allows, BudgetError, MoneyError, DashboardLayoutError, DASHBOARD_LAYOUT_MAX_BYTES, answerFinanceQuestion, applyScenario, allocationByKey, allocationDrift, compareRefinance, contributionGap, displayBalance, eligiblePostedIncomeMinor, essentialObligations, evaluateWatchlist, feeImpact, holdingPeriodDays, IMPORT_PROFILES, isOnBudgetCash, mapCsv, matchProblem, moneyWeightedReturn, parseOfx, parseQif, positionView, projectCash, projectRetirement, readDashboardLayout, RetirementError, spendingRows, suggestBucket, targetProgress, timeWeightedReturn, toCsv, updateDashboardLayout, validateTransaction, importFieldReport, planCategoryAssignments, resolvedColumnMap, rowsFromBank, type Account, type ColumnMap, type Transaction, incomeRows, cashFlowSankey, savingsRate, amortize, planReconciliation } from "@budgetcents/domain";
 import { Hono } from "hono";
-import { isIsoDate, annualSpending, canEstimateCategory, canEstimateImportedCategory, categoryEstimateStrength, detailedSpending, importedCategoryEstimator, spendingRangeError } from "@budgetcents/domain";
+import { isIsoDate, annualSpending, canEstimateCategory, canEstimateImportedCategory, categoryEstimateStrength, detailedSpending, importedCategoryEstimator, missingCategorySuggestions, spendingRangeError } from "@budgetcents/domain";
 import { z } from "zod";
 import { mountContinuation } from "./continuation.js";
 import { mountTestIssuer } from "./oidc-test-provider.js";
@@ -812,6 +812,7 @@ export function createApp(db: Database) {
       accountId: z.string().min(1).optional(),
       includeManual: z.boolean().default(false),
       revisit: z.boolean().default(true),
+      suggestCategories: z.boolean().default(false),
       expenseFallback: z.string().min(1).optional(),
       incomeFallback: z.string().min(1).optional(),
       confirm: z.string().length(64).optional(),
@@ -820,6 +821,7 @@ export function createApp(db: Database) {
       if (body.confirm) await lockHousehold(db, hid);
       const loaded = await loadSpace(db, me, hid, c.req.query("spaceId"));
       assertWrite(loaded.member);
+      if (body.suggestCategories) assertBudget(loaded.member);
       const { buckets, transactions } = loaded.input;
       const fallback = { expense: body.expenseFallback, income: body.incomeFallback };
       for (const [kind, bucketId] of Object.entries(fallback)) {
@@ -849,31 +851,44 @@ export function createApp(db: Database) {
         }
       }
       const estimate = importedCategoryEstimator(buckets, transactions);
+      const suggestions = body.suggestCategories ? missingCategorySuggestions(buckets) : [];
+      const withSuggestedBuckets = suggestions.length ? importedCategoryEstimator([...buckets, ...suggestions], transactions) : undefined;
       const priorEvidence=await db.query("SELECT id,category_estimate_basis FROM transactions WHERE household_id=$1 AND space_id=$2 AND category_estimate_basis IS NOT NULL",[hid,loaded.spaceId]);
       const strengths=new Map(priorEvidence.map(r=>[String(r.id),String(r.category_estimate_basis)]));
       const changes = candidates.flatMap(txn => {
-        const result = estimate(txn, bankCategories.get(txn.clientOpId ?? ""), fallback);
+        const bankLabel = bankCategories.get(txn.clientOpId ?? "");
+        const result = estimate(txn, bankLabel, withSuggestedBuckets ? undefined : fallback)
+          ?? withSuggestedBuckets?.(txn, bankLabel, fallback);
         const priorBucket=txn.splits[0]?.bucketId ?? null;
         if (!result || result.bucketId===priorBucket || (priorBucket && result.basis==="fallback")) return [];
         if (priorBucket && categoryEstimateStrength(result.basis) < categoryEstimateStrength(strengths.get(txn.id) ?? "")) return [];
         return [{ id: txn.id, version: txn.version, priorBucket, date: txn.date, payee: txn.payee,
           amountMinor: Math.abs(txn.amountMinor), currency: txn.currency, ...result }];
       }).sort((a, b) => a.id.localeCompare(b.id));
-      const token = sha256(JSON.stringify([hid, loaded.spaceId, body.year, body.accountId, body.includeManual, body.revisit, changes]));
+      const destinationIds = new Set(changes.map(change => change.bucketId));
+      const newCategories = suggestions.filter(bucket => destinationIds.has(bucket.id));
+      const token = sha256(JSON.stringify([hid, loaded.spaceId, body.year, body.accountId, body.includeManual, body.revisit, newCategories, changes]));
       if (body.confirm && body.confirm !== token) throw new ApiError(409, "The suggestions changed. Preview them again before applying.");
       if (body.confirm && changes.length) {
         const byId = new Map(candidates.map(txn => [txn.id, txn]));
+        const created = new Map<string, string>();
+        for (const category of newCategories) {
+          const saved = await createManualCategory(me, hid, { ...category, spaceId: loaded.spaceId, displayOrder: 200 });
+          created.set(category.id, saved.id);
+          await audit(db, hid, me.id, "category.created_from_estimates", `Created category ${category.name}`, "category", saved.id);
+        }
         for (const change of changes) {
           const txn = byId.get(change.id)!;
+          const bucketId = created.get(change.bucketId) ?? change.bucketId;
           const updated = await db.query(`UPDATE transactions SET version = version + 1, updated_at = $1, category_estimate_basis=$6
             WHERE id = $2 AND household_id = $3 AND space_id = $4 AND version = $5 AND deleted = 0
               AND review_status = 'needs_review' AND category_locked = 0 AND reconciled = 0 AND locked = 0
             RETURNING id`, [nowIso(), txn.id, hid, loaded.spaceId, change.version,change.basis]);
           if (!updated.length) throw new ApiError(409, "A transaction changed. Preview again before applying.");
           if (txn.splits.length) {
-            await db.query(`UPDATE splits SET bucket_id = $1 WHERE transaction_id = $2 AND bucket_id IS NOT DISTINCT FROM $3`, [change.bucketId, txn.id, change.priorBucket]);
+            await db.query(`UPDATE splits SET bucket_id = $1 WHERE transaction_id = $2 AND bucket_id IS NOT DISTINCT FROM $3`, [bucketId, txn.id, change.priorBucket]);
           } else {
-            await replaceSplits(txn.id, [{ bucketId: change.bucketId, amountMinor: Math.abs(txn.amountMinor), role: txn.amountMinor < 0 ? "expense" : "income" }]);
+            await replaceSplits(txn.id, [{ bucketId, amountMinor: Math.abs(txn.amountMinor), role: txn.amountMinor < 0 ? "expense" : "income" }]);
           }
           await db.query(`INSERT INTO transaction_tags (transaction_id, tag) VALUES ($1, 'category-estimate') ON CONFLICT DO NOTHING`, [txn.id]);
           await audit(db, hid, me.id, "transaction.category_estimated", `Category estimated using ${change.basis}`, "transaction", txn.id);
@@ -890,6 +905,7 @@ export function createApp(db: Database) {
         imported: imported.length,
         unreviewed: source.filter(txn => txn.reviewStatus === "needs_review").length,
         considered: source.length,
+        newCategories: newCategories.map(({ id, name }) => ({ id, name })),
         samples: [...changes].sort(compareTransactionDateDesc).slice(0, 30).map(({ date, payee, bucketId, priorBucket, basis, id }) => ({
           date, payee, bucketId, priorBucket, basis, id,
         })),

@@ -2397,20 +2397,30 @@ it("previews and applies estimates only in the selected account and preserves co
   });
   const purchase = await post(checking.data.id, "TST*RIVER CAFE");
   const unknown = await post(checking.data.id, "Order ID XF9D");
+  const pets = await post(checking.data.id, "Petco");
   const separate = await post(other.data.id, "Publix");
   const confirmed = await post(checking.data.id, "Taco Bell", { reviewStatus: "reviewed", splits: [{ bucketId: groceries, role: "expense", amountMinor: 500 }] });
-  for (const row of [purchase, unknown, separate, confirmed]) expect(row.status).toBe(201);
+  for (const row of [purchase, unknown, pets, separate, confirmed]) expect(row.status).toBe(201);
 
   const options = { accountId: checking.data.id, includeManual: true, revisit: false };
   const endpoint = `${f.root}/transactions/categorization`;
-  const preview = await f.call(endpoint, owner, options);
-  expect(preview).toMatchObject({ status: 200, data: { proposed: 1, applied: 0, remaining: 1,
-    samples: [{ id: purchase.data.id, basis: "merchant" }],
+  const first = await f.call(endpoint, owner, options);
+  expect(first).toMatchObject({ status: 200, data: { proposed: 1, remaining: 2, newCategories: [] } });
+  const preview = await f.call(endpoint, owner, { ...options, suggestCategories: true });
+  expect(preview).toMatchObject({ status: 200, data: { proposed: 2, applied: 0, remaining: 1,
+    samples: expect.arrayContaining([{ id: purchase.data.id, basis: "merchant" }, { id: pets.data.id, bucketId: "suggested:pets" }].map(part => expect.objectContaining(part))),
+    newCategories: [{ id: "suggested:pets", name: "Pets" }],
   } });
   const filter = (accountId: string) => f.call(`${f.root}/transactions?bucketId=uncategorized&accountId=${accountId}`, owner);
-  expect((await filter(checking.data.id)).data.total).toBe(2);
-  const applied = await f.call(endpoint, owner, { ...options, confirm: preview.data.token });
-  expect(applied).toMatchObject({ status: 200, data: { applied: 1, remaining: 1 } });
+  expect((await filter(checking.data.id)).data.total).toBe(3);
+  const petsCategory = () => db.query("SELECT id FROM buckets WHERE space_id=$1 AND name='Pets'", [f.spaceId]);
+  expect(await petsCategory()).toHaveLength(0);
+  const applied = await f.call(endpoint, owner, { ...options, suggestCategories: true, confirm: preview.data.token });
+  expect(applied).toMatchObject({ status: 200, data: { applied: 2, remaining: 1 } });
+  const created = await petsCategory();
+  expect(created).toHaveLength(1);
+  const petRow = (await f.call(`${f.root}/transactions?ids=${pets.data.id}`, owner)).data.transactions[0];
+  expect(petRow.splits[0].bucketId).toBe(created[0].id);
   expect((await filter(checking.data.id)).data.transactions).toEqual([expect.objectContaining({ id: unknown.data.id })]);
   expect((await filter(other.data.id)).data.transactions).toEqual([expect.objectContaining({ id: separate.data.id })]);
   const saved = (await f.call(`${f.root}/transactions?ids=${purchase.data.id},${confirmed.data.id}`, owner)).data.transactions;

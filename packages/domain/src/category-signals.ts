@@ -4,7 +4,7 @@ export function categoryWords(value: string): string {
 
 export function merchantText(value: string): string {
   return categoryWords(value).replace(
-    /^(?:(?:purchase authorized on \d{1,2} \d{1,2}|pos(?: debit)?|debit card|checkcard|check card|card purchase|purchase|point of sale|recurring(?: card)?|ach(?: debit| credit)?|web ach|orig co name|visa|mastercard|sq|tst|toast|sp|shopify|paypal|pp)\s+)+/,
+    /^(?:(?:purchase authorized on \d{1,2} \d{1,2}|bill payment card purchase|ach (?:withdrawal|deposit) company|ach withdrawal|ach deposit|payment to|pos(?: debit)?|debit card|checkcard|check card|card purchase|purchase|point of sale|recurring(?: card)?|ach(?: debit| credit)?|web ach|orig co name|visa|mastercard|sq|tst|toast|sp|shopify|paypal|pp)\s+)+/,
     "",
   ).replace(/^\d{4}\s+/, "").replace(/\s+(?:store\s+)?\d{3,}(?:\s.*)?$/, "");
 }
@@ -19,7 +19,7 @@ export type CategorySignal = {
 export const fuelSignal: CategorySignal = {
   names: ["fuel", "gas", "gas fuel", "gasoline", "auto fuel", "gas and fuel", "gas stations", "transportation", "transport"],
   labels: /^(?:gasoline|fuel|auto fuel|gas stations?|transportation gas)$/,
-  merchant: /\b(?:vehicle fuel|gasoline|pay at (?:the )?pump)\b|^(?:shell(?: oil| service| gasoline)?|chevron|exxon(?:mobil)?|mobil|bp|texaco|marathon petroleum|murphy (?:usa|express)|sunoco|valero|citgo|arco|quiktrip|racetrac|speedway|pilot travel center|loves travel stop)\b/,
+  merchant: /\b(?:vehicle fuel|gasoline|pay at (?:the )?pump)\b|^(?:shell(?: oil| service| gasoline)?|chevron|exxon(?:mobil)?|mobil|bp|texaco|marathon(?: petroleum| fuel| gas)?(?=$| \d)|murphy (?:usa|express)|sunoco|valero|citgo|arco|quiktrip|racetrac|speedway|pilot travel center|loves travel stop)\b/,
 };
 
 export const categorySignals: readonly CategorySignal[] = [
@@ -27,7 +27,7 @@ export const categorySignals: readonly CategorySignal[] = [
   {
     names: ["fast food", "restaurants", "dining out", "dining", "eating out", "restaurants dining", "food dining", "food and drink", "fun"],
     labels: /^(?:fast food|food and drink fast food)$/,
-    merchant: /^(?:mcdonalds|burger king|taco bell|jacks family restaurants?|jacks|chick fil a|wendys|arbys|subway|jersey mikes|jimmy johns|firehouse subs|sonic(?: drive in)?|dairy queen|hardees|whataburger|cook out|zaxbys|popeyes|kfc|raising canes|checkers|rallys|chipotle|wingstop|five guys|bojangles|krystal|panda express|culvers|auntie annes)\b/,
+    merchant: /^(?:mcdonalds|burger king|taco bell|jacks family restaurants?|jacks|chick fil a|wendys|arbys|subway|jersey mikes|jimmy johns|firehouse subs|sonic(?: drive in)?|dairy queen|hardees|whataburger|cook out|zaxbys|popeyes|kfc|raising canes|checkers|rallys|chipotle|wingstop|five guys|bojangles|krystal|panda express|culvers|auntie annes|slim chickens|captain ds|freddys|steak n shake|shake shack|cookout)\b/,
   },
   {
     names: ["coffee", "coffee shops", "restaurants", "dining out", "dining", "eating out", "food dining", "food and drink", "fun"],
@@ -102,7 +102,7 @@ export const categorySignals: readonly CategorySignal[] = [
   {
     names: ["home improvement", "home maintenance", "home repairs", "home and garden", "hardware", "household", "housing"],
     labels: /^(?:home improvement(?: repair and maintenance| other home improvement)?|home maintenance|hardware stores?)$/,
-    merchant: /^(?:(?:the )?home depot|lowes|ace hardware|true value|menards|harbor freight|sherwin williams|tractor supply)\b|\b(?:hardware store|plumbing|electrician|electrical service|heating and air|hvac|roofing|pest control|lawn care|landscaping|home repair|lumber yard)\b/,
+    merchant: /^(?:(?:the )?home depot|lowes|ace hardware|true value|menards|harbor freight|sherwin williams|tractor supply)\b|\b(?:hardware|plumbing|electrician|electrical service|heating and air|hvac|roofing|pest control|lawn care|landscaping|home repair|lumber yard)\b/,
   },
   {
     names: ["electricity", "electric", "power", "utilities", "housing"],
@@ -132,12 +132,12 @@ export const categorySignals: readonly CategorySignal[] = [
   {
     names: ["mortgage", "rent", "housing", "rent and mortgage"],
     labels: /^(?:rent|mortgage|housing|rent and utilities rent|loan payments mortgage payment)$/,
-    merchant: /^(?:rocket mortgage|mr cooper mortgage|pennymac)\b|\b(?:mortgage servicing|mortgage payment|property management|apartment rent|rental housing|homeowners association|hoa dues)\b/,
+    merchant: /^(?:rocket mortgage|mr cooper mortgage|pennymac)\b|\b(?:mortgage|property management|apartment rent|rental housing|homeowners association|hoa dues)\b/,
   },
   {
     names: ["subscriptions", "streaming", "entertainment", "fun"],
     labels: /^(?:subscriptions|streaming|entertainment tv and movies|entertainment music and audio)$/,
-    merchant: /^(?:netflix|hulu|spotify|disney plus|disneyplus|peacock|paramount plus|apple tv|itunes|audible|youtube premium|youtube tv|sling tv|pandora|siriusxm|hbo max|britbox|discovery plus|amzn prime|amazon prime)\b/,
+    merchant: /^(?:netflix|hulu|spotify|disney plus|disneyplus|peacock|paramount plus|apple tv|itunes|audible|youtube premium|youtube tv|sling tv|pandora|siriusxm|hbo max|britbox|discovery plus|amzn prime|amazon prime|amazon digital(?: services)?)\b/,
   },
   {
     names: ["entertainment", "events", "recreation", "fun"],
@@ -167,12 +167,12 @@ export const categorySignals: readonly CategorySignal[] = [
   {
     names: ["software", "software subscriptions", "subscriptions", "technology"],
     labels: /^(?:software|software subscriptions|general services computer services)$/,
-    merchant: /^(?:openai|chatgpt|claude ai|anthropic|microsoft 365|adobe(?: creative cloud)?|canva|github|cursor(?: com| so)?|notion|dropbox|grammarly|zoom video)\b/,
+    merchant: /^(?:openai|chatgpt|claude ai|anthropic|microsoft 365|adobe(?: creative cloud)?|canva|github|cursor(?: com| so)?|notion|dropbox|grammarly|zoom video|firecrawl(?: dev)?|supabase|railway com|vercel|render com|digitalocean|cloudflare|jetbrains|lovable(?: dev)?|windsurf)\b/,
   },
   {
     names: ["shopping", "general merchandise", "general shopping", "retail", "household supplies", "household"],
     labels: /^(?:shopping|general merchandise(?: superstores| discount stores| online marketplaces| convenience stores| other general merchandise)?|department stores?|retail stores?|household supplies)$/,
-    merchant: /^(?:walmart|wal mart|wm supercenter|target|costco|samsclub|sams club|dollar general|dollar tree|family dollar|five below|big lots|amazon|amzn|ebay|etsy|temu|thriftbooks|mercari|circle k|7 eleven|bucees|buc ees)\b/,
+    merchant: /^(?:walmart|wal mart|wm supercenter|target|costco|samsclub|sams club|dollar general|dollar tree|family dollar|five below|big lots|amazon|amzn|ebay|etsy|temu|thriftbooks|mercari|hobby lobby|michaels|joann|cricut|dtfgo|circle k|7 eleven|bucees|buc ees)\b/,
   },
   {
     names: ["childcare", "child care", "daycare", "kids", "children"],
@@ -182,7 +182,7 @@ export const categorySignals: readonly CategorySignal[] = [
   {
     names: ["education", "school", "school expenses", "tuition", "kids"],
     labels: /^(?:education|tuition|school|general services education)$/,
-    merchant: /^(?:schoolcash online|myschoolbucks|powerschool payments|nelnet tuition|coursera|udemy)\b|\b(?:school tuition|school lunch|university bookstore|college bookstore|tuition payment|school fees)\b/,
+    merchant: /^(?:schoolcash online|myschoolbucks|powerschool payments|nelnet tuition|coursera|udemy)\b|\b(?:christian (?:s|scho|school)|high school|elementary school|middle school|school tuition|school lunch|university bookstore|college bookstore|tuition payment|school fees)\b/,
   },
   {
     names: ["charity", "donations", "giving", "tithes"],

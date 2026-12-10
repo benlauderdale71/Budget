@@ -1,12 +1,13 @@
 import { useState } from "react";
 import { api } from "../api.js";
-import { scoped, useSession } from "../session.js";
+import { scoped, useAccess, useSession } from "../session.js";
 import type { Dashboard } from "../types.js";
 import { Field, Modal, Money, Notice } from "../ui.js";
 
 type Preview = {
   impacts:{currency:string;from:string|null;to:string;totalMinor:number;count:number}[];
   considered: number;
+  newCategories: { id: string; name: string }[];
   samples: { id: string; date: string; payee: string; priorBucket: string | null; bucketId: string; basis: string }[];
   unreviewed: number;
   eligible: number;
@@ -24,6 +25,8 @@ export function ImportCategorization({ buckets, accounts, initialAccountId, onCl
   onClose: () => void;
 }) {
   const session = useSession();
+  const { canBudget } = useAccess();
+  const [suggestCategories, setSuggestCategories] = useState(false);
   const [year, setYear] = useState("");
   const [accountId, setAccountId] = useState(accounts.some(account => account.id === initialAccountId) ? initialAccountId : "");
   const [revisit, setRevisit] = useState(false);
@@ -43,6 +46,7 @@ export function ImportCategorization({ buckets, accounts, initialAccountId, onCl
         method: "POST",
         body: JSON.stringify({
           year: year ? Number(year) : undefined, accountId: accountId || undefined, includeManual: true, revisit,
+          suggestCategories: canBudget && suggestCategories,
           expenseFallback: expenseFallback || undefined, incomeFallback: incomeFallback || undefined, confirm,
         }),
       }, { queue: false });
@@ -68,7 +72,8 @@ export function ImportCategorization({ buckets, accounts, initialAccountId, onCl
     setSaved(undefined);
   }
 
-  const bucketName = (id: string | null) => buckets.find(bucket => bucket.id === id)?.name ?? "Uncategorized";
+  const bucketName = (id: string | null) => buckets.find(bucket => bucket.id === id)?.name
+    ?? preview?.newCategories.find(category => category.id === id)?.name ?? "Uncategorized";
   return <Modal title="Categorize transactions" onClose={onClose}>
     <p>Suggest categories using merchant names, bank details, and categories you’ve already confirmed. Applied estimates stay marked for review.</p>
     <form onSubmit={event => { event.preventDefault(); void run(); }}>
@@ -83,6 +88,10 @@ export function ImportCategorization({ buckets, accounts, initialAccountId, onCl
         <input type="checkbox" checked={revisit} disabled={busy} onChange={event => change(setRevisit, event.target.checked)} />
         Recheck earlier estimates
       </label>
+      {canBudget ? <label className="row">
+        <input type="checkbox" checked={suggestCategories} disabled={busy} onChange={event => change(setSuggestCategories, event.target.checked)} />
+        Suggest new categories when none fit
+      </label> : null}
       {([
         ["expense", expenseFallback, setExpenseFallback],
         ["income", incomeFallback, setIncomeFallback],
@@ -99,8 +108,9 @@ export function ImportCategorization({ buckets, accounts, initialAccountId, onCl
     {preview ? <>
       <p>{preview.considered} transactions checked · {preview.unreviewed} need review · {preview.eligible} eligible for an estimate.</p>
       <p>{preview.proposed} estimates ready. {preview.remaining} eligible records have no suggested category.</p>
+      {preview.newCategories.length > 0 && <p>Applying will create {preview.newCategories.map(category => category.name).join(", ")}.</p>}
       {preview.groups.length ? <ul>{preview.groups.map(group => <li key={JSON.stringify([group.bucketId, group.basis])}>
-        {buckets.find(bucket => bucket.id === group.bucketId)?.name} · {group.count} · {group.basis}
+        {bucketName(group.bucketId)} · {group.count} · {group.basis}
       </li>)}</ul> : null}
       {preview.impacts.map(impact => <p key={JSON.stringify([impact.currency, impact.from, impact.to])}>
         {bucketName(impact.from)} → {bucketName(impact.to)} · <Money currency={impact.currency} minor={impact.totalMinor} /> across {impact.count} transactions
@@ -116,7 +126,7 @@ export function ImportCategorization({ buckets, accounts, initialAccountId, onCl
           </table>
         </div>
       </details>}
-      {preview.proposed ? <button className="btn" type="button" disabled={busy || session.offline} onClick={() => void run(preview.token)}>Apply {preview.proposed} estimates</button> : null}
+      {preview.proposed ? <button className="btn" type="button" disabled={busy || session.offline} onClick={() => void run(preview.token)}>Apply {preview.proposed} estimates{preview.newCategories.length > 0 ? ` and create ${preview.newCategories.length} categories` : ""}</button> : null}
     </> : null}
     {saved ? <Notice kind="ok">Applied {saved.applied} category estimates. {saved.remaining} eligible records remain uncategorized.</Notice> : null}
   </Modal>;
