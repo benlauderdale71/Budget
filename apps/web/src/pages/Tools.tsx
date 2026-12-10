@@ -538,7 +538,10 @@ export function Providers() {
   return (
     <Page title="Connections" lede="Connect a data source, review its history, and choose what enters your ledger. Provider setup and delivery status are listed below.">
       <BankConnection key={session.householdId} />
-      <PlaidConnection key={`plaid:${session.householdId}:${dash.data?.spaceId ?? ""}`} spaceId={dash.data?.spaceId} />
+      <PlaidConnection
+        key={`plaid:${session.user?.id ?? ""}:${session.householdId}`}
+        spaceId={session.spaceId ?? (dash.data?.household.householdId === session.householdId ? dash.data?.spaceId : undefined)}
+      />
       <FinancialConnector key={`${session.householdId}:${session.spaceId}`} />
       <article className="card" style={{ marginBottom: 12 }}>
         <h2>Sandbox bank</h2>
