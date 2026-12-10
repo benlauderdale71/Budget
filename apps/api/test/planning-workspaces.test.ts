@@ -1744,7 +1744,7 @@ it("connects a Plaid institution and reads posted transactions and statement fie
   const checkingHistory = await f.call(`${path}/${activity}/refresh`, f.owner.token, { accountId: "checking" });
   expect(checkingHistory).toMatchObject({ status: 200, data: { accounts: [{ id: "checking" }], transactions: [history.data.transactions[0]] } });
   const account = await f.call(`${f.root}/accounts`, f.owner.token, { name: "Budget checking", kind: "checking", spaceId: f.spaceId, currency: "USD" });
-  expect(account.status).toBe(200);
+  expect(account.status).toBe(201);
   const bankRow = checkingHistory.data.transactions[0];
   const preview = () => f.call(`${f.root}/import/preview`, f.owner.token, {
     spaceId: f.spaceId, accountId: account.data.id, format: "csv",
