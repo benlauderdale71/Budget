@@ -1,36 +1,33 @@
+import { categorySignals, categoryWords as words, fuelSignal, merchantText } from "./category-signals.js";
 import { spendingMerchantName } from "./merchant-names.js";
 import type { Bucket, Transaction } from "./types.js";
 
 type Candidate = Pick<Transaction, "accountId" | "amountMinor" | "type" | "payee" | "originalDescription">;
 type Kind = "income" | "expense";
-export type CategoryEstimate = { bucketId: string; basis: "account history" | "fuel description" | "bank category" | "merchant" | "fallback" };
+const estimateBases = ["fallback", "learned merchant pattern", "merchant", "bank category", "fuel description", "reviewed merchant history", "account history"] as const;
+export type CategoryEstimate = { bucketId: string; basis: typeof estimateBases[number] };
 
-const words = (value: string) => value.normalize("NFKC").toLowerCase().replace(/['’]/g, "").replace(/[^a-z0-9]+/g, " ").trim();
-
-const classifications = [
-  { names: ["fuel", "gas", "gas fuel", "gasoline", "auto fuel"], labels: /^(?:gasoline|fuel|auto fuel|gas stations?)$/, merchant: /\b(?:fuel|pay at (?:the )?pump)\b|^shell oil\b/ },
-  { names: ["groceries", "grocery", "grocery stores", "food groceries"], labels: /^(?:groceries|grocery stores?|supermarkets?)$/, merchant: /^(?:aldi|publix|kroger|foodland|piggly wiggly|whole foods|trader joes|food lion)\b/ },
-  { names: ["dining out", "restaurants", "dining", "eating out", "fast food", "restaurants dining", "food dining"], labels: /^(?:restaurants?|dining(?: out)?|fast food|food dining)$/, merchant: /^(?:mcdonalds|burger king|taco bell|jacks|chick fil a|wendys|arbys|subway|doordash|uber eats|grubhub|starbucks)\b/ },
-  { names: ["pharmacy", "medical", "healthcare", "health care"], labels: /^(?:pharmacy|drug stores?|medical|health care)$/, merchant: /\b(?:pharmacy|pharmacies|urgent care)\b/ },
-  { names: ["home improvement", "home maintenance", "home repairs"], labels: /^(?:home improvement|home maintenance|hardware stores?)$/, merchant: /^(?:home depot|lowes|ace hardware)\b/ },
-  { names: ["utilities", "electricity", "electric", "power"], labels: /^(?:electricity|electric|power|utilities)$/, merchant: /^(?:alabama power|tennessee valley electric)\b/ },
-  { names: ["subscriptions", "streaming", "entertainment"], labels: /^(?:subscriptions|streaming)$/, merchant: /^(?:netflix|hulu|spotify|disney plus|peacock)\b/ },
-  { names: ["bank fees", "fees", "bank charges"], labels: /^(?:fees|bank fees|service charges?)$/, merchant: /^(?:overdraft fee|monthly service fee|atm fee|non sufficient funds fee)\b/ },
-  { names: ["paycheck", "paychecks", "salary", "wages", "employment income"], labels: /^(?:salary|wages|payroll|paychecks?)$/, merchant: /\b(?:payroll|salary)\b/ },
-];
+export function categoryEstimateStrength(basis: string): number {
+  return estimateBases.findIndex(value => value === basis);
+}
 
 function kindOf(txn: Candidate): Kind | undefined {
   if (txn.type === "income" && txn.amountMinor > 0) return "income";
   if (["expense", "fee"].includes(txn.type) && txn.amountMinor < 0) return "expense";
 }
 
-export function canEstimateImportedCategory(txn: Transaction, revisit = false): boolean {
+export function canEstimateCategory(txn: Transaction, revisit = false): boolean {
   const kind = kindOf(txn);
-  return !!kind && !!(txn.importBatchId || txn.providerTransactionId) && txn.reviewStatus === "needs_review"
+  return !!kind && txn.reviewStatus === "needs_review"
     && txn.bankStatus === "posted" && !txn.deleted && !txn.categoryLockedByUser && !txn.counterAccountId
     && !txn.excludeFromReports && !txn.locked && !txn.reconciled
+    && !txn.accountId.startsWith("redacted:")
     && (!txn.splits.length || (txn.splits.length === 1 && (!txn.splits[0].bucketId || (revisit && !!txn.tags?.includes("category-estimate")))
       && txn.splits[0].role === kind && txn.splits[0].amountMinor === Math.abs(txn.amountMinor)));
+}
+
+export function canEstimateImportedCategory(txn: Transaction, revisit = false): boolean {
+  return !!(txn.importBatchId || txn.providerTransactionId) && canEstimateCategory(txn, revisit);
 }
 
 function warehouseKey(txn:Candidate) {
@@ -53,60 +50,132 @@ function merchantKeys(txn: Candidate) {
   return keys.map(key => isFuel ? `fuel:${key}` : key);
 }
 
+const financialMovement = /\b(?:transfer|xfer|credit card payment|card payment|payment thank you|p2p|peer to peer|zelle|venmo|cash app|atm withdrawal|cash withdrawal|cash advance|cash deposit|payment from wallet|reversal|chargeback)\b/;
+const balanceMovement = /^(?:online payment|mobile payment|payment received|remote deposit|mobile deposit|check deposit|deposit|withdrawal|cash|check(?: \d+)?|payment|ach|ach debit|ach credit)$/;
+
+function isMovement(descriptors: string[], label = ""): boolean {
+  return [label, ...descriptors].some(text => financialMovement.test(text) || balanceMovement.test(text)
+    || /^loan payments? (?:credit card|other payment)/.test(text)
+    || /\brefund\b/.test(text) && !/\btax (?:ref|refund)\b/.test(text));
+}
+
+function evidenceKeys(txn: Candidate): string[] {
+  if (warehouseKey(txn)) return merchantKeys(txn);
+  const names = [txn.payee, txn.originalDescription ?? ""].map(merchantText).filter(name => (
+    /[a-z]{3}/.test(name) && !/^(?:unknown merchant|unknown|imported|debit|credit|online|pending)$/.test(name)
+  ));
+  return [...new Set([...names, ...merchantKeys(txn)])];
+}
+
+function merchantPattern(key: string): string | undefined {
+  if (key.includes(":")) return;
+  const [first, second, third] = merchantText(key).split(" ");
+  if (!first || !second || !/^[a-z]+$/.test(first) || !/^[a-z]+$/.test(second) || first.length + second.length < 8
+    || /^(?:the|first|united|national|city|county|state|university|bank|department|family|general|savings|online|mobile|bankcard|check|card|debit|credit|payment|purchase)$/.test(first)
+    || /^(?:of|the|and|inc|llc|com|pos|ach|payment)$/.test(second)) return;
+  return second.length < 3 && third ? [first, second, third].join(" ") : [first, second].join(" ");
+}
+
+type Votes = Map<string, Map<string, number>>;
+function recordVotes(history: Votes, keys: string[], bucketId: string) {
+  for (const key of new Set(keys)) {
+    const counts = history.get(key) ?? new Map<string, number>();
+    counts.set(bucketId, (counts.get(bucketId) ?? 0) + 1);
+    history.set(key, counts);
+  }
+}
+
+function historyChoice(history: Votes, keys: string[], minimum: number, unanimous: boolean) {
+  const votes = keys.map(key => history.get(key)).filter(votes => votes !== undefined);
+  const winners = votes.map(counts => {
+    const total = [...counts.values()].reduce((sum, count) => sum + count, 0);
+    return [...counts].find(([, count]) => count >= minimum && (unanimous ? count === total : count * 2 > total))?.[0];
+  });
+  const winner = winners[0];
+  return { hasHistory: votes.length > 0, bucketId: winner && winners.every(value => winner === value) ? winner : undefined };
+}
+
 export function importedCategoryEstimator(buckets: Bucket[], transactions: Transaction[]) {
   const active = buckets.filter(bucket => !bucket.archived && !bucket.hidden && !bucket.systemRole);
   const byId = new Map(active.map(bucket => [bucket.id, bucket]));
-  const history = new Map<string, Map<string, number>>();
-  const keyFor = (txn: Candidate, key: string) => JSON.stringify([txn.accountId, kindOf(txn), key]);
+  const byName = new Map<string, Bucket[]>();
+  for (const bucket of active) {
+    const key = bucket.kind + ":" + words(bucket.name);
+    const matches = byName.get(key) ?? [];
+    matches.push(bucket);
+    byName.set(key, matches);
+  }
+
+  const inAccount: Votes = new Map();
+  const acrossAccounts: Votes = new Map();
+  const patterns: Votes = new Map();
+  const exactKey = (kind: Kind, key: string) => kind + ":" + key;
+  const accountKey = (accountId: string, kind: Kind, key: string) => JSON.stringify([accountId, kind, key]);
+  const patternKeys = (kind: Kind, keys: string[]) => [...new Set(keys.flatMap(key => {
+    const pattern = merchantPattern(key);
+    return pattern ? [exactKey(kind, pattern)] : [];
+  }))];
+
   for (const txn of transactions) {
     const kind = kindOf(txn);
     if (!kind || txn.bankStatus !== "posted" || txn.deleted || txn.excludeFromReports || txn.counterAccountId
-      || !(txn.reviewStatus === "reviewed" || txn.categoryLockedByUser) || txn.splits.length !== 1) continue;
-    const bucketId = txn.splits[0].bucketId;
-    if (!bucketId || byId.get(bucketId)?.kind !== kind || txn.splits[0].role !== kind) continue;
-    for (const merchant of merchantKeys(txn)) {
-      const key = keyFor(txn, merchant);
-      const votes = history.get(key) ?? new Map<string, number>();
-      votes.set(bucketId, (votes.get(bucketId) ?? 0) + 1);
-      history.set(key, votes);
-    }
+      || txn.accountId.startsWith("redacted:") || !(txn.reviewStatus === "reviewed" || txn.categoryLockedByUser)
+      || txn.splits.length !== 1 || isMovement([words(txn.payee), words(txn.originalDescription ?? "")])) continue;
+    const { bucketId, role, amountMinor } = txn.splits[0];
+    if (!bucketId || byId.get(bucketId)?.kind !== kind || role !== kind || amountMinor !== Math.abs(txn.amountMinor)) continue;
+    const keys = evidenceKeys(txn);
+    recordVotes(inAccount, keys.map(key => accountKey(txn.accountId, kind, key)), bucketId);
+    recordVotes(acrossAccounts, keys.map(key => exactKey(kind, key)), bucketId);
+    recordVotes(patterns, patternKeys(kind, keys), bucketId);
   }
 
   return (txn: Candidate, bankCategory?: string, fallback?: Partial<Record<Kind, string>>): CategoryEstimate | undefined => {
     const kind = kindOf(txn);
     if (!kind) return;
-    const merchants = merchantKeys(txn);
-    const choices = active.filter(bucket => bucket.kind === kind);
-    const choose = (names: string[]) => names.map(name => choices.filter(bucket => words(bucket.name) === name)).find(matches => matches.length === 1)?.[0]?.id;
+    const choose = (names: readonly string[]) => {
+      for (const name of names) {
+        const matches = byName.get(exactKey(kind, name));
+        if (matches?.length === 1) return matches[0].id;
+      }
+    };
     const label = words(bankCategory ?? "");
-    const descriptors = [txn.payee, txn.originalDescription ?? ""].map(words);
-    const ambiguousMovement = /\b(?:transfer|xfer|credit card payment|card payment|online payment|payment thank you|zelle|venmo|cash app|atm withdrawal|refund|reversal|chargeback)\b/;
-    const allowMerchantGuess = ![label, ...descriptors].some(text => ambiguousMovement.test(text));
-    if (allowMerchantGuess) {
-      const votes = merchants.map(key => history.get(keyFor(txn, key))).filter(votes => votes !== undefined);
-      const winners = votes.flatMap(counts => {
-        const total = [...counts.values()].reduce((sum, count) => sum + count, 0);
-        const winner = [...counts].find(([, count]) => count * 2 > total);
-        return winner ? [winner[0]] : [];
-      });
-      if (votes.length && winners.length === votes.length && new Set(winners).size === 1) {
-        return { bucketId: winners[0], basis: "account history" };
-      }
-      if(warehouseKey(txn)?.fuel && !classifications[0].labels.test(label)) {
-        const bucketId=choose(classifications[0].names);
-        if(bucketId) return {bucketId,basis:"fuel description"};
-      }
-      if (label) {
-        const bucketId = choose([label]) ?? choose(classifications.find(entry => entry.labels.test(label))?.names ?? []);
-        if (bucketId) return { bucketId, basis: "bank category" };
-      }
-      const match = classifications.find(entry => merchants.some(merchant => entry.merchant.test(merchant.replace(/^fuel:/, ""))));
-      const bucketId = choose(match?.names ?? []);
-      if (bucketId) return { bucketId, basis: "merchant" };
+    const descriptors = [txn.payee, txn.originalDescription ?? ""];
+    if (isMovement(descriptors.map(words), label)) return;
+
+    const keys = evidenceKeys(txn);
+    const local = historyChoice(inAccount, keys.map(key => accountKey(txn.accountId, kind, key)), 1, false);
+    if (local.bucketId) return { bucketId: local.bucketId, basis: "account history" };
+    if (local.hasHistory) return;
+
+    const reviewed = historyChoice(acrossAccounts, keys.map(key => exactKey(kind, key)), 1, true);
+    const reviewedBucket = reviewed.bucketId;
+    if (reviewedBucket && keys.some(key => (acrossAccounts.get(exactKey(kind, key))?.get(reviewedBucket) ?? 0) >= 2)) {
+      return { bucketId: reviewedBucket, basis: "reviewed merchant history" };
     }
-    if (!allowMerchantGuess) return;
-    const bucketId = fallback?.[kind];
-    if (bucketId && byId.get(bucketId)?.kind === kind) return { bucketId, basis: "fallback" };
+    if (reviewed.hasHistory && !reviewed.bucketId) return;
+
+    if (kind === "expense" && warehouseKey(txn)?.fuel && !fuelSignal.labels.test(label)) {
+      const bucketId = choose(fuelSignal.names);
+      if (bucketId) return { bucketId, basis: "fuel description" };
+    }
+    if (label) {
+      const signal = categorySignals.find(entry => entry.labels.test(label));
+      const bucketId = choose([label]) ?? choose(signal?.names ?? []);
+      if (bucketId) return { bucketId, basis: "bank category" };
+    }
+    const merchant = descriptors.map(merchantText).filter(Boolean);
+    // A clean payee is preferred over trailing processor metadata. A more specific descriptor
+    // can still identify the purchase when the payee is a shared processor or a retail brand.
+    const signals = merchant.map(value => categorySignals.find(entry => entry.merchant.test(value)));
+    const store = categorySignals.find(entry => entry.names[0] === "shopping");
+    const signal = signals.find(entry => entry && entry !== store) ?? signals.find(Boolean);
+    const bucketId = choose(signal?.names ?? []);
+    if (bucketId) return { bucketId, basis: "merchant" };
+
+    const learned = historyChoice(patterns, patternKeys(kind, keys), 2, true);
+    if (learned.bucketId) return { bucketId: learned.bucketId, basis: "learned merchant pattern" };
+    const fallbackId = fallback?.[kind];
+    if (fallbackId && byId.get(fallbackId)?.kind === kind) return { bucketId: fallbackId, basis: "fallback" };
   };
 }
 

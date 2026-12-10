@@ -215,9 +215,13 @@ export function mountPlaidRoutes(app: Hono, db: Database, actor: (c: Context) =>
     }).parse(await c.req.json().catch(() => ({})));
     const end = body.end ?? observedAt.slice(0, 10), start = body.start ?? addDays(end, -89);
     if (end > observedAt.slice(0, 10) || start > end || start < addDays(end, -89)) throw new ApiError(400, "Choose a history range of up to 90 days through today.");
-    const transaction = z.object({ transaction_id: z.string(), account_id: z.string(), date, name: z.string().max(500), amount, pending: z.boolean(), iso_currency_code: currency.nullish() });
+    const transaction = z.object({
+      transaction_id: z.string(), account_id: z.string(), date, name: z.string().max(500), amount, pending: z.boolean(),
+      iso_currency_code: currency.nullish(), merchant_name: z.string().nullish(), original_description: z.string().nullish(),
+      personal_finance_category: z.object({ detailed: z.string(), confidence_level: z.string().nullish() }).nullish(),
+    });
     const count = body.accountId ? 500 : 100;
-    const options = { count, offset: body.offset, ...(body.accountId ? { account_ids: [body.accountId] } : {}) };
+    const options = { count, offset: body.offset, include_original_description: true, ...(body.accountId ? { account_ids: [body.accountId] } : {}) };
     const result = await requestPlaid(row.env, "/transactions/get", { ...access(row), start_date: start, end_date: end, options },
       z.object({ accounts: z.array(account), transactions: z.array(transaction).max(count), total_transactions: z.number().int().nonnegative() }), request);
     await getConnection(hid, me.id, row.id);
@@ -226,7 +230,11 @@ export function mountPlaidRoutes(app: Hono, db: Database, actor: (c: Context) =>
     return c.json({ observedAt, start, end, nextOffset: body.offset + count < result.total_transactions ? body.offset + count : null,
       accounts: selectedAccounts.map(({ account_id, name, mask }) => ({ id: account_id, name, mask: mask ?? null })),
       transactions: result.transactions.flatMap((txn) => txn.pending || !txn.amount || !txn.iso_currency_code || (body.accountId && txn.account_id !== body.accountId) ? [] : [{
-        id: `plaid:${sha256(`${row.id}:${txn.transaction_id}`)}`, accountId: txn.account_id, date: txn.date, payee: txn.name,
+        id: `plaid:${sha256(`${row.id}:${txn.transaction_id}`)}`, accountId: txn.account_id, date: txn.date,
+        payee: txn.merchant_name?.trim().slice(0, 500) || txn.name,
+        originalDescription: txn.original_description?.trim().slice(0, 1000) || txn.name,
+        bankCategory: txn.personal_finance_category && ["VERY_HIGH", "HIGH"].includes(txn.personal_finance_category.confidence_level ?? "")
+          ? txn.personal_finance_category.detailed : undefined,
         amountMinor: -units(txn.amount, txn.iso_currency_code), currency: txn.iso_currency_code,
       }]) });
   });

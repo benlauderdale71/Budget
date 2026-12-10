@@ -14,7 +14,8 @@ type Connection = { id: string; institution: string; product: Product; env: stri
 type Debt = { name: string; mask: string | null; currency: string | null; statementDate: string | null; statementMinor: number | null;
   minimumMinor: number | null; scheduledMinor: number | null; dueDate: string | null };
 type History = { start: string; end: string; nextOffset: number | null; accounts: { id: string; name: string; mask: string | null }[];
-  transactions: { id: string; accountId: string; date: string; payee: string; amountMinor: number; currency: string }[] };
+  transactions: { id: string; accountId: string; date: string; payee: string; originalDescription?: string;
+    bankCategory?: string; amountMinor: number; currency: string }[] };
 export type PlaidImportSource = {
   householdId: string;
   userId: string;
@@ -32,6 +33,8 @@ function bankCsv(rows: History["transactions"]) {
     Debit: row.amountMinor < 0 ? decimal(-row.amountMinor, row.currency) : "",
     Credit: row.amountMinor > 0 ? decimal(row.amountMinor, row.currency) : "", Currency: row.currency,
     "Transaction ID": row.id,
+    "Original Description": row.originalDescription ?? "",
+    "Transaction Category": row.bankCategory ?? "",
   })));
 }
 

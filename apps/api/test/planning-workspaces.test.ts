@@ -1692,6 +1692,7 @@ it("connects a Plaid institution and reads posted transactions and statement fie
       result = { access_token: body.public_token.replace("public", "access"), item_id: body.public_token.replace("public", "item") };
     } else if (url.pathname === "/transactions/get") {
       expect(body.access_token).toBe("access-fixture-1");
+      expect(body.options.include_original_description).toBe(true);
       if (body.options.account_ids) {
         expect(body.options.account_ids).toEqual(["checking"]);
         expect(body.options.count).toBe(500);
@@ -1699,7 +1700,9 @@ it("connects a Plaid institution and reads posted transactions and statement fie
         expect(body.options.count).toBe(100);
       }
       result = { accounts: [...accounts, { ...accounts[0], account_id: "savings" }], transactions: [
-        { transaction_id: "one", account_id: "checking", date: f.today, name: "Fixture payee", amount: 2.50, pending: false, iso_currency_code: "USD" },
+        { transaction_id: "one", account_id: "checking", date: f.today, name: "Fixture payee", amount: 2.50, pending: false, iso_currency_code: "USD",
+          merchant_name: "Fixture Store", original_description: "POINT OF SALE FIXTURE 123",
+          personal_finance_category: { detailed: "FOOD_AND_DRINK_GROCERIES", confidence_level: "HIGH" } },
         { transaction_id: "pending", account_id: "checking", date: f.today, name: "Pending payee", amount: 1, pending: true, iso_currency_code: "USD" },
         { transaction_id: "other", account_id: "savings", date: f.today, name: "Savings only", amount: 20, pending: false, iso_currency_code: "USD" },
       ], total_transactions: body.options.account_ids ? 501 : 3 };
@@ -1743,7 +1746,8 @@ it("connects a Plaid institution and reads posted transactions and statement fie
   expect((await f.call(path, f.helper.token)).data.connections).toEqual([]);
   const history = await f.call(`${path}/${activity}/refresh`, f.owner.token, {});
   expect(history).toMatchObject({ status: 200, data: { transactions: [
-    expect.objectContaining({ amountMinor: -250, currency: "USD" }),
+    expect.objectContaining({ amountMinor: -250, currency: "USD", payee: "Fixture Store", originalDescription: "POINT OF SALE FIXTURE 123",
+      bankCategory: "FOOD_AND_DRINK_GROCERIES" }),
     expect.objectContaining({ accountId: "savings" }),
   ] } });
   const checkingHistory = await f.call(`${path}/${activity}/refresh`, f.owner.token, { accountId: "checking" });
@@ -1756,7 +1760,7 @@ it("connects a Plaid institution and reads posted transactions and statement fie
   const preview = () => f.call(`${f.root}/import/preview`, f.owner.token, {
     spaceId: f.spaceId, accountId: account.data.id, format: "csv",
     mapping: { date: "Date", payee: "Payee", debit: "Debit", credit: "Credit", currency: "Currency", transactionId: "Transaction ID" },
-    text: `Date,Payee,Debit,Credit,Currency,Transaction ID\n${bankRow.date},${bankRow.payee},2.50,,USD,${bankRow.id}`,
+    text: `Date,Payee,Debit,Credit,Currency,Transaction ID,Original Description,Transaction Category\n${bankRow.date},${bankRow.payee},2.50,,USD,${bankRow.id},${bankRow.originalDescription},${bankRow.bankCategory}`,
   });
   const bankPreview = await preview();
   expect(bankPreview).toMatchObject({ status: 200, data: { groups: [expect.objectContaining({ amountMinor: -250, duplicate: false })] } });
@@ -1766,6 +1770,9 @@ it("connects a Plaid institution and reads posted transactions and statement fie
     { accountId: account.data.id, rowNumbers: bankPreview.data.groups[0].rowNumbers });
   expect(bankCommit).toMatchObject({ status: 200, data: { created: 1 } });
   expect(await ledgerRows()).toHaveLength(1);
+  expect(await db.query(`SELECT b.name,t.category_estimate_basis,t.original_description FROM transactions t
+    JOIN splits s ON s.transaction_id=t.id JOIN buckets b ON b.id=s.bucket_id WHERE t.account_id=$1`, [account.data.id]))
+    .toEqual([{ name: "Groceries", category_estimate_basis: "bank category", original_description: bankRow.originalDescription }]);
   expect((await preview()).data.groups).toEqual([expect.objectContaining({ duplicate: true })]);
   const balance = await f.call(`${path}/${statements}/refresh`, f.owner.token, {});
   expect(balance.data.liabilities).toEqual([expect.objectContaining({ statementMinor: 12550, minimumMinor: 1500, scheduledMinor: null })]);
@@ -2374,4 +2381,41 @@ it("persists a payment checklist and a multi-event scenario separately with no l
   expect(list.find((record: { title: string }) => record.title === "Payday").payload.tasks).toEqual(tasks);
   expect(list.find((record: { title: string }) => record.title === "Scenario").payload.changes).toEqual(changes);
   expect(await db.query("SELECT * FROM transactions ORDER BY id")).toEqual(before);
+});
+
+it("previews and applies estimates only in the selected account and preserves confirmed categories", async () => {
+  const f = await fixture();
+  const owner = f.owner.token;
+  const createAccount = (name: string) => f.call(`${f.root}/accounts`, owner, { name, kind: "checking", spaceId: f.spaceId });
+  const checking = await createAccount("Categorization checking");
+  const other = await createAccount("Other account");
+  expect(checking.status).toBe(201);
+  expect(other.status).toBe(201);
+  const groceries = (await f.call(`${f.root}/dashboard`, owner)).data.buckets.find((b: { name: string }) => b.name === "Groceries").id;
+  const post = (accountId: string, payee: string, options = {}) => f.call(`${f.root}/transactions`, owner, {
+    accountId, payee, date: f.today, amountMinor: -500, bankStatus: "posted", type: "expense", splits: [], ...options,
+  });
+  const purchase = await post(checking.data.id, "TST*RIVER CAFE");
+  const unknown = await post(checking.data.id, "Order ID XF9D");
+  const separate = await post(other.data.id, "Publix");
+  const confirmed = await post(checking.data.id, "Taco Bell", { reviewStatus: "reviewed", splits: [{ bucketId: groceries, role: "expense", amountMinor: 500 }] });
+  for (const row of [purchase, unknown, separate, confirmed]) expect(row.status).toBe(201);
+
+  const options = { accountId: checking.data.id, includeManual: true, revisit: false };
+  const endpoint = `${f.root}/transactions/categorization`;
+  const preview = await f.call(endpoint, owner, options);
+  expect(preview).toMatchObject({ status: 200, data: { proposed: 1, applied: 0, remaining: 1,
+    samples: [{ id: purchase.data.id, basis: "merchant" }],
+  } });
+  const filter = (accountId: string) => f.call(`${f.root}/transactions?bucketId=uncategorized&accountId=${accountId}`, owner);
+  expect((await filter(checking.data.id)).data.total).toBe(2);
+  const applied = await f.call(endpoint, owner, { ...options, confirm: preview.data.token });
+  expect(applied).toMatchObject({ status: 200, data: { applied: 1, remaining: 1 } });
+  expect((await filter(checking.data.id)).data.transactions).toEqual([expect.objectContaining({ id: unknown.data.id })]);
+  expect((await filter(other.data.id)).data.transactions).toEqual([expect.objectContaining({ id: separate.data.id })]);
+  const saved = (await f.call(`${f.root}/transactions?ids=${purchase.data.id},${confirmed.data.id}`, owner)).data.transactions;
+  expect(saved).toEqual(expect.arrayContaining([
+    expect.objectContaining({ id: purchase.data.id, reviewStatus: "needs_review", tags: ["category-estimate"] }),
+    expect.objectContaining({ id: confirmed.data.id, reviewStatus: "reviewed", splits: [expect.objectContaining({ bucketId: groceries })] }),
+  ]));
 });

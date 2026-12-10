@@ -1,13 +1,13 @@
 import { useState } from "react";
 import { api } from "../api.js";
-import { todayISO } from "../format.js";
 import { scoped, useSession } from "../session.js";
 import type { Dashboard } from "../types.js";
 import { Field, Modal, Money, Notice } from "../ui.js";
 
 type Preview = {
   impacts:{currency:string;from:string|null;to:string;totalMinor:number;count:number}[];
-  imported: number;
+  considered: number;
+  samples: { id: string; date: string; payee: string; priorBucket: string | null; bucketId: string; basis: string }[];
   unreviewed: number;
   eligible: number;
   remaining: number;
@@ -17,14 +17,19 @@ type Preview = {
   groups: { bucketId: string; basis: string; count: number }[];
 };
 
-export function ImportCategorization({ buckets, onClose }: { buckets: Dashboard["buckets"]; onClose: () => void }) {
+export function ImportCategorization({ buckets, accounts, initialAccountId, onClose }: {
+  buckets: Dashboard["buckets"];
+  accounts: Dashboard["accounts"];
+  initialAccountId: string;
+  onClose: () => void;
+}) {
   const session = useSession();
-  const [year, setYear] = useState(todayISO().slice(0, 4));
+  const [year, setYear] = useState("");
+  const [accountId, setAccountId] = useState(accounts.some(account => account.id === initialAccountId) ? initialAccountId : "");
+  const [revisit, setRevisit] = useState(false);
   const eligible = buckets.filter(bucket => !bucket.archived && !bucket.hidden && !bucket.systemRole);
-  const defaultFallback = (kind: "income" | "expense", names: RegExp) =>
-    eligible.find(bucket => bucket.kind === kind && names.test(bucket.name))?.id ?? "";
-  const [expenseFallback, setExpenseFallback] = useState(() => defaultFallback("expense", /^(misc(?:ellaneous)?(?: expenses)?|other expenses?|general expenses?)$/i));
-  const [incomeFallback, setIncomeFallback] = useState(() => defaultFallback("income", /^(other income|miscellaneous income)$/i));
+  const [expenseFallback, setExpenseFallback] = useState("");
+  const [incomeFallback, setIncomeFallback] = useState("");
   const [preview, setPreview] = useState<Preview>();
   const [saved, setSaved] = useState<Preview>();
   const [error, setError] = useState("");
@@ -36,8 +41,11 @@ export function ImportCategorization({ buckets, onClose }: { buckets: Dashboard[
     try {
       const result = await api<Preview>(scoped(session.householdId, "/transactions/categorization", session.spaceId), {
         method: "POST",
-        body: JSON.stringify({ year: Number(year), expenseFallback: expenseFallback || undefined, incomeFallback: incomeFallback || undefined, confirm }),
-      });
+        body: JSON.stringify({
+          year: year ? Number(year) : undefined, accountId: accountId || undefined, includeManual: true, revisit,
+          expenseFallback: expenseFallback || undefined, incomeFallback: incomeFallback || undefined, confirm,
+        }),
+      }, { queue: false });
       if (confirm) {
         setPreview(undefined);
         setSaved(result);
@@ -48,22 +56,33 @@ export function ImportCategorization({ buckets, onClose }: { buckets: Dashboard[
       }
     } catch (err) {
       setPreview(undefined);
-      setError(err instanceof Error ? err.message : "Could not reassess imports.");
+      setError(err instanceof Error ? err.message : "Could not categorize transactions.");
     } finally {
       setBusy(false);
     }
   }
 
-  function change(setValue: (value: string) => void, value: string) {
+  function change<T>(setValue: (value: T) => void, value: T) {
     setValue(value);
     setPreview(undefined);
     setSaved(undefined);
   }
 
-  return <Modal title="Categorize imported transactions" onClose={onClose}>
-    <p>Recheck missing categories and earlier estimates against verified merchant history, bank labels, and merchant names. Saved estimates stay marked for review.</p>
+  const bucketName = (id: string | null) => buckets.find(bucket => bucket.id === id)?.name ?? "Uncategorized";
+  return <Modal title="Categorize transactions" onClose={onClose}>
+    <p>Suggest categories using merchant names, bank details, and categories you’ve already confirmed. Applied estimates stay marked for review.</p>
     <form onSubmit={event => { event.preventDefault(); void run(); }}>
-      <Field label="Year"><input type="number" min="1900" max="9998" step="1" required value={year} disabled={busy} onChange={event => change(setYear, event.target.value)} /></Field>
+      <Field label="Account">
+        <select value={accountId} disabled={busy} onChange={event => change(setAccountId, event.target.value)}>
+          <option value="">All accounts in this budget</option>
+          {accounts.map(account => <option key={account.id} value={account.id}>{account.name}</option>)}
+        </select>
+      </Field>
+      <Field label="Year (optional)"><input type="number" min="1900" max="9998" step="1" placeholder="All years" value={year} disabled={busy} onChange={event => change(setYear, event.target.value)} /></Field>
+      <label className="row">
+        <input type="checkbox" checked={revisit} disabled={busy} onChange={event => change(setRevisit, event.target.checked)} />
+        Recheck earlier estimates
+      </label>
       {([
         ["expense", expenseFallback, setExpenseFallback],
         ["income", incomeFallback, setIncomeFallback],
@@ -73,17 +92,31 @@ export function ImportCategorization({ buckets, onClose }: { buckets: Dashboard[
           {eligible.filter(bucket => bucket.kind === kind).map(bucket => <option key={bucket.id} value={bucket.id}>{bucket.name}</option>)}
         </select>
       </Field>)}
-      <button className="btn" type="submit" disabled={busy}>Preview estimates</button>
+      <button className="btn" type="submit" disabled={busy || session.offline}>Preview estimates</button>
     </form>
+    {session.offline ? <p>Reconnect to preview or apply estimates.</p> : null}
     {error ? <Notice kind="bad">{error}</Notice> : null}
     {preview ? <>
-      <p>{preview.imported} imported records · {preview.unreviewed} need review · {preview.eligible} eligible for a category estimate.</p>
+      <p>{preview.considered} transactions checked · {preview.unreviewed} need review · {preview.eligible} eligible for an estimate.</p>
       <p>{preview.proposed} estimates ready. {preview.remaining} eligible records have no suggested category.</p>
       {preview.groups.length ? <ul>{preview.groups.map(group => <li key={JSON.stringify([group.bucketId, group.basis])}>
         {buckets.find(bucket => bucket.id === group.bucketId)?.name} · {group.count} · {group.basis}
       </li>)}</ul> : null}
-      {preview.impacts.map(i=><p key={JSON.stringify([i.currency,i.from,i.to])}>{buckets.find(b=>b.id===i.from)?.name??"Uncategorized"} → {buckets.find(b=>b.id===i.to)?.name}: <Money currency={i.currency} minor={i.totalMinor}/> across {i.count} records.</p>)}
-      {preview.proposed ? <button className="btn" type="button" disabled={busy} onClick={() => void run(preview.token)}>Apply {preview.proposed} estimates</button> : null}
+      {preview.impacts.map(impact => <p key={JSON.stringify([impact.currency, impact.from, impact.to])}>
+        {bucketName(impact.from)} → {bucketName(impact.to)} · <Money currency={impact.currency} minor={impact.totalMinor} /> across {impact.count} transactions
+      </p>)}
+      {preview.samples.length > 0 && <details>
+        <summary>{preview.samples.length === preview.proposed ? "Review suggested transactions" : `Review the ${preview.samples.length} newest suggestions`}</summary>
+        <div className="table-wrap">
+          <table>
+            <thead><tr><th>Date</th><th>Payee</th><th>Current</th><th>Suggested</th><th>Matched by</th></tr></thead>
+            <tbody>{preview.samples.map(row => <tr key={row.id}>
+              <td>{row.date}</td><td>{row.payee}</td><td>{bucketName(row.priorBucket)}</td><td>{bucketName(row.bucketId)}</td><td>{row.basis}</td>
+            </tr>)}</tbody>
+          </table>
+        </div>
+      </details>}
+      {preview.proposed ? <button className="btn" type="button" disabled={busy || session.offline} onClick={() => void run(preview.token)}>Apply {preview.proposed} estimates</button> : null}
     </> : null}
     {saved ? <Notice kind="ok">Applied {saved.applied} category estimates. {saved.remaining} eligible records remain uncategorized.</Notice> : null}
   </Modal>;

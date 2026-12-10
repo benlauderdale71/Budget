@@ -81,7 +81,7 @@ export function Activity() {
     }
   }
   return (
-    <Page title="Activity" lede={ids ? "These are the transactions behind that report row. The total on the report is their spending after refunds, not a second copy of the money." : query ? `Matches for “${query}”.` : review === "needs_review" ? "These still need a person to confirm the category." : "Splits, refunds, and transfers stay attached to the original money."} actions={<>{access.canWrite && <button className="btn-secondary" onClick={()=>setCorrection({source:null,scope})}>Correction history</button>}{access.canWrite ? <button className="btn-secondary" type="button" onClick={() => setCategorizing(true)}>Categorize imports</button> : null}<button className="btn" type="button" disabled={!access.canWrite} onClick={() => { setEditing(null); setOpen(true); }}>Add</button></>}>
+    <Page title="Activity" lede={ids ? "These are the transactions behind that report row. The total on the report is their spending after refunds, not a second copy of the money." : query ? `Matches for “${query}”.` : review === "needs_review" ? "These still need a person to confirm the category." : "Splits, refunds, and transfers stay attached to the original money."} actions={<>{access.canWrite && <button className="btn-secondary" onClick={()=>setCorrection({source:null,scope})}>Correction history</button>}{access.canWrite ? <button className="btn-secondary" type="button" onClick={() => setCategorizing(true)}>Categorize transactions</button> : null}<button className="btn" type="button" disabled={!access.canWrite} onClick={() => { setEditing(null); setOpen(true); }}>Add</button></>}>
       {ids ? <p><button className="btn-quiet" type="button" onClick={() => { const next = new URLSearchParams(params); next.delete("ids"); replaceFilters(next); }}>Show the whole register</button></p> : null}
       <div className="row">
         <OwnershipFilter people={people.data?.people ?? []} />
@@ -96,6 +96,12 @@ export function Activity() {
             {dash.data.accounts.map((account) => <option key={account.id} value={account.id}>{account.name}</option>)}
           </select>
         </label>
+        <button className="btn-secondary" type="button" aria-pressed={bucketId === "uncategorized"} onClick={() => {
+          const next = new URLSearchParams(params);
+          if (bucketId === "uncategorized") next.delete("bucketId");
+          else next.set("bucketId", "uncategorized");
+          replaceFilters(next);
+        }}>Uncategorized only</button>
         <label className="field">Sort
           <select value={sort} onChange={(event) => { const next = new URLSearchParams(params); if (event.target.value === "payee") next.set("sort", "payee"); else next.delete("sort"); replaceFilters(next); }}>
             <option value="date">Date</option>
@@ -184,7 +190,9 @@ export function Activity() {
         {list.data.nextOffset != null ? <button className="btn-secondary" type="button" onClick={() => { pageChanged.current = true; setOffset(list.data?.nextOffset ?? offset); }}>Next page</button> : null}
       </div>
       {correction?.scope===scope && access.canWrite && <MerchantCorrections key={scope} source={correction.source} accounts={names} buckets={dash.data.buckets} onClose={()=>setCorrection(null)}/>}
-      {categorizing ? <ImportCategorization key={session.spaceId} buckets={dash.data.buckets} onClose={() => setCategorizing(false)} /> : null}
+      {categorizing ? <ImportCategorization key={scope} buckets={dash.data.buckets}
+        accounts={dash.data.accounts.filter(account => account.spaceId === dash.data?.spaceId)}
+        initialAccountId={accountId} onClose={() => setCategorizing(false)} /> : null}
       {peopleFor ? <PeopleForm key={`${peopleFor.id}:${peopleFor.version}`} txn={peopleFor} onReload={setPeopleFor} onClose={() => setPeopleFor(null)} /> : null}
       {sourceFor ? <ImportSource txn={sourceFor} onClose={() => setSourceFor(null)} /> : null}
       {commentFor ? <CommentForm txn={commentFor} onClose={() => setCommentFor(null)} onSaved={(message) => { setNoteBad(false); setNote(message); setCommentFor(null); }} /> : null}
