@@ -56,7 +56,7 @@ export async function loadPlaidImport(source: PlaidImportSource, currency: strin
     }
     offset = history.nextOffset;
   }
-  throw new Error("This date range contains more than 500 bank entries. Go back to Connections and choose a shorter date range before reviewing the import.");
+  throw new Error("This date range contains more than 2,500 bank entries. Shorten the date range and preview again.");
 }
 
 type Brokerage = Omit<History, "transactions"> & {
