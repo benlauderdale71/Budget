@@ -218,8 +218,8 @@ export function Home() {
       {dash.budget.warnings.filter((warning) => !warning.includes("identity")).map((warning) => <div key={warning} className="banner bad">{warning}</div>)}
       {Number(session.households.find((item) => item.id === session.householdId)?.is_demo) === 1 ? null : session.user?.onboardingStep !== "done" ? <article className="card">
         <h2>Setup</h2>
-        <p className="muted">Continue the saved setup. A bank connection is not required, and bank linking is not available.</p>
-        <p><Link to="/setup">Continue setup</Link></p>
+        <p className="muted">Bank linking is optional. Manage linked accounts on the Connections page.</p>
+        <div className="row"><Link to="/setup">Continue setup</Link><Link to="/providers">Bank connections</Link></div>
       </article> : <article className="card">
         <h2>Setup</h2>
         <p><Link to="/setup">Review optional setup</Link></p>

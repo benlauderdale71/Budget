@@ -271,7 +271,7 @@ export function Setup() {
           }, "Account saved.");
         }}>
           <h2>Accounts and opening balances</h2>
-          <p>Bank linking is not available. You can add accounts by hand and continue.</p>
+          <p>Add a budget account here, or manage linked bank accounts in <Link to="/providers">Connections</Link>.</p>
           <Field label="Account name"><input name="name" required /></Field>
           <Field label="Kind">
             <select name="kind" defaultValue="checking">
@@ -294,8 +294,8 @@ export function Setup() {
       {step === "import" ? (
         <section className="card">
           <h2>Import</h2>
-          <p>Bank linking is not available. You can continue. A file import is optional and stays on the import page.</p>
-          <p><Link to="/import">Open import</Link></p>
+          <p>Import posted bank transactions from Connections or upload a file. You can also skip this step.</p>
+          <div className="row"><Link to="/providers">Bank connections</Link><Link to="/import">Import a file</Link></div>
           <button type="button" className="btn" disabled={busy} onClick={() => void save({ skip: "import", step: "categories" }, "Import skipped.")}>Skip this step</button>
         </section>
       ) : null}
