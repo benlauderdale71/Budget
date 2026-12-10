@@ -1,10 +1,10 @@
 import { BankStatementPdf } from "./BankStatementPdf.js";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { CsvSourceDetails, type SourceCell } from "../CsvSourceDetails.js";
-import { Link } from "react-router-dom";
+import { Link, useLocation } from "react-router-dom";
 import { BankConnection } from "./BankConnection.js";
 import { FinancialConnector } from "./FinancialConnector.js";
-import { PlaidConnection } from "./PlaidConnection.js";
+import { loadPlaidImport, PlaidConnection, type PlaidImportSource } from "./PlaidConnection.js";
 import { LiveMessageTests } from "./LiveMessageTests.js";
 import { api, clearLocalSession, downloadBlob, downloadFile } from "../api.js";
 import { backupForDevice, createVaultKey, openBackup, sealBackup } from "../vault-crypto.js";
@@ -236,6 +236,12 @@ function columnValue(data: FormData, name: string) {
 }
 
 export function ImportPage() {
+  const location = useLocation();
+  const source = (location.state as { plaidImport?: PlaidImportSource } | null)?.plaidImport;
+  return <ImportWorkspace key={location.key} source={source} />;
+}
+
+function ImportWorkspace({ source }: { source?: PlaidImportSource }) {
   const session = useSession();
   const access = useAccess();
   const previewRef = useRef<HTMLHeadingElement>(null);
@@ -243,6 +249,8 @@ export function ImportPage() {
   const confirmFromAction = useRef(false);
   const accounts = useLoad(() => api<Dashboard>(scoped(session.householdId, "/dashboard", session.spaceId)), [session.householdId, session.spaceId, session.tick]);
   const spaceId = session.spaceId ?? accounts.data?.spaceId;
+  const plaidSource = source && source.userId === session.user?.id && source.householdId === session.householdId && source.spaceId === spaceId ? source : undefined;
+  const [plaidLoading, setPlaidLoading] = useState(false);
   useEffect(() => { if (accounts.data?.spaceId) session.adoptSpace(accounts.data.spaceId); }, [accounts.data?.spaceId]);
   const recent = useLoad(() => spaceId
     ? api<{ batch: { id: string; status: string; note: string; commit: Record<string, unknown> | null } | null }>(scoped(session.householdId, "/import/recent", spaceId))
@@ -278,7 +286,7 @@ export function ImportPage() {
     });
   }
   async function commit(batchId: string, body: Record<string, unknown>) {
-    const saved = await api<{ note: string; created: number; duplicate: boolean }>(scoped(session.householdId, `/import/${batchId}/commit`), { method: "POST", body: JSON.stringify(body) });
+    const saved = await api<{ note: string; created: number; duplicate: boolean }>(scoped(session.householdId, `/import/${batchId}/commit`), { method: "POST", body: JSON.stringify(body) }, plaidSource ? { queue: false } : undefined);
     confirmFromAction.current = true;
     setCommitted({ batchId, body, note: saved.note });
     session.bump();
@@ -300,7 +308,7 @@ export function ImportPage() {
           spaceId: accounts.data?.spaceId,
           accountId: importAccountId,
           ...options,
-        }) });
+        }) }, plaidSource ? { queue: false } : undefined);
         if(source!==previewScope.current)return;
         const chosen: number[] = [];
         for (const group of next.groups) {
@@ -317,7 +325,7 @@ export function ImportPage() {
         setTransferChoices({}); setPreviewPage(0); setOnlyAttention(false);
   }
   return (
-    <Page title="Import" lede="Choose a source, map the columns that exist, preview every row, and confirm. Categories, notes, tags, and splits are kept when the file has them. Fields that are missing stay blank.">
+    <Page title="Import" lede={plaidSource ? "Choose a budget account, review the posted transactions, and confirm the rows you want to add." : "Choose a source, map the columns that exist, preview every row, and confirm. Categories, notes, tags, and splits are kept when the file has them. Fields that are missing stay blank."}>
       <p>Uploading a list of bills or due dates? <Link to="/bills/import">Import bills from an image, PDF, CSV or Excel file</Link>.</p>
       <ol className="wizard-steps" aria-label="Import steps">
         <li aria-current={step === "Source" ? "step" : undefined}>1. Source and columns</li>
@@ -328,6 +336,23 @@ export function ImportPage() {
       {form.error ? <Notice kind="bad">{form.error}</Notice> : null}
       {recent.error ? <Notice kind="bad">{recent.error}</Notice> : null}
       <form className="card" onSubmit={(event) => form.run(event, async () => {
+        if (plaidSource) {
+          const account = accounts.data?.accounts.find((item) => item.id === importAccountId && !item.archived);
+          if (!account || !access.canWrite || session.offline || plaidLoading) return;
+          const scope = previewScope.current;
+          setPreview(null);
+          setPlaidLoading(true);
+          try {
+            const text = await loadPlaidImport(plaidSource, account.currency);
+            if (scope !== previewScope.current) return;
+            await previewFile({ format: "csv", text, mapping: {
+              date: "Date", payee: "Payee", debit: "Debit", credit: "Credit", currency: "Currency", transactionId: "Transaction ID",
+            } });
+          } finally {
+            setPlaidLoading(false);
+          }
+          return;
+        }
         const data = new FormData(event.currentTarget);
         if(format==="pdf") return;
         const file = data.get("file") as File;
@@ -346,7 +371,14 @@ export function ImportPage() {
         await previewFile({profile:data.get("profile")||undefined,format:data.get("format"),text,mapping,dateOrder:data.get("dateOrder"),decimal:data.get("decimal"),inflowSign:data.get("inflowSign")});
       })}>
         <h2>Source</h2>
-        <Field label="Import into account"><select aria-label="Import into account" required value={importAccountId} onChange={(event) => { setImportAccountId(event.target.value); setPreview(null); }}><option value="">Choose the bank account for this file</option>{accounts.data?.accounts.filter((account) => !account.archived).map((account) => <option key={account.id} value={account.id}>{account.name}</option>)}</select></Field>
+        {plaidSource && <p>Plaid account <strong>{plaidSource.accountLabel}</strong> · {plaidSource.start} through {plaidSource.end}</p>}
+        <Field label="Import into account"><select aria-label="Import into account" required disabled={plaidLoading} value={importAccountId} onChange={(event) => { setImportAccountId(event.target.value); setPreview(null); }}><option value="">Choose a budget account</option>{accounts.data?.accounts.filter((account) => !account.archived).map((account) => <option key={account.id} value={account.id}>{account.name}</option>)}</select></Field>
+        {plaidSource ? <div className="row">
+          <button className="btn" type="submit" disabled={!importAccountId || !access.canWrite || session.offline || plaidLoading}>
+            {plaidLoading ? "Reading posted transactions…" : "Preview linked transactions"}
+          </button>
+          <Link to="/providers">Back to Connections</Link>
+        </div> : <>
         <Field label="Format"><select name="format" aria-label="Format" value={format} onChange={e=>{setFormat(e.target.value);setPreview(null);}}><option value="csv">CSV</option><option value="ofx">OFX / QFX</option><option value="qif">QIF</option><option value="pdf">Bank statements and screenshots</option></select></Field>
         {format==="pdf" ? <BankStatementPdf key={session.householdId+"/"+spaceId+"/"+importAccountId} url={scoped(session.householdId,"/import/statement-pdf",spaceId)} accountId={importAccountId} onEdit={()=>setPreview(null)} onPreview={text=>previewFile({format:"csv",text})}/> : <><fieldset>
         <legend>How to read the file</legend>
@@ -381,6 +413,7 @@ export function ImportPage() {
         </details>
         <Field label="File"><input name="file" type="file" required accept=".csv,.ofx,.qfx,.qif,text/csv,text/plain" aria-label="Import file" /></Field>
         <button className="btn" type="submit" disabled={!accounts.data || !access.canWrite}>Preview</button></>}
+        </>}
       </form>
       {preview ? <form className="card" style={{ marginTop: 16 }} onSubmit={(event) => form.run(event, async () => {
         if (!selected.length) throw new Error("Select at least one row. Nothing was imported.");
@@ -505,7 +538,7 @@ export function Providers() {
   return (
     <Page title="Connections" lede="Connect a data source, review its history, and choose what enters your ledger. Provider setup and delivery status are listed below.">
       <BankConnection key={session.householdId} />
-      <PlaidConnection key={`plaid:${session.householdId}`} />
+      <PlaidConnection key={`plaid:${session.householdId}:${dash.data?.spaceId ?? ""}`} spaceId={dash.data?.spaceId} />
       <FinancialConnector key={`${session.householdId}:${session.spaceId}`} />
       <article className="card" style={{ marginBottom: 12 }}>
         <h2>Sandbox bank</h2>

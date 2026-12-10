@@ -1692,8 +1692,12 @@ it("connects a Plaid institution and reads posted transactions and statement fie
       result = { access_token: body.public_token.replace("public", "access"), item_id: body.public_token.replace("public", "item") };
     } else if (url.pathname === "/transactions/get") {
       expect(body.access_token).toBe("access-fixture-1");
-      result = { accounts, transactions: [{ transaction_id: "one", account_id: "checking", date: f.today, name: "Fixture payee", amount: 2.50, pending: false, iso_currency_code: "USD" },
-        { transaction_id: "pending", account_id: "checking", date: f.today, name: "Pending payee", amount: 1, pending: true, iso_currency_code: "USD" }], total_transactions: 2 };
+      if (body.options.account_ids) expect(body.options.account_ids).toEqual(["checking"]);
+      result = { accounts: [...accounts, { ...accounts[0], account_id: "savings" }], transactions: [
+        { transaction_id: "one", account_id: "checking", date: f.today, name: "Fixture payee", amount: 2.50, pending: false, iso_currency_code: "USD" },
+        { transaction_id: "pending", account_id: "checking", date: f.today, name: "Pending payee", amount: 1, pending: true, iso_currency_code: "USD" },
+        { transaction_id: "other", account_id: "savings", date: f.today, name: "Savings only", amount: 20, pending: false, iso_currency_code: "USD" },
+      ], total_transactions: 3 };
     } else if (url.pathname === "/liabilities/get") {
       expect(body.access_token).toBe("access-fixture-2");
       result = { accounts, liabilities: { credit: [{ account_id: "checking", last_statement_balance: 125.5, minimum_payment_amount: 15, next_payment_due_date: addDays(f.today, 10) }] } };
@@ -1733,7 +1737,29 @@ it("connects a Plaid institution and reads posted transactions and statement fie
   const brokerage = await link("investments");
   expect((await f.call(path, f.helper.token)).data.connections).toEqual([]);
   const history = await f.call(`${path}/${activity}/refresh`, f.owner.token, {});
-  expect(history).toMatchObject({ status: 200, data: { transactions: [expect.objectContaining({ amountMinor: -250, currency: "USD" })] } });
+  expect(history).toMatchObject({ status: 200, data: { transactions: [
+    expect.objectContaining({ amountMinor: -250, currency: "USD" }),
+    expect.objectContaining({ accountId: "savings" }),
+  ] } });
+  const checkingHistory = await f.call(`${path}/${activity}/refresh`, f.owner.token, { accountId: "checking" });
+  expect(checkingHistory).toMatchObject({ status: 200, data: { accounts: [{ id: "checking" }], transactions: [history.data.transactions[0]] } });
+  const account = await f.call(`${f.root}/accounts`, f.owner.token, { name: "Budget checking", kind: "checking", spaceId: f.spaceId, currency: "USD" });
+  expect(account.status).toBe(201);
+  const bankRow = checkingHistory.data.transactions[0];
+  const preview = () => f.call(`${f.root}/import/preview`, f.owner.token, {
+    spaceId: f.spaceId, accountId: account.data.id, format: "csv",
+    mapping: { date: "Date", payee: "Payee", debit: "Debit", credit: "Credit", currency: "Currency", transactionId: "Transaction ID" },
+    text: `Date,Payee,Debit,Credit,Currency,Transaction ID\n${bankRow.date},${bankRow.payee},2.50,,USD,${bankRow.id}`,
+  });
+  const bankPreview = await preview();
+  expect(bankPreview).toMatchObject({ status: 200, data: { groups: [expect.objectContaining({ amountMinor: -250, duplicate: false })] } });
+  const ledgerRows = () => db.query("SELECT id FROM transactions WHERE account_id=$1 AND payee=$2", [account.data.id, bankRow.payee]);
+  expect(await ledgerRows()).toHaveLength(0);
+  const bankCommit = await f.call(`${f.root}/import/${bankPreview.data.batchId}/commit`, f.owner.token,
+    { accountId: account.data.id, rowNumbers: bankPreview.data.groups[0].rowNumbers });
+  expect(bankCommit).toMatchObject({ status: 200, data: { created: 1 } });
+  expect(await ledgerRows()).toHaveLength(1);
+  expect((await preview()).data.groups).toEqual([expect.objectContaining({ duplicate: true })]);
   const balance = await f.call(`${path}/${statements}/refresh`, f.owner.token, {});
   expect(balance.data.liabilities).toEqual([expect.objectContaining({ statementMinor: 12550, minimumMinor: 1500, scheduledMinor: null })]);
   const investments = await f.call(`${path}/${brokerage}/refresh`, f.owner.token, {});

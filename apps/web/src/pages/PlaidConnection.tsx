@@ -1,4 +1,5 @@
 import { lazy, Suspense, useState } from "react";
+import { Link } from "react-router-dom";
 import { toCsv } from "@budgetcents/domain/importers";
 import { api } from "../api.js";
 import { saveTextFile } from "../device-suite.js";
@@ -14,6 +15,50 @@ type Debt = { name: string; mask: string | null; currency: string | null; statem
   minimumMinor: number | null; scheduledMinor: number | null; dueDate: string | null };
 type History = { start: string; end: string; nextOffset: number | null; accounts: { id: string; name: string; mask: string | null }[];
   transactions: { id: string; accountId: string; date: string; payee: string; amountMinor: number; currency: string }[] };
+export type PlaidImportSource = {
+  householdId: string;
+  userId: string;
+  spaceId: string;
+  connectionId: string;
+  accountId: string;
+  accountLabel: string;
+  start: string;
+  end: string;
+};
+
+function bankCsv(rows: History["transactions"]) {
+  return toCsv(rows.map((row) => ({
+    Date: row.date, Payee: row.payee,
+    Debit: row.amountMinor < 0 ? decimal(-row.amountMinor, row.currency) : "",
+    Credit: row.amountMinor > 0 ? decimal(row.amountMinor, row.currency) : "", Currency: row.currency,
+    "Transaction ID": row.id,
+  })));
+}
+
+export async function loadPlaidImport(source: PlaidImportSource, currency: string) {
+  const path = scoped(source.householdId, `/providers/plaid/${encodeURIComponent(source.connectionId)}/refresh`);
+  const rows = new Map<string, History["transactions"][number]>();
+  let offset = 0;
+  for (let page = 0; page < 5; page++) {
+    const history = await api<History>(path, {
+      method: "POST",
+      cache: "no-store",
+      body: JSON.stringify({ start: source.start, end: source.end, offset, accountId: source.accountId }),
+    }, { queue: false });
+    for (const row of history.transactions) {
+      if (row.accountId !== source.accountId) continue;
+      if (row.currency !== currency) throw new Error("Choose a budget account with the same currency as the Plaid transactions.");
+      rows.set(row.id, row);
+    }
+    if (history.nextOffset == null) {
+      if (!rows.size) throw new Error("Plaid returned no posted transactions for this account and date range.");
+      return bankCsv([...rows.values()]);
+    }
+    offset = history.nextOffset;
+  }
+  throw new Error("This date range contains more than 500 bank entries. Go back to Connections and choose a shorter date range before reviewing the import.");
+}
+
 type Brokerage = Omit<History, "transactions"> & {
   positions: { accountId: string; symbol: string | null; name: string; assetClass: string; cashEquivalent: boolean; quantity: number | null; basisMinor: number | null;
     priceMinor: number | null; valueMinor: number | null; pricedOn: string | null; currency: string | null }[];
@@ -23,7 +68,7 @@ type Brokerage = Omit<History, "transactions"> & {
 };
 type Snapshot = { observedAt: string } & ({ liabilities: Debt[] } | History | Brokerage);
 
-export function PlaidConnection() {
+export function PlaidConnection({ spaceId }: { spaceId?: string }) {
   const session = useSession();
   const access = useAccess();
   const path = scoped(session.householdId, "/providers/plaid");
@@ -37,7 +82,7 @@ export function PlaidConnection() {
   const state = useLoad(() => api<{ configured: boolean; env: string | null; connections: Connection[] }>(path, { cache: "no-store" }), [path, tick]);
   return <details className="card">
     <summary>Plaid bank and credit connections</summary>
-    <p>Authorize an institution in Plaid. Bank history can be reviewed and exported for the existing import workflow. Credit statements show what the institution reports.</p>
+    <p>Authorize an institution in Plaid. Review and import posted transactions to see them in Activity and reports. Credit statements show what the institution reports.</p>
     {state.error && <ErrorNote message={state.error} onRetry={() => reload((value) => value + 1)} />}
     {form.error && <ErrorNote message={form.error} />}
     {note && <Notice>{note}</Notice>}
@@ -68,12 +113,13 @@ export function PlaidConnection() {
         finally { setBusy(false); }
       }}>Finish after authorizing</button>}
     </>}
-    {state.data?.connections.map((connection) => <PlaidItem key={connection.id} connection={connection} path={path} onRemoved={() => reload((value) => value + 1)} />)}
+    {state.data?.connections.map((connection) => <PlaidItem key={connection.id} connection={connection} path={path} spaceId={spaceId} onRemoved={() => reload((value) => value + 1)} />)}
   </details>;
 }
 
-function PlaidItem({ connection, path, onRemoved }: { connection: Connection; path: string; onRemoved: () => void }) {
+function PlaidItem({ connection, path, spaceId, onRemoved }: { connection: Connection; path: string; spaceId?: string; onRemoved: () => void }) {
   const session = useSession();
+  const access = useAccess();
   const [snapshot, setSnapshot] = useState<Snapshot>();
   const [busy, setBusy] = useState(false);
   const [account, selectAccount] = useState("");
@@ -97,11 +143,17 @@ function PlaidItem({ connection, path, onRemoved }: { connection: Connection; pa
   const brokerage = snapshot && "positions" in snapshot ? snapshot : undefined;
   const debts = snapshot && "liabilities" in snapshot ? snapshot.liabilities : undefined;
   const rows = history?.transactions.filter((row) => row.accountId === account) ?? [];
+  const sourceAccount = history?.accounts.find((item) => item.id === account);
+  const importSource: PlaidImportSource | null = history && sourceAccount && session.user && spaceId ? {
+    householdId: session.householdId, userId: session.user.id, spaceId, connectionId: connection.id, accountId: sourceAccount.id,
+    accountLabel: sourceAccount.name + (sourceAccount.mask ? ` •••• ${sourceAccount.mask}` : ""),
+    start: history.start, end: history.end,
+  } : null;
   const money = (minor: number | null, code: string | null) => minor == null || code == null ? "Unavailable" : <Money minor={minor} currency={code} />;
   return <section className="card"><h3>{connection.institution}</h3>
     {connection.env === "sandbox" && <p>Sandbox connection</p>}
     {error && <ErrorNote message={error} />}
-    {connection.product === "investments" && !hidden && <div className="row">
+    {connection.product !== "liabilities" && !hidden && <div className="row">
       <Field label="Activity from"><input type="date" value={rangeStart} max={rangeEnd || todayISO()} onChange={(event) => setRangeStart(event.target.value)} /></Field>
       <Field label="Activity through"><input type="date" value={rangeEnd} min={rangeStart} max={todayISO()} onChange={(event) => setRangeEnd(event.target.value)} /></Field>
     </div>}
@@ -123,18 +175,16 @@ function PlaidItem({ connection, path, onRemoved }: { connection: Connection; pa
       <span>Minimum payment {money(debt.minimumMinor, debt.currency)} · Next scheduled loan payment {money(debt.scheduledMinor, debt.currency)} · Due {debt.dueDate ?? "Unavailable"}</span>
     </li>)}</ul> : <p>No statement data was returned for this connection.</p>)}
     {history && !hidden && <>
-      <p>Posted history from {history.start} through {history.end}. Choose one account before exporting.</p>
+      <p>Posted history from {history.start} through {history.end}. Choose the source account to review it for import.</p>
       <Field label="Account to review"><select value={account} onChange={(event) => selectAccount(event.target.value)}><option value="">Choose an account</option>
         {history.accounts.map((item) => <option key={item.id} value={item.id}>{item.name}{item.mask ? ` •••• ${item.mask}` : ""}</option>)}
       </select></Field>
       {account && <p>{rows.length} posted rows on this page.</p>}
       {rows.length > 0 && <ul className="workspace-list">{rows.slice(0, 20).map((row) => <li key={row.id}>{row.date} · {row.payee} · <Money minor={row.amountMinor} currency={row.currency} /></li>)}</ul>}
-      <button type="button" className="btn-secondary" disabled={!rows.length || busy} onClick={() => saveTextFile(toCsv(rows.map((row) => ({
-        Date: row.date, Payee: row.payee,
-        Debit: row.amountMinor < 0 ? decimal(-row.amountMinor, row.currency) : "",
-        Credit: row.amountMinor > 0 ? decimal(row.amountMinor, row.currency) : "", Currency: row.currency,
-        "Transaction ID": row.id,
-      }))), "plaid-posted-transactions.csv", "text/csv")}>Download CSV for selected account</button>
+      <div className="row">
+        {importSource && access.canWrite && !busy && !session.offline && <Link className="btn" to="/import" state={{ plaidImport: importSource }}>Review import in budget</Link>}
+        <button type="button" className="btn-secondary" disabled={!rows.length || busy} onClick={() => saveTextFile(bankCsv(rows), "plaid-posted-transactions.csv", "text/csv")}>Download CSV for selected account</button>
+      </div>
       {history.nextOffset != null && <button type="button" className="btn-quiet" disabled={busy} onClick={() => void refresh(history)}>Next history page</button>}
     </>}
     {brokerage && !hidden && <>
