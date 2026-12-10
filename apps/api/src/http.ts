@@ -593,7 +593,7 @@ export function createApp(db: Database) {
       upcoming: guide.events,
       goals: goals.map((goal) => ({ ...goal, availableMinor: loaded.budget.buckets.find((row) => row.bucketId === goal.bucket_id)?.availableMinor ?? 0 })),
       alerts,
-      recent: loaded.input.transactions.slice(-8).reverse(),
+      recent: [...loaded.input.transactions].sort(compareTransactionDateDesc).slice(0, 8),
       reviewCount: loaded.input.transactions.filter((txn) => txn.reviewStatus === "needs_review").length,
       labelMode: loaded.member.labelMode,
       funding: fundingFor(loaded),
@@ -687,7 +687,7 @@ export function createApp(db: Database) {
         const payee = a.payee.localeCompare(b.payee);
         if (payee !== 0) return payee;
       }
-      return a.date === b.date ? b.id.localeCompare(a.id) : a.date < b.date ? 1 : -1;
+      return compareTransactionDateDesc(a, b);
     });
     const offset = Math.max(0, Number(c.req.query("offset") ?? 0) || 0);
     const limitN = Math.min(200, Math.max(1, Number(c.req.query("limit") ?? 50) || 50));
@@ -3189,6 +3189,10 @@ export function createApp(db: Database) {
   });
 
   return Object.assign(app, { pollBanks });
+}
+
+function compareTransactionDateDesc(a: Transaction, b: Transaction): number {
+  return a.date === b.date ? b.id.localeCompare(a.id) : a.date < b.date ? 1 : -1;
 }
 
 function cleanImportColumns(mapping: Record<string, string> | undefined): ColumnMap {
