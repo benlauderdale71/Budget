@@ -204,6 +204,42 @@ describe("authorization, validation, and idempotency", () => {
     return { token, hid, spaceId: dash.body.spaceId as string, buckets: dash.body.buckets as { id: string; name: string }[] };
   }
 
+  it("shows the eight latest transactions by date on the dashboard", async () => {
+    const api = await app();
+    const owner = await household(api, "recent-activity@example.com");
+    const root = `/api/households/${owner.hid}`;
+    const headers = auth(owner.token);
+    const groceries = owner.buckets.find((bucket) => bucket.name === "Groceries")!;
+    const account = await json(await api.request(`${root}/accounts`, {
+      method: "POST", headers,
+      body: JSON.stringify({ spaceId: owner.spaceId, name: "Checking", kind: "checking" }),
+    }));
+    expect(account.status).toBe(201);
+
+    for (const [index, day] of [10, 1, 8, 4, 7, 10, 5, 3, 6, 2, 9].entries()) {
+      const date = `2026-11-${String(day).padStart(2, "0")}`;
+      const posted = await json(await api.request(`${root}/transactions`, {
+        method: "POST", headers,
+        body: JSON.stringify({
+          date, accountId: account.body.id, amountMinor: -500, type: "expense", payee: `Purchase ${index + 1}`,
+          bankStatus: "posted", splits: [{ bucketId: groceries.id, amountMinor: 500, role: "expense" }],
+        }),
+      }));
+      expect(posted.status).toBe(201);
+    }
+
+    const dashboard = await json(await api.request(`${root}/dashboard?asOf=2026-11-10&evaluate=0`, { headers }));
+    const activity = await json(await api.request(`${root}/transactions?asOf=2026-11-10&limit=8`, { headers }));
+    expect(dashboard.status).toBe(200);
+    expect(activity.status).toBe(200);
+    expect(dashboard.body.recent.map((row: { date: string }) => row.date)).toEqual([
+      "2026-11-10", "2026-11-10", "2026-11-09", "2026-11-08",
+      "2026-11-07", "2026-11-06", "2026-11-05", "2026-11-04",
+    ]);
+    expect(dashboard.body.recent.map((row: { id: string }) => row.id))
+      .toEqual(activity.body.transactions.map((row: { id: string }) => row.id));
+  });
+
   it("does not let an admin reset another household or a private space, and keeps transactions", async () => {
     const api = await app();
     const owner = await household(api, "owner-reset@example.com");
