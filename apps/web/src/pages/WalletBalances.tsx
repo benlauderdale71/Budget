@@ -5,6 +5,7 @@ import { scoped, useSession } from "../session.js";
 import { ErrorNote, Field, Page } from "../ui.js";
 import { WorkspaceLibrary } from "./PlanningWorkspace.js";
 import { CoinbaseWallets } from "./CoinbaseWallets.js";
+import { CryptoComWallets } from "./CryptoComWallets.js";
 
 type Wallet = WalletBook["wallets"][number];
 type Balance = { unit: string; decimals: number; smallestUnits: string; pendingDelta: string | null; observedAt: string; source: string; slot?: number; block?: string };
@@ -20,6 +21,7 @@ export function WalletBalances() {
         remove={() => change({ ...value, wallets: value.wallets.filter((row) => row.key !== wallet.key) })} />)}
       <button type="button" className="btn-secondary" disabled={value.wallets.length >= 25} onClick={() => change({ ...value, wallets: [...value.wallets, { key: crypto.randomUUID(), label: "", chain: "bitcoin", address: "" }] })}>Add address</button>
     </section><CoinbaseWallets key={record?.id ?? "new"} bookId={dirty ? undefined : record?.id} wallets={value.wallets} /></>} />
+    <CryptoComWallets key={`${s.householdId}:${s.spaceId}`} />
   </Page>;
 }
 

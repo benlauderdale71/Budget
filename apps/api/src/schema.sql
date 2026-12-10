@@ -521,6 +521,27 @@ CREATE TABLE IF NOT EXISTS wallet_exchange_matches (
   PRIMARY KEY(household_id,user_id,exchange_id),
   UNIQUE(household_id,user_id,chain,hash,public_address)
 );
+CREATE TABLE IF NOT EXISTS wallet_provider_sync (
+  household_id text NOT NULL REFERENCES households(id) ON DELETE CASCADE,
+  space_id text NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+  user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  provider text NOT NULL CHECK (provider IN ('coinbase','crypto-app','crypto-exchange')),
+  sealed_key text NOT NULL,
+  generation text NOT NULL,
+  sealed_snapshot text,
+  last_success_at text,
+  lease_until text,
+  lease_token text,
+  next_attempt_at text NOT NULL,
+  failures integer NOT NULL DEFAULT 0,
+  last_error text,
+  needs_key boolean NOT NULL DEFAULT false,
+  PRIMARY KEY (household_id,space_id,user_id,provider)
+);
+CREATE INDEX IF NOT EXISTS wallet_provider_sync_due ON wallet_provider_sync(next_attempt_at);
+INSERT INTO wallet_provider_sync (household_id,space_id,user_id,provider,sealed_key,generation,next_attempt_at)
+SELECT household_id,space_id,user_id,'coinbase',sealed_key,created_at,created_at FROM wallet_exchange_connections
+ON CONFLICT DO NOTHING;
 CREATE INDEX IF NOT EXISTS portfolio_capture_due ON portfolio_capture_settings(next_attempt_at);
 CREATE TABLE IF NOT EXISTS portfolio_captures (
   account_id text NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,

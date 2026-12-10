@@ -1,11 +1,14 @@
 import { createPrivateKey, randomBytes, sign } from "node:crypto";
 import type { Context, Hono } from "hono";
+import { bodyLimit } from "hono/body-limit";
 import { z } from "zod";
 import type { Database } from "../db.js";
 import { nowIso } from "../crypto.js";
 import { ApiError, assertWrite, loadSpace, lockHousehold, type Actor } from "../finance.js";
 import { publicWallet } from "../wallet-balances.js";
-import { openProviderSecret, providerKey, sealProviderSecret } from "./secrets.js";
+import { openProviderSecret, providerKey } from "./secrets.js";
+import { cryptoComKey, readCryptoApp, readCryptoExchange } from "./crypto-com-wallet.js";
+import { deleteWallet, refreshWallet, savedWallet, saveWallet, walletContext, walletStatus, type Snapshot, type WalletProvider, type WalletScope } from "./wallet-sync.js";
 
 const route = "/api/households/:hid/coinbase-wallet";
 const host = "api.coinbase.com";
@@ -39,17 +42,18 @@ async function coinbase<T>(request: typeof fetch, key: Key, path: string, schema
   const response = await request(`https://${host}${path}${query ? "?" + query : ""}`, {
     ...options(), headers: { Authorization: authorization, Accept: "application/json" },
   }).catch(() => null);
+  if (response?.status === 401 || response?.status === 403) throw new ApiError(422, "Coinbase refused the key. Check the portfolio and IP restrictions, or replace the view-only key.");
   if (!response?.ok) throw new ApiError(response?.status === 429 ? 429 : 502, "Coinbase could not return data. Check the view-only key and portfolio.");
   const result = schema.safeParse(await response.json().catch(() => null));
   if (!result.success) throw new ApiError(502, "Coinbase returned an unsupported response.");
   return result.data;
 }
 
-async function verifyKey(request: typeof fetch, key: Key) {
+async function verifyKey(request: typeof fetch, key: Key, invalidPermissions: 400 | 422 = 400) {
   const permissions = await coinbase(request, key, "/api/v3/brokerage/key_permissions",
     z.object({ can_view: z.boolean(), can_trade: z.boolean(), can_transfer: z.boolean() }));
   if (!permissions.can_view || permissions.can_trade || permissions.can_transfer) {
-    throw new ApiError(400, "Use a Coinbase key with View enabled and Trade and Transfer disabled.");
+    throw new ApiError(invalidPermissions, "Use a Coinbase key with View enabled and Trade and Transfer disabled.");
   }
 }
 
@@ -59,6 +63,24 @@ function nextPage(value: string | null | undefined, intendedPath: string) {
   const cursor = identifier.safeParse(url.searchParams.get("starting_after"));
   return url.origin === `https://${host}` && url.pathname === intendedPath && cursor.success ? cursor.data : null;
 }
+
+async function readCoinbaseBalances(raw: unknown, request: typeof fetch, invalidPermissions: 400 | 422 = 422): Promise<Snapshot> {
+  const key = credentials.parse(raw);
+  await verifyKey(request, key, invalidPermissions);
+  const path = "/v2/accounts";
+  const result = await coinbase(request, key, path, z.object({ data: z.array(account).max(100), pagination }),
+    new URLSearchParams({ limit: "50" }));
+  const active = result.data.filter(row => /[1-9]/.test(row.balance.amount)).slice(0, 6);
+  const activity = await Promise.allSettled(active.map(async row => {
+    const href = `/v2/accounts/${row.id}/transactions`;
+    const history = await coinbase(request, key, href, z.object({ data: z.array(transaction).max(100), pagination }), new URLSearchParams({ limit: "25" }));
+    return [row.id, { activity: history.data, next: nextPage(history.pagination?.next_uri, href) }] as const;
+  }));
+  return { accounts: result.data, next: nextPage(result.pagination?.next_uri, path), observedAt: nowIso(),
+    coinbaseActivity: Object.fromEntries(activity.flatMap(row => row.status === "fulfilled" ? [row.value] : [])) };
+}
+
+export const walletReaders = { coinbase: readCoinbaseBalances, "crypto-app": readCryptoApp, "crypto-exchange": readCryptoExchange };
 
 function units(text: string, scale: number) {
   const [whole, fraction = ""] = text.replace(/^-/, "").split(".");
@@ -106,15 +128,15 @@ async function confirmWithdrawal(request: typeof fetch, wallet: z.infer<typeof p
 
 export function mountCoinbaseWallet(app: Hono, db: Database, actor: (c: Context) => Promise<Actor>, limit: (key: string, max: number) => void,
   request: typeof fetch = (...args) => fetch(...args)) {
-  const read = async (c: Context) => {
+  const read = async (c: Context, provider: WalletProvider = "coinbase") => {
     const me = await actor(c), hid = c.req.param("hid")!;
     if (me.privacyMode) throw new ApiError(403, "Show amounts to use exchange balances.");
     const loaded = await loadSpace(db, me, hid, c.req.query("spaceId"));
-    const scope = [hid, loaded.spaceId, me.id];
-    const [connection] = await db.query<{ sealed_key: string; created_at: string }>(
-      "SELECT sealed_key,created_at FROM wallet_exchange_connections WHERE household_id=$1 AND space_id=$2 AND user_id=$3", scope);
+    const scope: [string, string, string] = [hid, loaded.spaceId, me.id];
+    const walletScope: WalletScope = [...scope, provider];
+    const connection = await savedWallet(db, walletScope);
     c.header("Cache-Control", "no-store");
-    return { me, hid, loaded, scope, connection, context: `coinbase:${scope.join(":")}` };
+    return { me, hid, loaded, scope, walletScope, connection, context: walletContext(walletScope) };
   };
   const unlock = async (state: Awaited<ReturnType<typeof read>>) => {
     if (!state.connection) throw new ApiError(404, "Connect Coinbase first.");
@@ -126,32 +148,44 @@ export function mountCoinbaseWallet(app: Hono, db: Database, actor: (c: Context)
     const state = await read(c);
     const matches = await db.query(`SELECT exchange_id,chain,hash,public_address,quantity,observed_at FROM wallet_exchange_matches
       WHERE household_id=$1 AND space_id=$2 AND user_id=$3 ORDER BY observed_at DESC LIMIT 50`, state.scope);
-    return c.json({ connected: Boolean(state.connection), matches });
+    return c.json({ ...walletStatus(state.connection, state.walletScope), matches });
   });
-  app.post(route, async (c) => {
+  app.post(route, bodyLimit({ maxSize: 6000 }), async (c) => {
     const state = await read(c);
     assertWrite(state.loaded.member);
     limit(`coinbase-connect:${state.me.id}`, 4);
     providerKey();
-    const key = credentials.extend({ consent: z.literal(true) }).parse(await c.req.json());
-    await verifyKey(request, key);
+    const form = z.object({ name: z.string().trim(), pem: z.string(), consent: z.boolean() }).safeParse(await c.req.json().catch(() => null));
+    if (!form.success || !form.data.consent) throw new ApiError(400, "Confirm read-only access before connecting Coinbase.");
+    if (!keyName.safeParse(form.data.name).success) throw new ApiError(400, "Enter the Coinbase CDP key name that starts with organizations/ and contains /apiKeys/.");
+    const parsed = credentials.safeParse(form.data);
+    if (!parsed.success) throw new ApiError(400, "Paste the ECDSA private key from Coinbase. It starts with -----BEGIN and ends with -----END.");
+    const key = parsed.data;
+    const snapshot = await readCoinbaseBalances(key, request, 400);
     await db.tx(async () => {
       await lockHousehold(db, state.hid);
       assertWrite((await loadSpace(db, state.me, state.hid, state.loaded.spaceId)).member);
-      const [saved] = await db.query(`INSERT INTO wallet_exchange_connections(household_id,space_id,user_id,sealed_key,created_at)
-        VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING RETURNING user_id`,
-      [...state.scope, sealProviderSecret(JSON.stringify({ name: key.name, pem: key.pem }), state.context), nowIso()]);
-      if (!saved) throw new ApiError(409, "Disconnect the current Coinbase key before connecting another one.");
+      if ((await savedWallet(db, state.walletScope))?.generation !== state.connection?.generation)
+        throw new ApiError(409, "This connection changed. Reopen Wallets and try again.");
+      await saveWallet(db, state.walletScope, key, snapshot);
+      await db.query("DELETE FROM wallet_exchange_connections WHERE household_id=$1 AND space_id=$2 AND user_id=$3", state.scope);
     });
-    return c.json({ connected: true }, 201);
+    return c.json(walletStatus(await savedWallet(db, state.walletScope), state.walletScope), 201);
   });
   app.delete(route, async (c) => {
     const state = await read(c);
     await db.tx(async () => {
       await lockHousehold(db, state.hid);
+      await deleteWallet(db, state.walletScope);
       await db.query("DELETE FROM wallet_exchange_connections WHERE household_id=$1 AND space_id=$2 AND user_id=$3", state.scope);
     });
     return c.json({ connected: false });
+  });
+  app.post(`${route}/refresh`, async (c) => {
+    const state = await read(c);
+    assertWrite(state.loaded.member);
+    limit(`coinbase-read:${state.me.id}`, 15);
+    return c.json(await refreshWallet(db, state.walletScope, readCoinbaseBalances, { immediate: true, request }));
   });
   app.get(`${route}/balances`, async (c) => {
     const state = await read(c);
@@ -206,5 +240,48 @@ export function mountCoinbaseWallet(app: Hono, db: Database, actor: (c: Context)
       }
       return { matched: true, hash };
     }));
+  });
+
+  const cryptoRoute = "/api/households/:hid/crypto-com-wallet/:kind";
+  async function cryptoState(c: Context) {
+    const kind = c.req.param("kind");
+    if (kind !== "crypto-app" && kind !== "crypto-exchange") throw new ApiError(404, "Wallet provider not found.");
+    return read(c, kind);
+  }
+  app.get(cryptoRoute, async c => {
+    const state = await cryptoState(c);
+    return c.json(walletStatus(state.connection, state.walletScope));
+  });
+  app.post(cryptoRoute, bodyLimit({ maxSize: 3000 }), async c => {
+    const state = await cryptoState(c);
+    assertWrite(state.loaded.member);
+    limit(`crypto-connect:${state.me.id}`, 4);
+    providerKey();
+    const input = cryptoComKey.extend({ consent: z.literal(true) }).safeParse(await c.req.json().catch(() => null));
+    if (!input.success) throw new ApiError(400, "Enter the API key and secret from the selected Crypto.com account and confirm read-only access.");
+    const key = { key: input.data.key, secret: input.data.secret };
+    const snapshot = await walletReaders[state.walletScope[3]](key, request);
+    await db.tx(async () => {
+      await lockHousehold(db, state.hid);
+      assertWrite((await loadSpace(db, state.me, state.hid, state.loaded.spaceId)).member);
+      if ((await savedWallet(db, state.walletScope))?.generation !== state.connection?.generation)
+        throw new ApiError(409, "This connection changed. Reopen Wallets and try again.");
+      await saveWallet(db, state.walletScope, key, snapshot);
+    });
+    return c.json(walletStatus(await savedWallet(db, state.walletScope), state.walletScope), 201);
+  });
+  app.post(`${cryptoRoute}/refresh`, async c => {
+    const state = await cryptoState(c);
+    assertWrite(state.loaded.member);
+    limit(`crypto-read:${state.me.id}`, 15);
+    return c.json(await refreshWallet(db, state.walletScope, walletReaders[state.walletScope[3]], { immediate: true, request }));
+  });
+  app.delete(cryptoRoute, async c => {
+    const state = await cryptoState(c);
+    await db.tx(async () => {
+      await lockHousehold(db, state.hid);
+      await deleteWallet(db, state.walletScope);
+    });
+    return c.json({ connected: false });
   });
 }
