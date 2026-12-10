@@ -11,6 +11,7 @@ export type Snapshot = {
   next: string | null;
   observedAt: string;
   recent?: { id: string; date: string; label: string; amount: string | null; currency: string | null }[];
+  activityError?: string;
   coinbaseActivity?: Record<string, { activity: { id: string; type: string; status: string; created_at: string;
     amount: { amount: string; currency: string }; network?: { hash?: string | null } | null }[]; next: string | null }>;
 };

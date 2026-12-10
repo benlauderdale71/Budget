@@ -33,6 +33,13 @@ it("signs the Crypto.com App read requests and preserves decimal balances", asyn
   expect(snapshot.accounts.map(account => account.balance.amount)).toEqual(["0.123456789012345678", "12.90"]);
   expect(snapshot.recent?.[0]).toMatchObject({ id: "transaction-1", amount: "12.90", date: stamp });
   expect(request).toHaveBeenCalledTimes(3);
+  const withoutHistory = await readCryptoApp(credentials, (input, options) =>
+    new URL(String(input)).pathname === "/v1/transactions"
+      ? Promise.resolve(new Response(null, { status: 403 }))
+      : request(input, options));
+  expect(withoutHistory.accounts).toEqual(snapshot.accounts);
+  expect(withoutHistory.recent).toEqual([]);
+  expect(withoutHistory.activityError).toContain("recent activity");
 });
 
 it("uses only the signed read endpoints for Crypto.com Exchange", async () => {

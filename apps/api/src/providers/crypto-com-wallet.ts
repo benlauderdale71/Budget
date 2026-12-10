@@ -10,6 +10,8 @@ const currency = z.string().regex(/^[A-Za-z0-9._-]{2,24}$/);
 const amount = z.object({ amount: decimal, currency: currency.optional() });
 const id = z.string().min(1).max(160);
 const init = { redirect: "error" as const };
+const events = z.array(z.record(z.string(), z.unknown()));
+const activityError = "Crypto.com could not refresh recent activity. Any previously synced activity is still available.";
 
 function format<T>(schema: z.ZodType<T>, value: unknown): T {
   const result = schema.safeParse(value);
@@ -46,10 +48,14 @@ export async function readCryptoApp(raw: unknown, request: typeof fetch): Promis
     }
     return payload;
   }
-  const [crypto, fiat, history] = await Promise.all([read("/v1/crypto-account"), read("/v1/fiat-account"), read("/v1/transactions")]);
+  const [crypto, fiat, activity] = await Promise.all([
+    read("/v1/crypto-account"),
+    read("/v1/fiat-account"),
+    read("/v1/transactions").then(result => format(events.max(300), result.transactions)).catch(() => null),
+  ]);
   const wallets = format(z.array(z.object({ currency, balance: amount.optional(), available: amount.optional() })).max(1000), object(crypto.account).wallets);
-  const cash = format(z.array(z.object({ currency: currency.optional(), amount })).max(150), object(fiat.account).balances);
-  const activity = format(z.array(z.record(z.string(), z.unknown())).max(300), history.transactions);
+  const cash = fiat.account === null ? [] :
+    format(z.array(z.object({ currency: currency.optional(), amount })).max(150), object(fiat.account).balances);
   return { observedAt: new Date().toISOString(), next: null, accounts: [
     ...wallets.flatMap(row => {
       const value = row.balance ?? row.available;
@@ -60,7 +66,7 @@ export async function readCryptoApp(raw: unknown, request: typeof fetch): Promis
       const symbol = row.currency ?? row.amount.currency;
       return symbol ? [{ id: "fiat:" + symbol, name: symbol + " cash", balance: { amount: row.amount.amount, currency: symbol } }] : [];
     }),
-  ], recent: activity.flatMap(row => {
+  ], activityError: activity === null ? activityError : undefined, recent: (activity ?? []).flatMap(row => {
     const eventId = id.safeParse(row.id ?? row.transaction_id);
     if (!eventId.success) return [];
     const value = amount.safeParse(row.amount);
@@ -88,14 +94,16 @@ export async function readCryptoExchange(raw: unknown, request: typeof fetch): P
     return object(payload.result);
   }
   const now = Date.now();
-  const [balance, history] = await Promise.all([call("private/user-balance"), call("private/get-transactions", {
-    start_time: String(BigInt(now - 7 * 86_400_000) * 1_000_000n), end_time: String(BigInt(now) * 1_000_000n), limit: 100,
-  })]);
+  const [balance, history] = await Promise.all([
+    call("private/user-balance"),
+    call("private/get-transactions", {
+      start_time: String(BigInt(now - 7 * 86_400_000) * 1_000_000n), end_time: String(BigInt(now) * 1_000_000n), limit: 100,
+    }).then(result => format(events.max(100), result.data)).catch(() => null),
+  ]);
   const positions = z.array(z.object({ instrument_name: currency, quantity: decimal })).max(500);
   const groups = format(z.array(z.object({ position_balances: positions, isolated_positions: z.array(z.object({
     position_balances: positions, isolation_id: id,
   })).max(100).optional() })).max(100), balance.data);
-  const events = format(z.array(z.record(z.string(), z.unknown())).max(100), history.data);
   return { observedAt: new Date().toISOString(), next: null, accounts: groups.flatMap((row,i) => [
     ...row.position_balances.map(p => ({ id: "wallet:" + i + ":" + p.instrument_name, name: p.instrument_name,
       balance: { amount: p.quantity, currency: p.instrument_name } })),
@@ -103,7 +111,7 @@ export async function readCryptoExchange(raw: unknown, request: typeof fetch): P
       id: wallet.isolation_id + ":" + p.instrument_name, name: p.instrument_name + " isolated",
       balance: { amount: p.quantity, currency: p.instrument_name },
     }))),
-  ]), recent: events.flatMap(row => {
+  ]), activityError: history === null ? activityError : undefined, recent: (history ?? []).flatMap(row => {
     const journal = id.safeParse(row.journal_id);
     if (!journal.success) return [];
     return [{ id: [journal.data,row.event_timestamp_ns,row.isolation_id,row.instrument_name].join(":"),

@@ -6,6 +6,7 @@ import { ErrorNote, Field, useLoad } from "../ui.js";
 type Kind = "crypto-app" | "crypto-exchange";
 type State = { connected: boolean; lastSync: string | null; nextSync: string | null; error: string | null; needsKey: boolean;
   snapshot: { accounts: { id: string; name: string; balance: { amount: string; currency: string } }[];
+    activityError?: string;
     recent?: { id: string; date: string; label: string; amount: string | null; currency: string | null }[] } | null };
 
 export function CryptoComWallets() {
@@ -56,7 +57,7 @@ function CryptoComConnection({ kind }: { kind: Kind }) {
     {!data && !result.error && <p role="status">Loading connection status.</p>}
     {data && canWrite && (!data.connected || replace || data.needsKey) && <form onSubmit={connect} autoComplete="off">
       {kind === "crypto-app" ? <p>In the Crypto.com App, open More → Agent Key. Turn off Execute trades and copy the API key and secret. The provider sets the expiration date.</p> :
-        <p>In Crypto.com Exchange, open User Center → API. Create a key with Can Read enabled and trading and withdrawals disabled.</p>}
+        <p>In Crypto.com Exchange, open Manage Account → API Management. Create a key with Can Read enabled and trading and withdrawals disabled.</p>}
       <Field label="API key"><input name="crypto-provider-key" required minLength={12} maxLength={300} autoComplete="off" data-1p-ignore /></Field>
       <Field label="API secret"><input name="crypto-provider-secret" type="password" required minLength={12} maxLength={300} autoComplete="new-password" data-1p-ignore /></Field>
       <label><input type="checkbox" name="consent" required /> Allow Budget HQ Pro to sync balances and activity. I disabled write permissions on this key.</label>
@@ -73,6 +74,7 @@ function CryptoComConnection({ kind }: { kind: Kind }) {
       }}>Disconnect</button>
       {data.snapshot && <>
         <ul className="workspace-list">{data.snapshot.accounts.map(row => <li key={row.id}>{row.name} · {row.balance.amount} {row.balance.currency}</li>)}</ul>
+        {data.snapshot.activityError && <p role="status">{data.snapshot.activityError}</p>}
         {data.snapshot.recent?.length ? <details><summary>Recent activity</summary>
           <ul className="workspace-list">{data.snapshot.recent.slice(0, 40).map(row => <li key={row.id}>
             {row.date ? row.date.slice(0, 10) + " · " : ""}{row.label}{row.amount !== null && " · " + row.amount}
