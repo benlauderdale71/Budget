@@ -42,8 +42,9 @@ export async function loadPlaidImport(source: PlaidImportSource, currency: strin
   for (let page = 0; page < 5; page++) {
     const history = await api<History>(path, {
       method: "POST",
+      cache: "no-store",
       body: JSON.stringify({ start: source.start, end: source.end, offset, accountId: source.accountId }),
-    }, { queue: false, cache: "no-store" });
+    }, { queue: false });
     for (const row of history.transactions) {
       if (row.accountId !== source.accountId) continue;
       if (row.currency !== currency) throw new Error("Choose a budget account with the same currency as the Plaid transactions.");
