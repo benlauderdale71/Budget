@@ -216,13 +216,14 @@ export function mountPlaidRoutes(app: Hono, db: Database, actor: (c: Context) =>
     const end = body.end ?? observedAt.slice(0, 10), start = body.start ?? addDays(end, -89);
     if (end > observedAt.slice(0, 10) || start > end || start < addDays(end, -89)) throw new ApiError(400, "Choose a history range of up to 90 days through today.");
     const transaction = z.object({ transaction_id: z.string(), account_id: z.string(), date, name: z.string().max(500), amount, pending: z.boolean(), iso_currency_code: currency.nullish() });
-    const options = { count: 100, offset: body.offset, ...(body.accountId ? { account_ids: [body.accountId] } : {}) };
+    const count = body.accountId ? 500 : 100;
+    const options = { count, offset: body.offset, ...(body.accountId ? { account_ids: [body.accountId] } : {}) };
     const result = await requestPlaid(row.env, "/transactions/get", { ...access(row), start_date: start, end_date: end, options },
-      z.object({ accounts: z.array(account), transactions: z.array(transaction).max(100), total_transactions: z.number().int().nonnegative() }), request);
+      z.object({ accounts: z.array(account), transactions: z.array(transaction).max(count), total_transactions: z.number().int().nonnegative() }), request);
     await getConnection(hid, me.id, row.id);
     const selectedAccounts = result.accounts.filter((entry) => !body.accountId || entry.account_id === body.accountId);
     if (body.accountId && !selectedAccounts.length) throw new ApiError(400, "That Plaid account is no longer available. Refresh the connection and select it again.");
-    return c.json({ observedAt, start, end, nextOffset: body.offset + 100 < result.total_transactions ? body.offset + 100 : null,
+    return c.json({ observedAt, start, end, nextOffset: body.offset + count < result.total_transactions ? body.offset + count : null,
       accounts: selectedAccounts.map(({ account_id, name, mask }) => ({ id: account_id, name, mask: mask ?? null })),
       transactions: result.transactions.flatMap((txn) => txn.pending || !txn.amount || !txn.iso_currency_code || (body.accountId && txn.account_id !== body.accountId) ? [] : [{
         id: `plaid:${sha256(`${row.id}:${txn.transaction_id}`)}`, accountId: txn.account_id, date: txn.date, payee: txn.name,

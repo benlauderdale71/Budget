@@ -1692,12 +1692,17 @@ it("connects a Plaid institution and reads posted transactions and statement fie
       result = { access_token: body.public_token.replace("public", "access"), item_id: body.public_token.replace("public", "item") };
     } else if (url.pathname === "/transactions/get") {
       expect(body.access_token).toBe("access-fixture-1");
-      if (body.options.account_ids) expect(body.options.account_ids).toEqual(["checking"]);
+      if (body.options.account_ids) {
+        expect(body.options.account_ids).toEqual(["checking"]);
+        expect(body.options.count).toBe(500);
+      } else {
+        expect(body.options.count).toBe(100);
+      }
       result = { accounts: [...accounts, { ...accounts[0], account_id: "savings" }], transactions: [
         { transaction_id: "one", account_id: "checking", date: f.today, name: "Fixture payee", amount: 2.50, pending: false, iso_currency_code: "USD" },
         { transaction_id: "pending", account_id: "checking", date: f.today, name: "Pending payee", amount: 1, pending: true, iso_currency_code: "USD" },
         { transaction_id: "other", account_id: "savings", date: f.today, name: "Savings only", amount: 20, pending: false, iso_currency_code: "USD" },
-      ], total_transactions: 3 };
+      ], total_transactions: body.options.account_ids ? 501 : 3 };
     } else if (url.pathname === "/liabilities/get") {
       expect(body.access_token).toBe("access-fixture-2");
       result = { accounts, liabilities: { credit: [{ account_id: "checking", last_statement_balance: 125.5, minimum_payment_amount: 15, next_payment_due_date: addDays(f.today, 10) }] } };
@@ -1742,7 +1747,9 @@ it("connects a Plaid institution and reads posted transactions and statement fie
     expect.objectContaining({ accountId: "savings" }),
   ] } });
   const checkingHistory = await f.call(`${path}/${activity}/refresh`, f.owner.token, { accountId: "checking" });
-  expect(checkingHistory).toMatchObject({ status: 200, data: { accounts: [{ id: "checking" }], transactions: [history.data.transactions[0]] } });
+  expect(checkingHistory).toMatchObject({ status: 200, data: { accounts: [{ id: "checking" }], transactions: [history.data.transactions[0]], nextOffset: 500 } });
+  const lastPage = await f.call(`${path}/${activity}/refresh`, f.owner.token, { accountId: "checking", offset: checkingHistory.data.nextOffset });
+  expect(lastPage).toMatchObject({ status: 200, data: { nextOffset: null } });
   const account = await f.call(`${f.root}/accounts`, f.owner.token, { name: "Budget checking", kind: "checking", spaceId: f.spaceId, currency: "USD" });
   expect(account.status).toBe(201);
   const bankRow = checkingHistory.data.transactions[0];

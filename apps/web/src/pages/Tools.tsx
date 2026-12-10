@@ -263,16 +263,17 @@ function ImportWorkspace({ source }: { source?: PlaidImportSource }) {
   const [transferChoices, setTransferChoices] = useState<Record<string, string>>({});
   const [previewPage, setPreviewPage] = useState(0);
   const [onlyAttention, setOnlyAttention] = useState(false);
-  const [committed, setCommitted] = useState<{ batchId: string; body: Record<string, unknown>; note: string } | null>(null);
+  const [committed, setCommitted] = useState<{ batchId: string; accountId: string; status: string; note: string } | null>(null);
   const form = useFormError();
-  const step = preview && committed?.batchId === preview.batchId ? "Confirm" : preview ? "Preview" : "Source";
+  const currentResult = preview && committed?.batchId === preview.batchId ? committed : null;
+  const previousBatch = !plaidSource && !preview ? recent.data?.batch : null;
+  const previousResult = previousBatch && typeof previousBatch.commit?.accountId === "string"
+    ? { batchId: previousBatch.id, accountId: previousBatch.commit.accountId, status: previousBatch.status, note: previousBatch.note }
+    : null;
+  const receipt = currentResult ?? (previousResult?.batchId === committed?.batchId ? committed : previousResult);
+  const step = currentResult ? "Confirm" : preview ? "Preview" : "Source";
   useEffect(() => { if (preview) previewRef.current?.focus(); }, [preview?.batchId]);
-  useEffect(() => { if (committed && confirmFromAction.current) confirmRef.current?.focus(); }, [committed?.batchId, committed?.note]);
-  useEffect(() => {
-    const batch = recent.data?.batch;
-    if (!batch?.commit) return;
-    setCommitted((current) => current ?? { batchId: batch.id, body: batch.commit!, note: batch.note });
-  }, [recent.data]);
+  useEffect(() => { if (receipt && confirmFromAction.current) confirmRef.current?.focus(); }, [receipt?.batchId, receipt?.note]);
   const buckets = accounts.data?.buckets.filter((bucket) => !bucket.archived) ?? [];
   const groupsByRow = new Map(preview?.groups.flatMap((group) => group.rowNumbers.map((number) => [number, group] as const)) ?? []);
   const filteredRows = preview?.rows.filter((row) => !onlyAttention || row.errors.length || row.duplicate || row.possibleMatch || groupsByRow.get(row.rowNumber)?.requiresTransferReview) ?? [];
@@ -285,10 +286,10 @@ function ImportWorkspace({ source }: { source?: PlaidImportSource }) {
       return on ? current.filter((number) => !group.rowNumbers.includes(number)) : [...new Set([...current, ...group.rowNumbers])];
     });
   }
-  async function commit(batchId: string, body: Record<string, unknown>) {
+  async function commit(batchId: string, body: { accountId: string } & Record<string, unknown>) {
     const saved = await api<{ note: string; created: number; duplicate: boolean }>(scoped(session.householdId, `/import/${batchId}/commit`), { method: "POST", body: JSON.stringify(body) }, plaidSource ? { queue: false } : undefined);
     confirmFromAction.current = true;
-    setCommitted({ batchId, body, note: saved.note });
+    setCommitted({ batchId, accountId: body.accountId, status: "committed", note: saved.note });
     session.bump();
   }
   async function runAction(action: () => Promise<void>) {
@@ -343,7 +344,10 @@ function ImportWorkspace({ source }: { source?: PlaidImportSource }) {
           setPreview(null);
           setPlaidLoading(true);
           try {
-            const text = await loadPlaidImport(plaidSource, account.currency);
+            const dates = new FormData(event.currentTarget);
+            const start = String(dates.get("plaidStart") || plaidSource.start);
+            const end = String(dates.get("plaidEnd") || plaidSource.end);
+            const text = await loadPlaidImport({ ...plaidSource, start, end }, account.currency);
             if (scope !== previewScope.current) return;
             await previewFile({ format: "csv", text, mapping: {
               date: "Date", payee: "Payee", debit: "Debit", credit: "Credit", currency: "Currency", transactionId: "Transaction ID",
@@ -371,7 +375,13 @@ function ImportWorkspace({ source }: { source?: PlaidImportSource }) {
         await previewFile({profile:data.get("profile")||undefined,format:data.get("format"),text,mapping,dateOrder:data.get("dateOrder"),decimal:data.get("decimal"),inflowSign:data.get("inflowSign")});
       })}>
         <h2>Source</h2>
-        {plaidSource && <p>Plaid account <strong>{plaidSource.accountLabel}</strong> · {plaidSource.start} through {plaidSource.end}</p>}
+        {plaidSource && <>
+          <p>Plaid account <strong>{plaidSource.accountLabel}</strong></p>
+          <div className="row">
+            <Field label="Import from"><input name="plaidStart" type="date" required defaultValue={plaidSource.start} min={plaidSource.start} max={plaidSource.end} disabled={plaidLoading} onChange={() => setPreview(null)} /></Field>
+            <Field label="Import through"><input name="plaidEnd" type="date" required defaultValue={plaidSource.end} min={plaidSource.start} max={plaidSource.end} disabled={plaidLoading} onChange={() => setPreview(null)} /></Field>
+          </div>
+        </>}
         <Field label="Import into account"><select aria-label="Import into account" required disabled={plaidLoading} value={importAccountId} onChange={(event) => { setImportAccountId(event.target.value); setPreview(null); }}><option value="">Choose a budget account</option>{accounts.data?.accounts.filter((account) => !account.archived).map((account) => <option key={account.id} value={account.id}>{account.name}</option>)}</select></Field>
         {plaidSource ? <div className="row">
           <button className="btn" type="submit" disabled={!importAccountId || !access.canWrite || session.offline || plaidLoading}>
@@ -429,6 +439,7 @@ function ImportWorkspace({ source }: { source?: PlaidImportSource }) {
       })}>
         <h2 ref={previewRef} tabIndex={-1}>Preview</h2>
         <p>{preview.note}</p>
+        {plaidSource && !currentResult && <p>Select the rows you want to add, then choose <strong>Import selected rows</strong>. Previewing leaves Activity as it was.</p>}
         <p>{preview.rows.length} rows read · {selected.length} selected · {preview.rows.filter(row => row.errors.length).length} with errors · {preview.rows.filter(row => row.duplicate).length} exact duplicates · {preview.groups.filter(group => group.possibleMatch).length} possible matches.</p>
         {preview.groups.some(group => group.possibleMatch) && <p>Possible matches start unchecked. Select a match only if it is a separate transaction.</p>}
         <p>In this file: {preview.present.length ? preview.present.join(", ") : "no optional fields"}.</p>
@@ -472,17 +483,17 @@ function ImportWorkspace({ source }: { source?: PlaidImportSource }) {
         <div className="row"><button type="button" className="btn-secondary" disabled={previewPage === 0} onClick={() => setPreviewPage((page) => page - 1)}>Previous rows</button><button type="button" className="btn-secondary" disabled={(previewPage + 1) * 50 >= filteredRows.length} onClick={() => setPreviewPage((page) => page + 1)}>Next rows</button></div>
         <button className="btn" type="submit" disabled={!access.canWrite || !selected.length || committed?.batchId === preview.batchId}>Import {selected.length} selected rows</button>
       </form> : null}
-      {committed ? <article className="card" style={{ marginTop: 16 }} aria-label="Import result">
-        <h2 ref={confirmRef} tabIndex={-1}>Confirm</h2>
-        <p>{committed.note}</p>
+      {receipt ? <article className="card" style={{ marginTop: 16 }} aria-label={currentResult ? "Import result" : "Previous import"}>
+        <h2 ref={confirmRef} tabIndex={-1}>{currentResult ? "Import result" : "Previous import"}</h2>
+        <p>{receipt.note}</p>
         <div className="row">
-          <button className="btn-secondary" type="button" disabled={!access.canWrite} onClick={() => runAction(async () => { await commit(committed.batchId, committed.body); })}>Confirm this import again</button>
-          <button className="btn-secondary" type="button" disabled={!access.canWrite} onClick={() => runAction(async () => {
-            const undone = await api<{ note: string }>(scoped(session.householdId, `/import/${committed.batchId}/revert`), { method: "POST" });
+          <Link className="btn-secondary" to={`/activity?accountId=${encodeURIComponent(receipt.accountId)}`}>View account activity</Link>
+          {receipt.status === "committed" && <button className="btn-secondary" type="button" disabled={!access.canWrite} onClick={() => runAction(async () => {
+            const undone = await api<{ note: string }>(scoped(session.householdId, `/import/${receipt.batchId}/revert`), { method: "POST" });
             confirmFromAction.current = true;
-            setCommitted({ ...committed, note: undone.note });
+            setCommitted({ ...receipt, status: "reverted", note: undone.note });
             session.bump();
-          })}>Undo this import</button>
+          })}>Undo this import</button>}
         </div>
       </article> : null}
     </Page>
