@@ -49,11 +49,11 @@ async function coinbase<T>(request: typeof fetch, key: Key, path: string, schema
   return result.data;
 }
 
-async function verifyKey(request: typeof fetch, key: Key) {
+async function verifyKey(request: typeof fetch, key: Key, invalidPermissions: 400 | 422 = 400) {
   const permissions = await coinbase(request, key, "/api/v3/brokerage/key_permissions",
     z.object({ can_view: z.boolean(), can_trade: z.boolean(), can_transfer: z.boolean() }));
   if (!permissions.can_view || permissions.can_trade || permissions.can_transfer) {
-    throw new ApiError(422, "Use a Coinbase key with View enabled and Trade and Transfer disabled.");
+    throw new ApiError(invalidPermissions, "Use a Coinbase key with View enabled and Trade and Transfer disabled.");
   }
 }
 
@@ -64,9 +64,9 @@ function nextPage(value: string | null | undefined, intendedPath: string) {
   return url.origin === `https://${host}` && url.pathname === intendedPath && cursor.success ? cursor.data : null;
 }
 
-async function readCoinbaseBalances(raw: unknown, request: typeof fetch): Promise<Snapshot> {
+async function readCoinbaseBalances(raw: unknown, request: typeof fetch, invalidPermissions: 400 | 422 = 422): Promise<Snapshot> {
   const key = credentials.parse(raw);
-  await verifyKey(request, key);
+  await verifyKey(request, key, invalidPermissions);
   const path = "/v2/accounts";
   const result = await coinbase(request, key, path, z.object({ data: z.array(account).max(100), pagination }),
     new URLSearchParams({ limit: "50" }));
@@ -161,7 +161,7 @@ export function mountCoinbaseWallet(app: Hono, db: Database, actor: (c: Context)
     const parsed = credentials.safeParse(form.data);
     if (!parsed.success) throw new ApiError(400, "Paste the ECDSA private key from Coinbase. It starts with -----BEGIN and ends with -----END.");
     const key = parsed.data;
-    const snapshot = await readCoinbaseBalances(key, request);
+    const snapshot = await readCoinbaseBalances(key, request, 400);
     await db.tx(async () => {
       await lockHousehold(db, state.hid);
       assertWrite((await loadSpace(db, state.me, state.hid, state.loaded.spaceId)).member);
