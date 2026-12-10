@@ -229,7 +229,7 @@ fun FeatureScreen(
                 Text(provider.optString("needs"))
             }
         }
-        "setup" -> SetupScreen(api, hid, onError, onStatus)
+        "setup" -> SetupScreen(api, hid, onError, onStatus) { onOpenPage("connections") }
         "receipts" -> ReceiptScreen(api, store, dash, privacy, activity, hid, onError, onStatus, onChanged)
         "security" -> SecurityScreen(api, onTheme, onError, onSignedOut)
         "learn" -> RemoteScreen("learn", { api.request("GET", "/api/lessons") }) { data ->
@@ -2366,7 +2366,13 @@ private fun RemoteScreen(key: String, load: suspend () -> JSONObject, content: @
 }
 
 @Composable
-private fun SetupScreen(api: BudgetApi, hid: String, onError: (String) -> Unit, onStatus: (String) -> Unit) {
+private fun SetupScreen(
+    api: BudgetApi,
+    hid: String,
+    onError: (String) -> Unit,
+    onStatus: (String) -> Unit,
+    onOpenConnections: () -> Unit,
+) {
     val scope = rememberCoroutineScope()
     var state by remember { mutableStateOf<JSONObject?>(null) }
     var householdName by remember { mutableStateOf("") }
@@ -2404,7 +2410,6 @@ private fun SetupScreen(api: BudgetApi, hid: String, onError: (String) -> Unit, 
     val step = current.optString("step")
     val order = listOf("who", "preferences", "verify", "accounts", "import", "categories", "income", "bills", "goal", "invite", "review")
     Text(current.optString("policy"))
-    Text("Bank linking is not available. You can continue without it.")
     Text(order.getOrElse(order.indexOf(step)) { step }.replaceFirstChar { it.titlecase() })
     val index = order.indexOf(step)
     if (index > 0) TextButton(onClick = {
@@ -2483,6 +2488,7 @@ private fun SetupScreen(api: BudgetApi, hid: String, onError: (String) -> Unit, 
             TextButton(onClick = { patch(JSONObject().put("skip", "verify").put("step", "accounts"), "Continuing without verification.") }) { Text("Continue without verifying") }
         }
         "accounts" -> Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            TextButton(onClick = onOpenConnections) { Text("Bank connections") }
             OutlinedTextField(accountName, { accountName = it }, label = { Text("Account name") }, modifier = Modifier.fillMaxWidth())
             OutlinedTextField(opening, { opening = it }, label = { Text("Opening balance") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal), modifier = Modifier.fillMaxWidth())
             OutlinedTextField(openingDate, { openingDate = it }, label = { Text("Opening date") }, modifier = Modifier.fillMaxWidth())
@@ -2497,7 +2503,8 @@ private fun SetupScreen(api: BudgetApi, hid: String, onError: (String) -> Unit, 
             TextButton(onClick = { patch(JSONObject().put("skip", "accounts").put("step", "import"), "Accounts skipped.") }) { Text("Skip this step") }
         }
         "import" -> Column {
-            Text("Bank linking is not available. You can continue. A file import stays optional.")
+            Text("Manage bank connections or skip this import step.")
+            TextButton(onClick = onOpenConnections) { Text("Bank connections") }
             Button(onClick = { patch(JSONObject().put("skip", "import").put("step", "categories"), "Import skipped.") }) { Text("Skip this step") }
         }
         "categories" -> Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
