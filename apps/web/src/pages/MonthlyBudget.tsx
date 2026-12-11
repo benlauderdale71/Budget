@@ -6,7 +6,7 @@ import { scoped, useAccess, useSession } from "../session.js";
 import { ErrorNote, Field, Loading, Money, Notice, Page, useLoad } from "../ui.js";
 
 type Line={id:string;name:string;amountMinor:number;period:"first"|"second";dueDay:number|null;kind:"fixed"|"variable";aliases:string;paymentMethod:string;notes:string;balanceMinor:number|null;paidReference:string};
-type Plan={accountId:string;incomeFirst:number;incomeSecond:number;lines:Line[];decisions:Record<string,string>};
+type Plan={accountId:string;firstPeriodEndDay:number;incomeFirst:number;incomeSecond:number;lines:Line[];decisions:Record<string,string>};
 type Transaction={id:string;date:string;payee:string;description:string;amountMinor:number;type:string};
 type State={version:number;plan:Plan;carriedFrom:string|null;spaceId:string;accounts:{id:string;name:string}[];rows:(Line&{actualMinor:number})[];transactions:Transaction[];matches:{transactionId:string;lineId:string|null;reason:string}[]};
 type Import={lines:(Omit<Line,"amountMinor">&{amountMinor:number|null})[];incomeFirst:number;incomeSecond:number;warnings:string[]};
@@ -52,7 +52,7 @@ function Editor({data,month,onDirty}:{data:State;month:string;onDirty:(value:boo
   const periodRows=(period:Line["period"])=>plan.lines.filter(r=>r.period===period);
   function classify(t:Transaction,value:string){const decisions={...plan.decisions};if(value)decisions[t.id]=value;else delete decisions[t.id];change({...plan,decisions});}
   function addTransaction(t:Transaction){
-    const period=Number(t.date.slice(8,10))<=15?"first":"second";
+    const period=Number(t.date.slice(8,10))<=plan.firstPeriodEndDay?"first":"second";
     const row={...newLine(period),name:t.payee||"New expense",amountMinor:t.amountMinor,dueDay:Number(t.date.slice(8,10)),aliases:t.payee};
     change({...plan,lines:[...plan.lines,row],decisions:{...plan.decisions,[t.id]:row.id}});
   }
@@ -75,7 +75,7 @@ function Editor({data,month,onDirty}:{data:State;month:string;onDirty:(value:boo
     {dirty&&<Notice>Unsaved changes. Save to refresh transaction matches and keep the budget on all devices.</Notice>}
     <section className="card">
       <Field label="Payment account"><select disabled={locked} value={plan.accountId} onChange={e=>change({...plan,accountId:e.target.value,decisions:{}})}><option value="">Choose the account to track</option>{data.accounts.map(a=><option key={a.id} value={a.id}>{a.name}</option>)}</select></Field>
-      <div className="grid two"><Field label="First period planned income"><Amount value={plan.incomeFirst} disabled={locked} onValue={n=>change({...plan,incomeFirst:n??0})}/></Field><Field label="Second period planned income"><Amount value={plan.incomeSecond} disabled={locked} onValue={n=>change({...plan,incomeSecond:n??0})}/></Field></div>
+      <Field label="First period ends on day"><input type="number" min={1} max={30} value={plan.firstPeriodEndDay} disabled={locked} onChange={e=>{const n=Number(e.target.value);if(Number.isInteger(n)&&n>=1&&n<=30)change({...plan,firstPeriodEndDay:n});}}/></Field><div className="grid two"><Field label="First period planned income"><Amount value={plan.incomeFirst} disabled={locked} onValue={n=>change({...plan,incomeFirst:n??0})}/></Field><Field label="Second period planned income"><Amount value={plan.incomeSecond} disabled={locked} onValue={n=>change({...plan,incomeSecond:n??0})}/></Field></div>
       <div className="grid two"><div><p>Planned income</p><strong><Money minor={income}/></strong></div><div><p>Planned spending</p><strong><Money minor={planned}/></strong></div><div><p>Projected remaining</p><strong><Money minor={income-planned}/></strong></div><div><p>Posted outflows on selected account</p><strong><Money minor={spent}/></strong></div></div>
       <p className="muted">Posted outflows include recorded card and loan payments, but not internal transfers, pending activity or opening/reconciliation entries. Planned income is not a bank balance.</p>
       <button className="btn" disabled={locked||!dirty} onClick={()=>void save()}>Save monthly budget</button>
