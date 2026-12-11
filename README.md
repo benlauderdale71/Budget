@@ -10,6 +10,10 @@ The product was specified as LedgerOne and renamed to BudgetCents. The original 
 
 The November 12 personal-use continuation adds conflict-safe income plans, SimpleFIN history previews/imports, Finnhub price confirmation, SMTP and Android FCM clients, revisioned FIFO sale history, and corrected monthly retirement accounting. Start with [provider setup and costs](docs/PROVIDERS.md) and [the current verification record](docs/CONTINUATION_2026_11_12.md). AmFirst coverage, real delivery, device checks and public deployment remain pending; this is not a claim that the entire original specification is complete.
 
+## Development and CI
+
+See [AGENTS.md](AGENTS.md) and [CI efficiency and controlled releases](docs/CI_EFFICIENCY.md). Native packages are generated only for explicit builds or releases; use the manual iOS verification workflow when native changes require it.
+
 ## Run it
 
 ```bash

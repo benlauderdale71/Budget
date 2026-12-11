@@ -1,14 +1,14 @@
 name: Build iOS and widgets
 
 on:
-  pull_request:
-    paths:
-      - 'ios/**'
-      - '.github/workflows/build-ios.yml'
   workflow_dispatch:
 
 permissions:
   contents: read
+
+concurrency:
+  group: ios-verify-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build:
