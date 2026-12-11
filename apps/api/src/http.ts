@@ -13,6 +13,7 @@ import { createBill, createIncomeSource, expectedIncomeEvents, mountIncome, payc
 import { mountLoans } from "./loans.js";
 import { mountIncomePlan } from "./income-plan.js";
 import { mountBillImport } from "./bill-import.js";
+import { mountMonthlyBudget } from "./monthly-budget.js";
 import { statementDraft, statementFileType } from "./statement-pdf.js";
 import { readBillDocument } from "./bill-document-reader.js";
 import { mountHouseholdTools, coverageFor, correctFutureImport } from "./household-tools.js";
@@ -3112,6 +3113,7 @@ export function createApp(db: Database) {
   });
   mountIncome(app, db, incomeHooks());
   mountBillImport(app, db, { actor, assertSpace, mustAccount, createBill: (me, hid, raw) => createBill(db, me, hid, raw, incomeHooks()) });
+  mountMonthlyBudget(app, db, actor);
   mountHouseholdTools(app, db, actor);
   mountPlanningWorkspaces(app, db, actor, limit);
   mountExternalPayments(app, db, actor, limit);
