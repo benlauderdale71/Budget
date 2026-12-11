@@ -10,10 +10,10 @@ import { id, nowIso } from "./crypto.js";
 const monthSchema=z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/);
 const money=z.number().int().min(0).max(100000000000);
 const line=z.object({id:z.string().min(1).max(100),name:z.string().trim().min(1).max(150),amountMinor:money,period:z.enum(["first","second"]),dueDay:z.number().int().min(1).max(31).nullable(),kind:z.enum(["fixed","variable"]),aliases:z.string().max(500),paymentMethod:z.string().max(100),notes:z.string().max(2000),balanceMinor:money.nullable(),paidReference:z.string().max(100)});
-const planSchema=z.object({accountId:z.string().max(180),incomeFirst:money,incomeSecond:money,lines:z.array(line).max(500).refine(rows=>new Set(rows.map(r=>r.id)).size===rows.length),decisions:z.record(z.string().max(180),z.string().max(180)).refine(d=>Object.keys(d).length<=5000)});
+const planSchema=z.object({accountId:z.string().max(180),firstPeriodEndDay:z.number().int().min(1).max(30).default(13),incomeFirst:money,incomeSecond:money,lines:z.array(line).max(500).refine(rows=>new Set(rows.map(r=>r.id)).size===rows.length),decisions:z.record(z.string().max(180),z.string().max(180)).refine(d=>Object.keys(d).length<=5000)});
 type Plan=z.infer<typeof planSchema>;
 type Line=z.infer<typeof line>;
-const empty:Plan={accountId:"",incomeFirst:0,incomeSecond:0,lines:[],decisions:{}};
+const empty:Plan={accountId:"",firstPeriodEndDay:13,incomeFirst:0,incomeSecond:0,lines:[],decisions:{}};
 const normalize=(value:string)=>value.toLowerCase().replace(/[^a-z0-9]+/g," ").trim();
 function phrase(text:string,word:string){const key=normalize(word);return key.length>=3&&(" "+text+" ").includes(" "+key+" ");}
 export function reconcileMonthly(plan:Plan,transactions:Transaction[],month:string,buckets:Map<string,string>){
@@ -29,12 +29,13 @@ export function reconcileMonthly(plan:Plan,transactions:Transaction[],month:stri
       const text=normalize(t.payee+" "+(t.originalDescription??""));
       const categoryNames=t.splits.map(s=>s.bucketId?buckets.get(s.bucketId)??"":"").map(normalize);
       const candidates=plan.lines.filter(r=>r.amountMinor>0&&(phrase(text,r.name)||r.aliases.split(",").some(a=>phrase(text,a))||r.kind==="variable"&&categoryNames.includes(normalize(r.name))));
-      const period=Number(t.date.slice(8,10))<=15?"first":"second";
+      const period=Number(t.date.slice(8,10))<=plan.firstPeriodEndDay?"first":"second";
       const exact=candidates.filter(r=>r.kind==="fixed"&&r.amountMinor===-t.amountMinor&&(totals.get(r.id)??0)===0);
       const variable=candidates.filter(r=>r.kind==="variable"&&r.period===period);
       if(exact.length===1){selected=exact[0];reason="Merchant and amount";}
       else if(exact.length>1){const nearby=exact.filter(r=>r.period===period);if(nearby.length===1){selected=nearby[0];reason="Merchant, amount and period";}}
       else if(variable.length===1){selected=variable[0];reason="Merchant/category and period";}
+      else if(exact.length===0&&candidates.length===1&&candidates[0].kind==="fixed"&&(totals.get(candidates[0].id)??0)===0&&candidates[0].dueDay!==null&&Math.abs(Number(t.date.slice(8,10))-candidates[0].dueDay)<=5){selected=candidates[0];reason="Merchant and due date; amount differs";}
     }
     if(selected)totals.set(selected.id,(totals.get(selected.id)??0)-t.amountMinor);
     matches.push({transactionId:t.id,lineId:selected?.id??null,reason});
@@ -91,15 +92,15 @@ export function mountMonthlyBudget(app:Hono,db:Database,actor:(c:Context)=>Promi
     const lines:(Omit<Line,"amountMinor">&{amountMinor:number|null})[]=[];
     const warnings=[...doc.warnings];let incomeFirst=0,incomeSecond=0;
     for(const grid of doc.grids){
-      let group:"first"|"second"="first";
+      let group:"first"|"second"="first",foundTotal=false;
       let parsed=parseBillGrids([grid],month);
       if(!parsed.length)parsed=parseSingleBill(grid.rows.map(r=>r.join("\t")).join("\n"),month);
       for(const row of parsed){
         const cell=(name:string)=>row.sourceCells.find(c=>normalize(c.column)===name)?.value??"";
-        if(row.kind==="ignore"){if(/total/i.test(row.name))group="second";continue;}
+        if(row.kind==="ignore"){if(/total/i.test(row.name)){group="second";foundTotal=true;}continue;}
         const explicit=normalize(cell("period")||cell("pay period"));
         const due=row.anchorDay??(row.nextDate?Number(row.nextDate.slice(8,10)):null);
-        const period=explicit==="second"||explicit==="2"?"second":explicit==="first"||explicit==="1"?"first":due?due<=15?"first":"second":group;
+        const period=explicit==="second"||explicit==="2"?"second":explicit==="first"||explicit==="1"?"first":foundTotal?group:due?due<=13?"first":"second":group;
         if(row.kind==="income"){if(row.amountMinor!=null){if(period==="first")incomeFirst+=row.amountMinor;else incomeSecond+=row.amountMinor;}continue;}
         lines.push({id:id(),name:row.name,amountMinor:row.amountMinor!=null&&row.amountMinor>=0?row.amountMinor:null,period,dueDay:due,kind:row.kind==="estimate"||normalize(cell("kind"))==="variable"?"variable":"fixed",aliases:cell("aliases"),paymentMethod:row.paymentMethod,notes:row.notes,balanceMinor:row.balanceOwedMinor!=null&&row.balanceOwedMinor>=0?row.balanceOwedMinor:null,paidReference:row.paidReference});
         if(row.warnings.length)warnings.push(row.name+": "+row.warnings.join(" "));
