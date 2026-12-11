@@ -24,3 +24,8 @@ test("posted activity uses posting date and remains chronological, not bill due 
  assert.equal(x.weeks[2].spent,10000);assert.equal(x.weeks[2].received,1000);assert.equal(x.weeks[2].unplanned,0);
  assert.deepEqual(orderedLines([bill("later",9,0),bill("undated",null,0),bill("earlier",1,0)],"2026-12").map(r=>r.id),["earlier","later","undated"]);
 });
+
+test("short months retain both undated variable allowances even with a late period cutoff",()=>{
+ const x=weeklyBudget("2027-02",[bill("a",null,101,"variable"),bill("b",null,99,"variable","second")],30,0,[],[],new Map());
+ assert.equal(x.weeks.reduce((s,w)=>s+w.planned,0),200);
+});

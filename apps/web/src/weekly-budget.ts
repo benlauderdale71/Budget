@@ -29,7 +29,7 @@ export function weeklyBudget<T extends BudgetLine,P extends Posted>(month:string
       if(r.kind!=="variable")return [];
       // Allocate each undated variable allowance across days in its original
       // pay period, preserving exact cents across all overlapping weeks.
-      const last=new Date(end).getUTCDate(),cut=Math.min(firstPeriodEndDay,last);
+      const last=new Date(end).getUTCDate(),cut=Math.min(firstPeriodEndDay,last-1);
       const a=r.period==="first"?1:cut+1,b=r.period==="first"?cut:last;
       const n=b-a+1;
       if(n<=0)return [];
