@@ -10,10 +10,10 @@ import { id, nowIso } from "./crypto.js";
 const monthSchema=z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/);
 const money=z.number().int().min(0).max(100000000000);
 const line=z.object({id:z.string().min(1).max(100),name:z.string().trim().min(1).max(150),amountMinor:money,period:z.enum(["first","second"]),dueDay:z.number().int().min(1).max(31).nullable(),kind:z.enum(["fixed","variable"]),aliases:z.string().max(500),paymentMethod:z.string().max(100),notes:z.string().max(2000),balanceMinor:money.nullable(),paidReference:z.string().max(100)});
-const planSchema=z.object({accountId:z.string().max(180),firstPeriodEndDay:z.number().int().min(1).max(30).default(13),incomeFirst:money,incomeSecond:money,lines:z.array(line).max(500).refine(rows=>new Set(rows.map(r=>r.id)).size===rows.length),decisions:z.record(z.string().max(180),z.string().max(180)).refine(d=>Object.keys(d).length<=5000)});
+const planSchema=z.object({accountId:z.string().max(180),firstPeriodEndDay:z.number().int().min(1).max(30).default(13),incomeFirst:money,incomeSecond:money,weeklyPayMinor:money.nullable().default(null),lines:z.array(line).max(500).refine(rows=>new Set(rows.map(r=>r.id)).size===rows.length),decisions:z.record(z.string().max(180),z.string().max(180)).refine(d=>Object.keys(d).length<=5000)});
 type Plan=z.infer<typeof planSchema>;
 type Line=z.infer<typeof line>;
-const empty:Plan={accountId:"",firstPeriodEndDay:13,incomeFirst:0,incomeSecond:0,lines:[],decisions:{}};
+const empty:Plan={accountId:"",firstPeriodEndDay:13,incomeFirst:0,incomeSecond:0,weeklyPayMinor:null,lines:[],decisions:{}};
 const normalize=(value:string)=>value.toLowerCase().replace(/[^a-z0-9]+/g," ").trim();
 function phrase(text:string,word:string){const key=normalize(word);return key.length>=3&&(" "+text+" ").includes(" "+key+" ");}
 export function reconcileMonthly(plan:Plan,transactions:Transaction[],month:string,buckets:Map<string,string>){
@@ -59,8 +59,9 @@ export function mountMonthlyBudget(app:Hono,db:Database,actor:(c:Context)=>Promi
     const accounts=loaded.input.accounts.filter(a=>loaded.visibleAccountIds.has(a.id)).map(a=>({id:a.id,name:a.name}));
     const visible=saved.plan.accountId&&accounts.some(a=>a.id===saved.plan.accountId);
     const reconciliation=reconcileMonthly(visible?saved.plan:{...saved.plan,accountId:""},loaded.input.transactions,month,new Map(loaded.input.buckets.map(b=>[b.id,b.name])));
+    const incomeTransactions=visible?loaded.input.transactions.filter(t=>!t.deleted&&t.bankStatus==="posted"&&t.accountId===saved.plan.accountId&&t.date.startsWith(month+"-")&&t.type==="income"&&t.amountMinor>0).map(t=>({id:t.id,date:t.date,amountMinor:t.amountMinor})):[];
     c.header("Cache-Control","no-store");
-    return c.json({...saved,...reconciliation,accounts,spaceId:loaded.spaceId});
+    return c.json({...saved,...reconciliation,incomeTransactions,accounts,spaceId:loaded.spaceId});
   });
   app.put(base,async c=>{
     const input=z.object({month:monthSchema,spaceId:z.string().min(1),version:z.number().int().nonnegative(),plan:planSchema}).parse(await c.req.json());

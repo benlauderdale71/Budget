@@ -3,7 +3,7 @@ import { reconcileMonthly } from "../src/monthly-budget.js";
 import type { Transaction } from "@budgetcents/domain";
 type Plan=Parameters<typeof reconcileMonthly>[0];
 const line=(id:string,patch:Partial<Plan["lines"][number]>={}):Plan["lines"][number]=>({id,name:"Installment",amountMinor:5000,period:"first",dueDay:3,kind:"fixed",aliases:"Installment provider",paymentMethod:"",notes:"",balanceMinor:null,paidReference:"",...patch});
-const plan=(lines:Plan["lines"],decisions:Plan["decisions"]={}):Plan=>({accountId:"checking",firstPeriodEndDay:13,incomeFirst:100000,incomeSecond:100000,lines,decisions});
+const plan=(lines:Plan["lines"],decisions:Plan["decisions"]={}):Plan=>({accountId:"checking",firstPeriodEndDay:13,incomeFirst:100000,incomeSecond:100000,weeklyPayMinor:null,lines,decisions});
 const txn=(id:string,patch:Partial<Transaction>={}):Transaction=>({id,date:"2026-12-03",accountId:"checking",amountMinor:-5000,currency:"USD",type:"expense",payee:"Installment provider",splits:[],bankStatus:"posted",reviewStatus:"reviewed",...patch});
 describe("monthly budget reconciliation",()=>{
  it("distinguishes repeated installment merchants by amount and counts each transaction once",()=>{

@@ -3,11 +3,13 @@ import { Link, useSearchParams } from "react-router-dom";
 import { BillImportDetails } from "./BillImport.js";
 import { api } from "../api.js";
 import { minorToInput, parseAmount, todayISO } from "../format.js";
-import { scoped, useSession } from "../session.js";
+import { scoped, useAccess, useSession } from "../session.js";
 import { LoanPlans } from "./LoanPlans.js";
 import { RecurringSuggestions } from "./RecurringSuggestions.js";
 import { ServiceSavingsCases } from "./ServiceSavings.js";
-import { ErrorNote, Field, Loading, Money, Notice, Page, Spark, useFormError, useLoad } from "../ui.js";
+import { ErrorNote, Field, Loading, Modal, Money, Notice, Page, Spark, useFormError, useLoad } from "../ui.js";
+
+import { FinanceMetric, StatusPill, shortDate, fridayOf, thursdayOf } from "../finance-presentation.js";
 
 export function Forecast() {
   const session = useSession();
@@ -114,10 +116,11 @@ interface BillSchedule {
 }
 
 export function Bills() {
-  const session = useSession();
+  const session = useSession(), access=useAccess();
   const state = useLoad(() => api<{ schedules: BillSchedule[] }>(scoped(session.householdId, "/schedules", session.spaceId)), [session.householdId, session.spaceId, session.tick]);
   const dash = useLoad(() => api<{ spaceId: string; accounts: { id: string; name: string }[]; buckets: { id: string; name: string; systemRole?: string | null }[] }>(scoped(session.householdId, "/dashboard", session.spaceId)), [session.householdId, session.spaceId, session.tick]);
   const form = useFormError();
+  const [editorOpen,setEditorOpen]=useState(false),[filter,setFilter]=useState("active"),[search,setSearch]=useState(""),[grouped,setGrouped]=useState(true),[busy,setBusy]=useState(false);
   const [editing, setEditing] = useState<BillSchedule | null>(null);
   const [cadence, setCadence] = useState("monthly");
   const [params] = useSearchParams();
@@ -128,26 +131,28 @@ export function Bills() {
   }, [focus, state.data]);
   if (!state.data || !dash.data) return state.error ? <ErrorNote message={state.error} /> : <Loading label="Loading bills" />;
   const shownCadence = editing ? (editing.scheduleMode ?? editing.cadence) : cadence;
-  return (
-    <Page title="Bills and subscriptions" lede="A bill schedule is an estimate until it is paid. Skipping one date does not delete the series. Irregular pay belongs on Paychecks and does not add cash.">
-      <p><Link className="btn-secondary" to="/bills/import">Upload bills from a file</Link></p>
-      <ServiceSavingsCases key={`${session.householdId}:${session.spaceId}`} />
-      <RecurringSuggestions key={`${session.householdId}:${session.spaceId}`} />
-      {focus && !state.data.schedules.some((item) => item.id === focus) ? <Notice kind="bad">That bill is not available in this view.</Notice> : null}
-      <ul className="list card">
-        {state.data.schedules.map((item) => (
-          <li key={item.id} id={`schedule-${item.id}`}>
-            <div><span>{item.name} · {item.scheduleMode ?? item.cadence} · next {item.nextDate}{item.paused ? " · Paused" : ""}</span><BillImportDetails scheduleId={item.id}/></div>
-            <span className="row">
-              <Money minor={item.direction === "inflow" ? item.amountMinor : -item.amountMinor} />
-              <button className="btn-quiet" type="button" aria-label={`Edit ${item.name}`} onClick={() => { setEditing(item); setCadence(item.scheduleMode ?? item.cadence); }}>Edit</button>
-              <button className="btn-quiet" type="button" aria-label={`Skip the next date for ${item.name}`} onClick={async () => { await api(scoped(session.householdId, `/schedules/${item.id}/skip`), { method: "POST" }); session.bump(); }}>Skip next</button>
-              {item.direction === "outflow" && item.bucketId ? <button className="btn-quiet" type="button" aria-label={`Reserve cash for ${item.name}`} onClick={async () => { await api(scoped(session.householdId, `/schedules/${item.id}/reserve`), { method: "POST" }); session.bump(); }}>Reserve from cash</button> : null}
-            </span>
-          </li>
-        ))}
-      </ul>
-      <form key={editing?.id ?? "new"} className="card" style={{ marginTop: 16 }} onSubmit={(event) => form.run(event, async () => {
+  const locked=busy||session.offline||!access.canWrite||!!session.user?.privacyMode;
+  const today=todayISO();
+  const active=state.data.schedules.filter(r=>!r.paused), billsOnly=active.filter(r=>r.direction==="outflow");
+  const sorted=[...state.data.schedules].sort((a,b)=>a.nextDate.localeCompare(b.nextDate)||a.name.localeCompare(b.name));
+  const rows=sorted.filter(r=>(r.id===focus||((filter==="all"||filter==="active"&&!r.paused||filter==="paused"&&r.paused||filter==="overdue"&&!r.paused&&r.direction==="outflow"&&r.nextDate<today||filter==="subscriptions"&&!r.paused&&r.type==="subscription"||filter==="income"&&!r.paused&&r.direction==="inflow")&&r.name.toLowerCase().includes(search.toLowerCase()))));
+  const groups=grouped?[...new Set(rows.map(r=>fridayOf(r.nextDate)))].map(start=>({start,rows:rows.filter(r=>fridayOf(r.nextDate)===start)})):[{start:"",rows}];
+  function openEditor(item:BillSchedule|null){setEditing(item);setCadence(item?.scheduleMode??item?.cadence??"monthly");form.setError("");setEditorOpen(true);}
+  async function act(item:BillSchedule,action:"skip"|"reserve"){if(locked)return;if(action==="skip"&&!window.confirm("Skip the next scheduled occurrence of "+item.name+"?"))return;setBusy(true);form.setError("");try{await api(scoped(session.householdId, "/schedules/"+item.id+"/"+action),{method:"POST"});session.bump();}catch(e){form.setError(e instanceof Error?e.message:"Action failed.");}finally{setBusy(false);}}
+  return <Page title="Bill schedules" lede="Upcoming bills and recurring payments, organized around your Friday payday." actions={<><Link className="btn-secondary" to="/monthly-budget">Monthly budget</Link><Link className="btn-secondary" to="/bills/import">Import bills</Link><button className="btn" disabled={locked} onClick={()=>openEditor(null)}>+ Add schedule</button></>}>
+    <div className="finance-workspace">
+      <div className="finance-summary"><FinanceMetric label="Next bill occurrences" minor={billsOnly.reduce((s,r)=>s+r.amountMinor,0)} neutral hint={billsOnly.length+" active bills · one occurrence each"}/><FinanceMetric label="Due this paycheck week" minor={billsOnly.filter(r=>fridayOf(r.nextDate)===fridayOf(today)).reduce((s,r)=>s+r.amountMinor,0)} neutral/><FinanceMetric label="Past scheduled due date" minor={billsOnly.filter(r=>r.nextDate<today).reduce((s,r)=>s+r.amountMinor,0)} emphasis hint="Not proof of nonpayment"/><FinanceMetric label="Subscriptions" minor={billsOnly.filter(r=>r.type==="subscription").reduce((s,r)=>s+r.amountMinor,0)} neutral hint="Next scheduled charges"/></div>
+      {form.error&&!editorOpen&&<ErrorNote message={form.error}/>}
+      <section className="finance-panel"><div className="finance-section-head"><div><h2>Schedule directory</h2><p>Next occurrence for each schedule · {rows.length} shown</p></div><button className="btn-secondary" onClick={()=>setGrouped(!grouped)}>{grouped?"Flat list":"Group by week"}</button></div>
+        <div className="finance-filters"><Field label="Find a bill"><input type="search" value={search} onChange={e=>setSearch(e.target.value)} placeholder="Search bill or subscription"/></Field><Field label="Show"><select value={filter} onChange={e=>setFilter(e.target.value)}>{[["active","Active schedules"],["all","All schedules"],["overdue","Past due date"],["subscriptions","Subscriptions"],["income","Income schedules"],["paused","Paused schedules"]].map(([v,label])=><option key={v} value={v}>{label}</option>)}</select></Field></div>
+        {focus&&!state.data.schedules.some(item=>item.id===focus)&&<Notice kind="bad">That bill is not available in this view.</Notice>}
+        {!rows.length&&<div className="finance-empty"><p>No matching schedules.</p><button className="btn-secondary" onClick={()=>{setSearch("");setFilter("all");}}>Clear filters</button></div>}
+        {groups.map(g=><section className="finance-schedule-group" key={g.start||"all"}>{g.start&&<header><strong>{shortDate(g.start)} – {shortDate(thursdayOf(g.start))}, {thursdayOf(g.start).slice(0,4)}</strong><small>{g.rows.length} schedules · <Money minor={g.rows.filter(r=>!r.paused&&r.direction==="outflow").reduce((s,r)=>s+r.amountMinor,0)} tone={false}/> in active bills</small></header>}<div className="finance-list">{g.rows.map(item=><article className="finance-list-row" key={item.id} id={"schedule-"+item.id}><div className="finance-date"><strong>{item.nextDate.slice(8,10)}</strong><small>{shortDate(item.nextDate).split(" ")[0]}</small></div><div className="finance-item-name"><strong>{item.name}</strong><small>{BILL_CADENCES.find(([v])=>v===(item.scheduleMode??item.cadence))?.[1]??item.cadence}{item.accountId?" · "+(dash.data!.accounts.find(a=>a.id===item.accountId)?.name??"Account"):""}</small><StatusPill tone={item.paused?"neutral":item.nextDate<today&&item.direction==="outflow"?"warn":"neutral"}>{item.paused?"Paused":item.direction==="inflow"?"Income":item.nextDate<today?"Past due date":item.type==="subscription"?"Subscription":"Scheduled"}</StatusPill><details className="finance-details"><summary>Details & actions</summary><BillImportDetails scheduleId={item.id}/><div className="row"><button className="btn-secondary" disabled={locked} onClick={()=>void act(item,"skip")}>Skip next</button>{item.direction==="outflow"&&item.bucketId&&<button className="btn-secondary" disabled={locked} onClick={()=>void act(item,"reserve")}>Reserve cash</button>}</div></details></div><div className="finance-amount"><strong><Money minor={item.direction==="inflow"?item.amountMinor:-item.amountMinor} tone={item.direction==="inflow"}/></strong><button className="btn-secondary" disabled={locked} onClick={()=>openEditor(item)}>Edit</button></div></article>)}</div></section>)}
+      </section>
+      <details className="finance-panel finance-details"><summary>Recurring transaction suggestions</summary><RecurringSuggestions key={session.householdId+":"+session.spaceId}/></details>
+      <details className="finance-panel finance-details"><summary>Bill negotiation and service savings</summary><ServiceSavingsCases key={session.householdId+":"+session.spaceId}/></details>
+      {editorOpen&&<Modal title={editing?"Edit "+editing.name:"Add schedule"} onClose={()=>{if(!busy){setEditorOpen(false);setEditing(null);}}}>      <form key={editing?.id ?? "new"} className="finance-editor" onSubmit={(event) => form.run(event, async () => {
+        if(locked)return;
         const data = new FormData(event.currentTarget);
         const body = {
           spaceId: dash.data!.spaceId,
@@ -165,14 +170,14 @@ export function Bills() {
           endDate: data.get("end") || null,
           paused: data.get("paused") === "on",
         };
-        await api(scoped(session.householdId, editing ? `/schedules/${editing.id}` : "/schedules"), { method: editing ? "PATCH" : "POST", body: JSON.stringify(body) });
-        setEditing(null);
-        session.bump();
+        setBusy(true);
+        try { await api(scoped(session.householdId, editing ? `/schedules/${editing.id}` : "/schedules"), { method: editing ? "PATCH" : "POST", body: JSON.stringify(body) });
+        setEditing(null);setEditorOpen(false);
+        session.bump(); } finally {setBusy(false);}
       })}>
-        <h2>{editing ? `Edit ${editing.name}` : "Add schedule"}</h2>
-        <p className="muted">An anchored day stays the anchor after a short month. Every N days is rejected when the number is missing. It is not replaced with 30. Twice a month uses the two days below and is not every two weeks.</p>
+        <p className="muted">Set the next occurrence, amount and repeat frequency.</p>
         <Field label="Name"><input name="name" required defaultValue={editing?.name ?? ""} /></Field>
-        <Field label="Direction"><select name="direction" defaultValue={editing?.direction ?? "outflow"}><option value="outflow">Bill</option><option value="inflow">Income schedule</option></select></Field>
+        <div className="finance-fields"><Field label="Direction"><select name="direction" defaultValue={editing?.direction ?? "outflow"}><option value="outflow">Bill</option><option value="inflow">Income schedule</option></select></Field>
         <Field label="Cadence"><select value={shownCadence} onChange={(event) => { setCadence(event.target.value); if (editing) setEditing({ ...editing, cadence: event.target.value, scheduleMode: undefined }); }}>{BILL_CADENCES.map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></Field>
         {shownCadence === "every_n_days" || shownCadence === "every_n_weeks" ? <Field label={shownCadence === "every_n_weeks" ? "Number of weeks" : "Number of days"}><input name="interval" type="number" min={1} required defaultValue={editing?.interval ?? ""} /></Field> : null}
         {shownCadence === "twice_monthly" ? <div className="row"><Field label="First day"><input name="dayA" type="number" min={1} max={31} required defaultValue={editing?.twiceDayA ?? 1} /></Field><Field label="Second day"><input name="dayB" type="number" min={1} max={31} required defaultValue={editing?.twiceDayB ?? 15} /></Field></div> : null}
@@ -180,15 +185,15 @@ export function Bills() {
         <Field label="Next date"><input name="date" type="date" required defaultValue={editing?.nextDate ?? todayISO()} /></Field>
         <Field label="End date"><input name="end" type="date" defaultValue={editing?.endDate ?? ""} /></Field>
         <Field label="Amount"><input name="amount" required inputMode="decimal" defaultValue={editing ? minorToInput(editing.amountMinor, session.currency) : ""} /></Field>
-        <Field label="Account"><select name="accountId" defaultValue={editing?.accountId ?? ""}><option value="">Later</option>{dash.data.accounts.map((account) => <option key={account.id} value={account.id}>{account.name}</option>)}</select></Field>
+        </div><details className="finance-details"><summary>Account, category and options</summary><Field label="Account"><select name="accountId" defaultValue={editing?.accountId ?? ""}><option value="">Later</option>{dash.data.accounts.map((account) => <option key={account.id} value={account.id}>{account.name}</option>)}</select></Field>
         <Field label="Category"><select name="bucketId" defaultValue={editing?.bucketId ?? ""}><option value="">None</option>{dash.data.buckets.filter((bucket) => !bucket.systemRole).map((bucket) => <option key={bucket.id} value={bucket.id}>{bucket.name}</option>)}</select></Field>
         <label className="row"><input name="subscription" type="checkbox" defaultChecked={editing?.type === "subscription"} /> Subscription</label>
-        <label className="row"><input name="paused" type="checkbox" defaultChecked={editing?.paused ?? false} /> Paused</label>
+        <label className="row"><input name="paused" type="checkbox" defaultChecked={editing?.paused ?? false} /> Paused</label></details>
         {form.error ? <Notice kind="bad">{form.error}</Notice> : null}
-        <button className="btn" type="submit">{editing ? "Save bill" : "Save schedule"}</button>
-      </form>
-    </Page>
-  );
+        <button className="btn" type="submit" disabled={locked}>{editing ? "Save bill" : "Save schedule"}</button>
+      </form></Modal>}
+    </div>
+  </Page>;
 }
 
 export function Debts() {
