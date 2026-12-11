@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { api } from "../api.js";
+import { Link } from "react-router-dom";
 import { formatMoney, minorToInput, monthLabel, parseAmount, percentBpsFromInput, todayISO } from "../format.js";
 import { scoped, useAccess, useSession } from "../session.js";
 import type { Bucket, Dashboard } from "../types.js";
@@ -40,6 +41,7 @@ export function Plan() {
 
   return (
     <Page title={monthLabel(dash.budget.periodKey)} lede={`Ready to Assign is ${session.user?.privacyMode ? "hidden" : "the cash that still needs a job"}. The ${label} names are a view of the same balances.`} actions={<button className="btn-secondary" type="button" disabled={!access.canBudget} onClick={() => setMove(true)}>Move money</button>}>
+      <p><Link className="btn-secondary" to="/monthly-budget">Open monthly budget tracker</Link></p>
       <div className="chips" role="group" aria-label="Plan view">
         {([["zero", "Zero-based"], ["envelope", "Envelopes"], ["flex", "Flex"], ["income", "Income plan"]] as const).map(([id, name]) => (
           <button key={id} className="chip" aria-pressed={view === id} onClick={() => setView(id)}>{name}</button>
