@@ -1839,3 +1839,16 @@ CREATE TABLE IF NOT EXISTS merchant_correction_rows (
   split_id text NOT NULL, prior_bucket text, inserted_split integer NOT NULL, removed_estimate integer NOT NULL DEFAULT 0,
   applied_version integer NOT NULL, PRIMARY KEY (batch_id,transaction_id)
 );
+
+
+-- User-scoped monthly budget tracker. It stores plans, never ledger entries.
+CREATE TABLE IF NOT EXISTS monthly_budget_plans (
+ user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+ household_id text NOT NULL REFERENCES households(id) ON DELETE CASCADE,
+ space_id text NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+ month text NOT NULL,
+ version integer NOT NULL DEFAULT 1,
+ payload_json text NOT NULL,
+ updated_at text NOT NULL,
+ PRIMARY KEY (user_id, household_id, space_id, month)
+);

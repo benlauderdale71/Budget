@@ -13,6 +13,7 @@ import { Setup } from "./pages/Setup.js";
 import { Alerts } from "./pages/Alerts.js";
 import { Home } from "./pages/Home.js";
 import { Plan } from "./pages/Plan.js";
+import { MonthlyBudget } from "./pages/MonthlyBudget.js";
 import { Activity } from "./pages/Activity.js";
 import { Accounts } from "./pages/Accounts.js";
 import { Bills, Debts, Forecast, Goals } from "./pages/Planning.js";
@@ -225,6 +226,7 @@ export function App() {
       <Route path="*" element={<Shell><Routes>
         <Route path="/" element={<BudgetHome />} />
         <Route path="/plan" element={<Plan />} />
+        <Route path="/monthly-budget" element={<MonthlyBudget />} />
         <Route path="/activity" element={<Activity />} />
         <Route path="/accounts" element={<Accounts />} />
         <Route path="/wealth" element={<Wealth />} />

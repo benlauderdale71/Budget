@@ -2,7 +2,7 @@ export const suiteGroups = [
   {name:"Everyday money", tools:[
     ["/expected-refunds","Expected refunds","Track posted, partial and overdue refunds against purchases"],
     ["/group-expenses","Group expenses","Split shared costs and track who has been reimbursed"],
-    ["/","Home","Household dashboard and recent changes"],["/activity","Activity","Transactions, splits, matching and reconciliation"],["/plan","Budget plan","Categories, envelopes and assignments"],["/accounts","Accounts","Balances, transfers and account access"],["/receipts","Receipts","Scan and review receipts"],["/spending","Spending report","Categories, merchants and purchases"],
+    ["/","Home","Household dashboard and recent changes"],["/activity","Activity","Transactions, splits, matching and reconciliation"],["/plan","Budget plan","Categories, envelopes and assignments"],["/monthly-budget","Monthly budget tracker","Pay-period budget, imported items and unplanned transaction review"],["/accounts","Accounts","Balances, transfers and account access"],["/receipts","Receipts","Scan and review receipts"],["/spending","Spending report","Categories, merchants and purchases"],
   ]},
   {name:"Assets & markets", tools:[
     ["/portfolio-review","Portfolio fees & risk","Estimate fees, symbol concentration and the impact of price shocks"],
