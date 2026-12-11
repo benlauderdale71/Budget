@@ -3,7 +3,7 @@ export type BudgetLine = {id:string;name:string;amountMinor:number;period:"first
 export type Posted = {id:string;date:string;amountMinor:number};
 const iso=(n:number)=>new Date(n).toISOString().slice(0,10);
 const day=86400000;
-const timestamp=(date:string)=>Date.parse(date+"T00:00:00Z");
+
 export function dueDate(month:string,dueDay:number|null):string|null {
   if(dueDay==null)return null;
   const [y,m]=month.split("-").map(Number);
@@ -44,4 +44,35 @@ export function weeklyBudget<T extends BudgetLine,P extends Posted>(month:string
     weeks.push({start:iso(friday),end:iso(thursday),from:fromDate,to:toDate,partial:friday<start||thursday>end,items,actual,planned,spent,pay,received,unplanned});
   }
   return {weeks,undated};
+}
+
+export function adjacentMonth(month:string,offset:number):string{
+  const [y,m]=month.split("-").map(Number);
+  return iso(Date.UTC(y,m-1+offset,1)).slice(0,7);
+}
+export type MonthBudget<T extends BudgetLine,P extends Posted> = {
+  month:string; lines:T[]; firstPeriodEndDay:number; payMinor:number|null;
+  outflows:P[]; income:Posted[]; matches:Map<string,string|null>;
+  available:boolean;
+};
+// Full weeks share a canonical Friday key; monthly ownership remains the
+// original due or posting date. Never sum overlapping full-week views by month.
+export function fullPaycheckWeeks<T extends BudgetLine,P extends Posted>(selected:MonthBudget<T,P>,neighbors:MonthBudget<T,P>[]){
+  const parts=[selected,...neighbors.filter(n=>n.month!==selected.month&&n.available)];
+  const calendars=parts.map(p=>({month:p.month,calendar:weeklyBudget(p.month,p.lines,p.firstPeriodEndDay,p.payMinor,p.outflows,p.income,p.matches),payKnown:p.payMinor!==null,matches:p.matches}));
+  const central=calendars[0].calendar;
+  const weeks=central.weeks.map(w=>{
+    const pieces=calendars.flatMap(c=>c.calendar.weeks.filter(x=>x.start===w.start).map(x=>({...x,month:c.month,payKnown:c.payKnown,matches:c.matches})));
+    const owner=w.start.slice(0,7),endMonth=w.end.slice(0,7);
+    const missingMonths=[...new Set([owner,endMonth])].filter(m=>!pieces.some(p=>p.month===m));
+    const items=pieces.flatMap(p=>p.items.map(i=>({...i,month:p.month}))).sort((a,b)=>a.date.localeCompare(b.date)||a.line.name.localeCompare(b.line.name)||a.line.id.localeCompare(b.line.id));
+    const actual=pieces.flatMap(p=>p.actual).sort((a,b)=>a.date.localeCompare(b.date)||a.id.localeCompare(b.id));
+    const matched=new Map(pieces.flatMap(p=>[...p.matches]));
+    const payPiece=pieces.find(p=>p.month===owner);
+    return {...w,items,actual,missingMonths,pieces:pieces.map(p=>({month:p.month,planned:p.planned,spent:p.spent,pay:p.pay,received:p.received})).sort((a,b)=>a.month.localeCompare(b.month)),
+      pay:payPiece?.pay??0,payKnown:payPiece?.payKnown??false,received:pieces.reduce((s,p)=>s+p.received,0),
+      planned:pieces.reduce((s,p)=>s+p.planned,0),spent:pieces.reduce((s,p)=>s+p.spent,0),
+      unplanned:actual.filter(t=>!matched.get(t.id)).reduce((s,t)=>s+t.amountMinor,0)};
+  });
+  return {weeks,undated:central.undated,monthlyPay:central.weeks.reduce((s,w)=>s+w.pay,0)};
 }

@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { api } from "../api.js";
-import { dueDate, orderedLines, weeklyBudget } from "../weekly-budget.js";
+import { adjacentMonth, dueDate, orderedLines, fullPaycheckWeeks } from "../weekly-budget.js";
 import { minorToInput, parseAmount, todayISO } from "../format.js";
 import { scoped, useAccess, useSession } from "../session.js";
 import { ErrorNote, Field, Loading, Money, Notice, Page, useLoad } from "../ui.js";
@@ -19,15 +19,16 @@ export function MonthlyBudget(){
   const [month,setMonth]=useState(todayISO().slice(0,7));
   const [dirty,setDirty]=useState(false);
   const url=scoped(session.householdId,"/monthly-budget?month="+month,session.spaceId);
-  const state=useLoad(async()=>({url,result:await api<State>(url,{cache:"no-store"})}),[url,session.tick,session.incomingRevision]);
+  const state=useLoad(async()=>{const result=await api<State>(url,{cache:"no-store"});const neighbors=await Promise.all([-1,1].map(async offset=>{const adjacent=adjacentMonth(month,offset);try{return {month:adjacent,data:await api<State>(scoped(session.householdId,"/monthly-budget?month="+adjacent,session.spaceId),{cache:"no-store"})};}catch{return {month:adjacent,data:null};}}));return {url,result,neighbors};},[url,session.tick,session.incomingRevision]);
   const current=state.data?.url===url?state.data.result:undefined;
+  function selectMonth(value:string){if(value&&(!dirty||window.confirm("Discard unsaved budget edits?"))){setDirty(false);setMonth(value);}}
   return <Page title="Monthly budget tracker" lede="Plan Friday–Thursday paycheck weeks, track bills by due date, reconcile posted bank activity and review purchases outside the plan. No ledger entries are created.">
-    <div className="row"><Field label="Month"><input type="month" value={month} onChange={e=>{if(e.target.value&&(!dirty||window.confirm("Discard unsaved budget edits?"))){setDirty(false);setMonth(e.target.value);}}}/></Field><Link to="/plan">Category budget</Link><Link to="/bills">Bill schedules</Link></div>
-    {session.user?.privacyMode?<Notice>Turn off privacy mode to view or edit detailed budget amounts.</Notice>:!current?state.error?<ErrorNote message={state.error} onRetry={session.bump}/>:<Loading label="Loading monthly budget"/>:<Editor key={url+":"+current.version+":"+current.carriedFrom} data={current} month={month} onDirty={setDirty}/>}
+    <div className="row"><Field label="Month"><input type="month" value={month} onChange={e=>selectMonth(e.target.value)}/></Field><Link to="/plan">Category budget</Link><Link to="/bills">Bill schedules</Link></div>
+    {session.user?.privacyMode?<Notice>Turn off privacy mode to view or edit detailed budget amounts.</Notice>:!current?state.error?<ErrorNote message={state.error} onRetry={session.bump}/>:<Loading label="Loading monthly budget"/>:<Editor key={url+":"+current.version+":"+current.carriedFrom} data={current} month={month} neighbors={state.data?.neighbors??[]} onMonth={selectMonth} onDirty={setDirty}/>}
   </Page>;
 }
 
-function Editor({data,month,onDirty}:{data:State;month:string;onDirty:(value:boolean)=>void}){
+function Editor({data,month,neighbors,onMonth,onDirty}:{data:State;month:string;neighbors:{month:string;data:State|null}[];onMonth:(value:string)=>void;onDirty:(value:boolean)=>void}){
   const session=useSession(),access=useAccess();
   const [plan,setPlan]=useState<Plan>(data.plan),[dirty,setDirty]=useState(false),[busy,setBusy]=useState(false),[error,setError]=useState(""),[notice,setNotice]=useState(""),[preview,setPreview]=useState<Import|null>(null),[showAll,setShowAll]=useState(false);
   const locked=busy||session.offline||!access.canBudget;
@@ -51,8 +52,18 @@ function Editor({data,month,onDirty}:{data:State;month:string;onDirty:(value:boo
   const unmatchedAmount=sum(unresolved.map(t=>t.amountMinor));
   const legacyIncome=plan.incomeFirst+plan.incomeSecond;
   const weeklyPay=plan.weeklyPayMinor??(legacyIncome>0?Math.round(legacyIncome/4):null);
-  const calendar=weeklyBudget(month,plan.lines,plan.firstPeriodEndDay,weeklyPay,transactions,savedAccount?data.incomeTransactions??[]:[],new Map(data.matches.map(m=>[m.transactionId,m.lineId])));
-  const income=sum(calendar.weeks.map(w=>w.pay)),planned=sum(plan.lines.map(r=>r.amountMinor)),spent=sum(transactions.map(t=>t.amountMinor));
+  const payFor=(p:Plan)=>p.weeklyPayMinor??(p.incomeFirst+p.incomeSecond>0?Math.round((p.incomeFirst+p.incomeSecond)/4):null);
+  const sources=new Map([[month,data],...neighbors.flatMap(n=>n.data?[[n.month,n.data] as [string,State]]:[])]);
+  const calendar=fullPaycheckWeeks({month,lines:plan.lines,firstPeriodEndDay:plan.firstPeriodEndDay,payMinor:weeklyPay,outflows:transactions,income:savedAccount?data.incomeTransactions??[]:[],matches:new Map(data.matches.map(m=>[m.transactionId,m.lineId])),available:true},
+    neighbors.flatMap(n=>{
+      if(!n.data)return [];
+      const saved=n.data;
+      const available=saved.version>0||saved.carriedFrom!==null;
+      // Adjacent months use saved or carried-forward plans, never unsaved edits.
+      return [{month:n.month,lines:saved.plan.lines,firstPeriodEndDay:saved.plan.firstPeriodEndDay,payMinor:payFor(saved.plan),outflows:saved.transactions,income:saved.incomeTransactions??[],matches:new Map(saved.matches.map(m=>[m.transactionId,m.lineId])),available}];
+    }));
+  const sourceMatch=(t:Transaction)=>sources.get(t.date.slice(0,7))?.matches.find(m=>m.transactionId===t.id);
+  const income=calendar.monthlyPay,planned=sum(plan.lines.map(r=>r.amountMinor)),spent=sum(transactions.map(t=>t.amountMinor));
   const periodRows=(period:Line["period"])=>orderedLines(plan.lines.filter(r=>r.period===period),month);
   function classify(t:Transaction,value:string){const decisions={...plan.decisions};if(value)decisions[t.id]=value;else delete decisions[t.id];change({...plan,decisions});}
   function addTransaction(t:Transaction){
@@ -93,13 +104,15 @@ function Editor({data,month,onDirty}:{data:State;month:string;onDirty:(value:boo
       <div className="row"><button className="btn-secondary" disabled={locked} onClick={()=>applyImport(false)}>Append to draft</button><button className="btn-secondary" disabled={locked} onClick={()=>applyImport(true)}>Replace draft</button><button className="btn-quiet" onClick={()=>setPreview(null)}>Cancel</button></div></>}
     </section>
     <section className="card"><h2>Friday–Thursday weekly budget</h2>
-      <p className="muted">Bills are ordered by calendar due date. Undated variable allowances are allocated proportionally across calendar days in their original period; no due date is invented. Weeks that cross months show only this month's portion, so monthly totals never double count. Posted outflows are counted in the week they actually occurred. Posted income includes all income deposits, not just wages.</p>
+      <p className="muted">Bills are ordered by calendar due date. Undated variable allowances are allocated proportionally across calendar days in their original period; no due date is invented. Every week includes all seven days, including adjacent months. Each bill belongs to its due-date month and each posted transaction to its posting-date month. A shared week may appear on either month’s screen; monthly totals count only the selected month. Adjacent months show saved or carried-forward budgets. Posted outflows are counted in the week they actually occurred. Posted income includes all income deposits, not just wages.</p>
       {weeklyPay==null&&<Notice>Enter your expected Friday paycheck to calculate weekly remaining funds.</Notice>}
-      {calendar.weeks.map(w=><section className="card" key={w.start}><h3>Friday {w.start} – Thursday {w.end}</h3>{w.partial&&<p className="muted">Selected month portion: {w.from} – {w.to}</p>}
-        <div className="grid two"><p>Expected paycheck <Money minor={w.pay}/></p><p>Posted income <Money minor={w.received}/></p><p>Planned expenses <Money minor={w.planned}/></p><p>Posted outflows <Money minor={w.spent}/></p><p>Planned remaining {weeklyPay==null?"—":<Money minor={w.pay-w.planned}/>}</p><p>Actual net cash flow <Money minor={w.received-w.spent}/></p><p>Budget vs. actual <Money minor={w.planned-w.spent}/></p><p>Unmatched outflows (includes one-time) <Money minor={w.unplanned}/></p></div>
-        <div className="table-scroll"><table><thead><tr><th>Due / allocation date</th><th>Budget item</th><th>Budgeted</th><th>Matched payment</th><th>Status</th></tr></thead><tbody>{w.items.map(i=>{const actual=i.allocated?sum(w.actual.filter(t=>matchById.get(t.id)?.lineId===i.line.id).map(t=>t.amountMinor)):savedAccount?reconciled.get(i.line.id)??0:0;return <tr key={i.line.id}><td>{i.date}{i.allocated?" (allowance)":""}</td><td>{i.line.name}<small>{i.line.paymentMethod}{i.line.notes?" · "+i.line.notes:""}</small></td><td><Money minor={i.amountMinor}/></td><td><Money minor={actual}/></td><td>{i.amountMinor===0?"No amount planned":actual>=i.amountMinor?"Covered":actual>0?"Partial":i.allocated?"Not spent":"Unmatched"}{!i.allocated&&actual>0&&<small>Month-to-date matched total</small>}</td></tr>;})}</tbody></table></div>
+      {calendar.weeks.map(w=><section className="card" key={w.start}><h3>Friday {w.start} – Thursday {w.end}</h3>{w.partial&&<p className="muted">Cross-month paycheck week. Selected-month dates: {w.from} – {w.to}.</p>}
+        {w.missingMonths.length>0&&<Notice>Budget data unavailable for {w.missingMonths.join(", ")}. This week is incomplete; totals below reflect available data only.</Notice>}
+        {w.pieces.map(p=><p key={p.month} className="muted">{p.month} portion: planned <Money minor={p.planned}/> · posted <Money minor={p.spent}/> · expected pay <Money minor={p.pay}/>{p.month!==month&&<button type="button" className="btn-quiet" onClick={()=>onMonth(p.month)}>Open {p.month} budget</button>}</p>)}
+        <div className="grid two"><p>Expected paycheck {w.payKnown?<Money minor={w.pay}/>:"—"}</p><p>Posted income <Money minor={w.received}/></p><p>Planned expenses <Money minor={w.planned}/></p><p>Posted outflows <Money minor={w.spent}/></p><p>Planned remaining {!w.payKnown||w.missingMonths.length?"—":<Money minor={w.pay-w.planned}/>}</p><p>Actual net cash flow <Money minor={w.received-w.spent}/></p><p>Budget vs. actual <Money minor={w.planned-w.spent}/></p><p>Unmatched outflows (includes one-time) <Money minor={w.unplanned}/></p></div>
+        <div className="table-scroll"><table><thead><tr><th>Due / allocation date</th><th>Budget item</th><th>Budgeted</th><th>Matched payment</th><th>Status</th></tr></thead><tbody>{w.items.map(i=>{const source=sources.get(i.month);const actual=i.allocated?sum(w.actual.filter(t=>t.date.startsWith(i.month+"-")&&sourceMatch(t)?.lineId===i.line.id).map(t=>t.amountMinor)):i.month===month?savedAccount?reconciled.get(i.line.id)??0:0:source?.rows.find(r=>r.id===i.line.id)?.actualMinor??0;return <tr key={i.month+":"+i.line.id}><td>{i.date}{i.allocated?" (allowance)":""}<small>{i.month} budget</small></td><td>{i.line.name}<small>{i.line.paymentMethod}{i.line.notes?" · "+i.line.notes:""}</small></td><td><Money minor={i.amountMinor}/></td><td><Money minor={actual}/></td><td>{i.amountMinor===0?"No amount planned":actual>=i.amountMinor?"Covered":actual>0?"Partial":i.allocated?"Not spent":"Unmatched"}{!i.allocated&&actual>0&&<small>Month-to-date matched total</small>}</td></tr>;})}</tbody></table></div>
         {!w.items.length&&<p>No dated bills or allocated allowances in this week.</p>}
-        <details><summary>Posted transactions ({w.actual.length})</summary><div className="table-scroll"><table><thead><tr><th>Date</th><th>Merchant</th><th>Amount</th><th>Budget match</th></tr></thead><tbody>{w.actual.map(t=><tr key={t.id}><td>{t.date}</td><td>{t.payee}</td><td><Money minor={t.amountMinor}/></td><td>{data.plan.lines.find(r=>r.id===matchById.get(t.id)?.lineId)?.name??matchById.get(t.id)?.reason??"Unreviewed"}</td></tr>)}</tbody></table></div></details>
+        <details><summary>Posted transactions ({w.actual.length})</summary><div className="table-scroll"><table><thead><tr><th>Date</th><th>Merchant</th><th>Amount</th><th>Budget match</th></tr></thead><tbody>{w.actual.map(t=><tr key={t.id}><td>{t.date}</td><td>{t.payee}</td><td><Money minor={t.amountMinor}/></td><td>{sources.get(t.date.slice(0,7))?.plan.lines.find(r=>r.id===sourceMatch(t)?.lineId)?.name??sourceMatch(t)?.reason??"Unreviewed"}{t.date.slice(0,7)!==month&&<small>{t.date.slice(0,7)} budget</small>}</td></tr>)}</tbody></table></div></details>
       </section>)}
       {calendar.undated.length>0&&<section><h3>Undated fixed items — assign a due date</h3><p>Not allocated to a week; included in monthly totals. <Money minor={sum(calendar.undated.map(r=>r.amountMinor))}/></p><ul>{calendar.undated.map(r=><li key={r.id}>{r.name}: <Money minor={r.amountMinor}/></li>)}</ul></section>}
     </section>
