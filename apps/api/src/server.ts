@@ -95,6 +95,9 @@ serve({ fetch: app.fetch, port, hostname: process.env.HOST }, () => {
     };
     void pollWallets();
     setInterval(pollWallets, 60_000).unref();
+    let plaidPollRunning=false;
+    const pollPlaid=async()=>{if(plaidPollRunning)return;plaidPollRunning=true;try{await app.pollPlaid();}catch{console.error("Plaid background sync poll could not finish.");}finally{plaidPollRunning=false;}};
+    void pollPlaid();setInterval(pollPlaid,60000).unref();
     let bankPollRunning = false;
     const pollBanks = async () => {
       if (bankPollRunning) return;

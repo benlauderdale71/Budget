@@ -3196,7 +3196,18 @@ export function createApp(db: Database) {
   }
 
   const pollBanks = mountBankRoutes(app, db, actor, (user, householdId, body) => insertTransaction(user, householdId, transactionSchema.parse(body)).then((result) => ({ id: result.id ?? undefined })));
-  mountPlaidRoutes(app, db, actor, limit);
+  const pollPlaid=mountPlaidRoutes(app,db,actor,limit,undefined,async(uid,hid,spaceId)=>{
+    const [user]=await db.query("SELECT * FROM users WHERE id=$1 AND deleted_at IS NULL",[uid]);
+    if(!user)throw new ApiError(404,"User unavailable.");
+    const me=mapUser(user),loaded=await loadSpace(db,me,hid,spaceId);
+    const estimate=importedCategoryEstimator(loaded.input.buckets,loaded.input.transactions);
+    return async(row,accountId,type)=>{
+      const providerId="csv:"+accountId+":"+row.id;
+      const saved=await insertTransaction(me,hid,transactionSchema.parse({spaceId,date:row.date,accountId,amountMinor:row.amountMinor,type,payee:row.payee,originalDescription:row.originalDescription,bankStatus:"posted",reviewStatus:"needs_review",splits:[],providerTransactionId:providerId,opId:providerId}),{estimate,bankCategory:row.bankCategory});
+      if(!saved.id||"duplicate" in saved||"updated" in saved)throw new ApiError(409,"Transaction already exists; review the ledger before retrying.");
+      return saved;
+    };
+  });
   mountCoinbaseWallet(app, db, actor, limit);
   mountMarketRoutes(app, db, actor);
   mountLiveMessages(app, db, actor);
@@ -3221,7 +3232,7 @@ export function createApp(db: Database) {
     uploadDir,
   });
 
-  return Object.assign(app, { pollBanks });
+  return Object.assign(app, { pollBanks, pollPlaid });
 }
 
 function compareTransactionDateDesc(a: Pick<Transaction, "id" | "date">, b: Pick<Transaction, "id" | "date">): number {
