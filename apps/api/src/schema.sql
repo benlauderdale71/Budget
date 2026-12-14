@@ -1852,3 +1852,22 @@ CREATE TABLE IF NOT EXISTS monthly_budget_plans (
  updated_at text NOT NULL,
  PRIMARY KEY (user_id, household_id, space_id, month)
 );
+
+CREATE TABLE IF NOT EXISTS plaid_sync_targets (
+ id text PRIMARY KEY,
+ connection_id text NOT NULL REFERENCES plaid_connections(id) ON DELETE CASCADE,
+ external_account_id text NOT NULL,
+ account_id text NOT NULL UNIQUE REFERENCES accounts(id) ON DELETE CASCADE,
+ space_id text NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+ next_attempt_at text NOT NULL,
+ last_attempt_at text,
+ last_success_at text,
+ latest_posted text,
+ latest_pending text,
+ pending_count integer NOT NULL DEFAULT 0,
+ imported_count integer NOT NULL DEFAULT 0,
+ held_count integer NOT NULL DEFAULT 0,
+ last_error text,
+ UNIQUE(connection_id,external_account_id)
+);
+CREATE INDEX IF NOT EXISTS plaid_sync_due ON plaid_sync_targets(next_attempt_at);
