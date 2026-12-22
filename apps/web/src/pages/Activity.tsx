@@ -25,6 +25,8 @@ export function Activity() {
   const [correction,setCorrection]=useState<{source:Txn|null;scope:string}|null>(null);
   const scope=session.householdId+"/"+session.spaceId;
   const [syncing,setSyncing]=useState(false);
+  const [refreshTick,setRefreshTick]=useState(0);
+  useEffect(()=>{const refresh=()=>{if(document.visibilityState==="visible")setRefreshTick(v=>v+1);};const timer=window.setInterval(refresh,120000);window.addEventListener("focus",refresh);document.addEventListener("visibilitychange",refresh);return()=>{window.clearInterval(timer);window.removeEventListener("focus",refresh);document.removeEventListener("visibilitychange",refresh);};},[]);
   const [categorizing, setCategorizing] = useState(false);
   const [open, setOpen] = useState(false);
   const [editing, setEditing] = useState<Txn | null>(null);
@@ -54,9 +56,9 @@ export function Activity() {
     if (!pageChanged.current) return;
     summaryRef.current?.focus();
   }, [offset]);
-  const dash = useLoad(() => api<Dashboard>(scoped(session.householdId, "/dashboard", session.spaceId)), [session.householdId, session.spaceId, session.tick]);
+  const dash = useLoad(() => api<Dashboard>(scoped(session.householdId, "/dashboard", session.spaceId)), [session.householdId, session.spaceId, session.tick, refreshTick]);
   const views = useLoad(() => api<{ views: { id: string; name: string; query: Record<string, string> }[] }>(scoped(session.householdId, "/views")), [session.householdId, session.tick]);
-  const list = useLoad(() => api<{ total: number; offset: number; transactions: Txn[]; nextOffset: number | null }>(scoped(session.householdId, `/transactions?${collaborationQuery}&limit=${PAGE}&offset=${offset}&sort=${sort}${query ? `&q=${encodeURIComponent(query)}` : ""}${review ? `&review=${encodeURIComponent(review)}` : ""}${accountId ? `&accountId=${encodeURIComponent(accountId)}` : ""}${bucketId ? `&bucketId=${encodeURIComponent(bucketId)}` : ""}${tag ? `&tag=${encodeURIComponent(tag)}` : ""}${ids ? `&ids=${encodeURIComponent(ids)}` : ""}`, session.spaceId)), [session.householdId, session.spaceId, session.tick, query, review, accountId, bucketId, tag, ids, sort, offset, collaborationQuery]);
+  const list = useLoad(() => api<{ total: number; offset: number; transactions: Txn[]; nextOffset: number | null }>(scoped(session.householdId, `/transactions?${collaborationQuery}&limit=${PAGE}&offset=${offset}&sort=${sort}${query ? `&q=${encodeURIComponent(query)}` : ""}${review ? `&review=${encodeURIComponent(review)}` : ""}${accountId ? `&accountId=${encodeURIComponent(accountId)}` : ""}${bucketId ? `&bucketId=${encodeURIComponent(bucketId)}` : ""}${tag ? `&tag=${encodeURIComponent(tag)}` : ""}${ids ? `&ids=${encodeURIComponent(ids)}` : ""}`, session.spaceId)), [session.householdId, session.spaceId, session.tick, refreshTick, query, review, accountId, bucketId, tag, ids, sort, offset, collaborationQuery]);
   const purchases = useLoad(() => api<{ transactions: Txn[] }>(scoped(session.householdId, "/transactions?limit=200", session.spaceId)), [session.householdId, session.spaceId, session.tick]);
   if ((dash.loading || list.loading) && !list.data) return <Loading label="Loading activity" />;
   if (!dash.data || !list.data) return <ErrorNote message={dash.error || list.error || "Could not load activity"} onRetry={session.bump} />;

@@ -75,7 +75,7 @@ export function BankConnection() {
       <p>{link.cache_fetched_at ? `Last successful refresh ${localTime(link.cache_fetched_at)}` : "No completed refresh yet."}
         {link.auto_enabled_at && link.next_attempt_at && <><br />Next scheduled check {localTime(link.next_attempt_at)}</>}
       </p>
-      {link.last_error && <Notice kind="bad">{link.last_error}</Notice>}
+      {link.last_error && <Notice kind="bad">{link.last_error}</Notice>}{link.auto_enabled_at&&(!link.cache_fetched_at||Date.now()-Date.parse(link.cache_fetched_at)>12*3600000)&&<Notice kind="bad">No successful bank refresh in the last 12 hours.</Notice>}{!link.auto_enabled_at&&<Notice>Background refresh is off. Enable it to keep this bank feed updated.</Notice>}
       {state.data?.rules.filter((rule) => rule.link_id === link.id).map((rule) => <p key={rule.id}>
         <strong>{rule.payee}</strong> · {rule.type} into {rule.account_name} · after {rule.starts_after} (UTC) · {rule.posted_count} posted{rule.archived ? " · account archived" : ""}{" "}
         <button type="button" className="btn-quiet" disabled={busy || session.offline} onClick={() => void removeRule(link.id, rule.id)}>Remove rule</button>

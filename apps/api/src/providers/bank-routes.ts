@@ -219,7 +219,7 @@ export function mountBankRoutes(app: Hono, db: Database, actor: (c: Context) => 
         if (data.accounts.filter((source) => source.id === account.id).length !== 1) continue;
         // A prior confirmed import is authoritative; conflicting destinations are never inferred.
         const destinations = await db.query<{account_id:string}>(`SELECT DISTINCT t.account_id FROM bank_imported_rows r JOIN bank_links b ON b.id=r.link_id JOIN transactions t ON t.id=r.transaction_id WHERE b.household_id=$1 AND b.user_id=$2 AND r.external_account_id=$3 AND t.deleted=0`,[hid,userId,account.id]);
-        const candidateIds = new Set([...destinations.map(d=>d.account_id),...matching.map(r=>r.account_id)]);
+        const candidateIds = new Set(destinations.map(d=>d.account_id));
         const rows = simplefinTransactions(account);
         const ids = new Map<string, number>();
         const dailyAmounts = new Map<string, number>();
@@ -228,7 +228,7 @@ export function mountBankRoutes(app: Hono, db: Database, actor: (c: Context) => 
           const key = `${row.date}:${Math.abs(row.amountMinor)}`;
           dailyAmounts.set(key, (dailyAmounts.get(key) ?? 0) + 1);
         }
-        if(candidateIds.size===1){
+        if(matching.length===0&&candidateIds.size===1){
           const accountId=[...candidateIds][0];
           try{
             await target(userId,hid,accountId,account.currency);
