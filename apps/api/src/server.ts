@@ -84,22 +84,27 @@ serve({ fetch: app.fetch, port, hostname: process.env.HOST }, () => {
   };
   void pollAssetValues();
   setInterval(pollAssetValues, 60_000).unref();
+  if (!/^[0-9a-f]{64}$/i.test(process.env.BUDGETCENTS_PROVIDER_KEY ?? "")) console.error("Linked account background sync unavailable: provider encryption configuration missing or invalid.");
   if (/^[0-9a-f]{64}$/i.test(process.env.BUDGETCENTS_PROVIDER_KEY ?? "")) {
+    console.log("Linked account background sync started (bank 6h, wallet 15min).");
     let walletPollRunning = false;
     const pollWallets = async () => {
       if (walletPollRunning) return;
       walletPollRunning = true;
-      try { await pollWalletProviders(db, walletReaders); }
+      try { const r=await pollWalletProviders(db, walletReaders);if(r.due)console.log("Wallet sync",JSON.stringify(r)); }
       catch { console.error("The background wallet sync poll could not finish."); }
       finally { walletPollRunning = false; }
     };
     void pollWallets();
     setInterval(pollWallets, 60_000).unref();
+    let plaidPollRunning=false;
+    const pollPlaid=async()=>{if(plaidPollRunning)return;plaidPollRunning=true;try{const result=await app.pollPlaid();if(result&&(result.due||result.discovery))console.log("Plaid sync",JSON.stringify(result));}catch{console.error("Plaid background sync poll could not finish.");}finally{plaidPollRunning=false;}};
+    void pollPlaid();setInterval(pollPlaid,60000).unref();
     let bankPollRunning = false;
     const pollBanks = async () => {
       if (bankPollRunning) return;
       bankPollRunning = true;
-      try { await app.pollBanks(); }
+      try { const r=await app.pollBanks();if(r.updated||r.failures)console.log("SimpleFIN sync",JSON.stringify(r)); }
       catch { console.error("The background bank sync poll could not finish."); }
       finally { bankPollRunning = false; }
     };

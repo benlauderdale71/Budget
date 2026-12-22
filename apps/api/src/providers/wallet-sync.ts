@@ -34,7 +34,7 @@ export function walletStatus(row: Saved | undefined, scope: WalletScope) {
   try {
     if (row?.sealed_snapshot) snapshot = JSON.parse(openProviderSecret(row.sealed_snapshot, snapshotContext(scope))) as Snapshot;
   } catch { unavailable = true; }
-  return { connected: Boolean(row), snapshot, lastSync: row?.last_success_at ?? null, nextSync: row?.next_attempt_at ?? null,
+  return { connected: Boolean(row), snapshot, lastSync: row?.last_success_at ?? null, stale: Boolean(row && (!row.last_success_at || Date.now()-Date.parse(row.last_success_at)>12*3600000)), nextSync: row?.next_attempt_at ?? null,
     error: unavailable ? "The saved balances could not be opened." : row?.last_error ?? null, needsKey: row?.needs_key ?? false };
 }
 export async function saveWallet(db: Database, scope: WalletScope, credentials: unknown, snapshot: Snapshot | null) {
@@ -68,7 +68,7 @@ export async function refreshWallet(db: Database, scope: WalletScope, read: Wall
         WHERE u.id=$3 AND u.deleted_at IS NULL AND m.household_id=$1 AND s.id=$2
           AND m.role IN ('owner','admin','editor','contributor')
           AND (s.kind<>'personal' OR s.owner_user_id IS NULL OR s.owner_user_id=u.id))
-    RETURNING *`, [...scope, new Date(now + 120_000).toISOString(), lease, at, Boolean(options.immediate),
+    RETURNING *`, [...scope, new Date(now + 600_000).toISOString(), lease, at, Boolean(options.immediate),
     new Date(now - 60_000).toISOString()]);
   if (!row) return walletStatus(await savedWallet(db, scope), scope);
   try {
@@ -77,18 +77,20 @@ export async function refreshWallet(db: Database, scope: WalletScope, read: Wall
     const previous = walletStatus(row, scope).snapshot;
     if (snapshot.recent) {
       snapshot.recent = [...new Map([...(previous?.recent ?? []), ...snapshot.recent].map(item => [item.id, item])).values()]
-        .sort((a, b) => b.date.localeCompare(a.date)).slice(0, 1000);
+        .sort((a, b) => b.date.localeCompare(a.date)).slice(0, 10000);
     }
     if (snapshot.coinbaseActivity) {
-      const available = new Set(snapshot.accounts.map(account => account.id));
-      const older = Object.entries(previous?.coinbaseActivity ?? {}).filter(([id]) => available.has(id));
-      snapshot.coinbaseActivity = Object.fromEntries([...older, ...Object.entries(snapshot.coinbaseActivity)]);
+      const history = {...previous?.coinbaseActivity};
+      for(const [accountId,current] of Object.entries(snapshot.coinbaseActivity)){
+        const old=history[accountId];history[accountId]={next:current.next,activity:[...new Map([...(old?.activity??[]),...current.activity].map(row=>[row.id,row])).values()].sort((a,b)=>b.created_at.localeCompare(a.created_at)).slice(0,10000)};
+      }
+      snapshot.coinbaseActivity=history;
     }
     const sealed = sealProviderSecret(JSON.stringify(snapshot), snapshotContext(scope));
     await db.query(`UPDATE wallet_provider_sync SET sealed_snapshot=$5,last_success_at=$6,next_attempt_at=$7,
-      lease_until=NULL,lease_token=NULL,failures=0,last_error=NULL,needs_key=false
+      lease_until=NULL,lease_token=NULL,failures=CASE WHEN $10::text IS NULL THEN 0 ELSE failures+1 END,last_error=$10,needs_key=false
       WHERE ${filter} AND generation=$8 AND lease_token=$9`,
-      [...scope, sealed, snapshot.observedAt, new Date(Date.parse(snapshot.observedAt) + interval).toISOString(), row.generation, lease]);
+      [...scope, sealed, snapshot.activityError?row.last_success_at:snapshot.observedAt, new Date(Date.parse(snapshot.observedAt) + (snapshot.activityError?5*60_000:interval)).toISOString(), row.generation, lease,snapshot.activityError??null]);
   } catch (error) {
     const needsKey = error instanceof ApiError && error.status === 422;
     const message = error instanceof ApiError ? error.message : "The exchange refresh failed. The last saved balances are available.";
@@ -109,7 +111,9 @@ export async function pollWalletProviders(db: Database, readers: WalletReaders, 
       AND u.deleted_at IS NULL AND m.role IN ('owner','admin','editor','contributor')
       AND (s.kind<>'personal' OR s.owner_user_id IS NULL OR s.owner_user_id=w.user_id)
     ORDER BY w.next_attempt_at LIMIT 12`, [new Date(now).toISOString()]);
+  let synced=0,failed=0;
   for (const row of rows) {
-    await refreshWallet(db, [row.household_id, row.space_id, row.user_id, row.provider], readers[row.provider], { now });
+    try{const result=await refreshWallet(db, [row.household_id, row.space_id, row.user_id, row.provider], readers[row.provider], { now });if(result.error)failed++;else synced++;}catch{failed++;}
   }
+  return {due:rows.length,synced,failed};
 }

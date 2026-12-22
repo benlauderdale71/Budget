@@ -96,9 +96,7 @@ export async function readCryptoExchange(raw: unknown, request: typeof fetch): P
   const now = Date.now();
   const [balance, history] = await Promise.all([
     call("private/user-balance"),
-    call("private/get-transactions", {
-      start_time: String(BigInt(now - 7 * 86_400_000) * 1_000_000n), end_time: String(BigInt(now) * 1_000_000n), limit: 100,
-    }).then(result => format(events.max(100), result.data)).catch(() => null),
+    Promise.all([0,1].map(week=>call("private/get-transactions",{start_time:String(BigInt(now-(week+1)*7*86_400_000)*1_000_000n),end_time:String(BigInt(now-week*7*86_400_000)*1_000_000n),limit:100}).then(result=>format(events.max(100),result.data)))).then(pages=>pages.flat()).catch(()=>null),
   ]);
   const positions = z.array(z.object({ instrument_name: currency, quantity: decimal })).max(500);
   const groups = format(z.array(z.object({ position_balances: positions, isolated_positions: z.array(z.object({

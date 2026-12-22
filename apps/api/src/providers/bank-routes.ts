@@ -137,6 +137,7 @@ export function mountBankRoutes(app: Hono, db: Database, actor: (c: Context) => 
       await lockHousehold(db, hid);
       assertWrite(await requireMember(db, me.id, hid));
       await db.query(`INSERT INTO bank_links (id, household_id, user_id, label, secret, created_at) VALUES ($1,$2,$3,$4,$5,$6)`, [linkId, hid, me.id, body.label, sealProviderSecret(access, `${hid}:${me.id}:${linkId}`), nowIso()]);
+      await db.query("INSERT INTO bank_background_sync(link_id,enabled_at,next_attempt_at) VALUES($1,$2,$2)",[linkId,nowIso()]);
       await audit(db, hid, me.id, "bank.connect", "Connected a bank data feed. No money moved.", "connection", linkId, { visibility: "private", ownerUserId: me.id });
     });
     return c.json({ id: linkId, note: "Connected. Preview bank history and choose a ledger account before importing." }, 201);
@@ -213,7 +214,10 @@ export function mountBankRoutes(app: Hono, db: Database, actor: (c: Context) => 
       const rules = await db.query<PostingRule>("SELECT * FROM bank_posting_rules WHERE link_id=$1", [linkId]);
       for (const account of data.accounts) {
         const matching = rules.filter((rule) => rule.external_account_id === account.id);
-        if (!matching.length || data.accounts.filter((source) => source.id === account.id).length !== 1) continue;
+        if (data.accounts.filter((source) => source.id === account.id).length !== 1) continue;
+        // A prior confirmed import is authoritative; conflicting destinations are never inferred.
+        const destinations = await db.query<{account_id:string}>(`SELECT DISTINCT t.account_id FROM bank_imported_rows r JOIN bank_links b ON b.id=r.link_id JOIN transactions t ON t.id=r.transaction_id WHERE b.household_id=$1 AND b.user_id=$2 AND r.external_account_id=$3 AND t.deleted=0`,[hid,userId,account.id]);
+        const candidateIds = new Set([...destinations.map(d=>d.account_id),...matching.map(r=>r.account_id)]);
         const rows = simplefinTransactions(account);
         const ids = new Map<string, number>();
         const dailyAmounts = new Map<string, number>();
@@ -221,6 +225,21 @@ export function mountBankRoutes(app: Hono, db: Database, actor: (c: Context) => 
           ids.set(row.externalId, (ids.get(row.externalId) ?? 0) + 1);
           const key = `${row.date}:${Math.abs(row.amountMinor)}`;
           dailyAmounts.set(key, (dailyAmounts.get(key) ?? 0) + 1);
+        }
+        if(candidateIds.size===1){
+          const accountId=[...candidateIds][0];
+          try{
+            await target(userId,hid,accountId,account.currency);
+            const opening=await openingDate(hid,accountId);
+            for(const row of rows){
+              if(!row.externalId||ids.get(row.externalId)!==1||!row.amountMinor||row.date<=opening||row.date>fetchedAt.slice(0,10)||dailyAmounts.get(`${row.date}:${Math.abs(row.amountMinor)}`)!==1)continue;
+              if(/\b(transfer|xfer|refund|reimbursement|credit card payment|card payment|loan payment|reversal)\b/i.test(row.payee))continue;
+              if(row.amountMinor>0&&!/\b(payroll|salary|direct deposit)\b/i.test(row.payee))continue;
+              if(await classify(linkId,account.id,row)!=="new")continue;
+              if((await db.query("SELECT 1 FROM transactions WHERE household_id=$1 AND deleted=0 AND date=$2 AND ((account_id=$3 AND abs(amount_minor)=$4) OR (counter_account_id=$3 AND abs(amount_minor)=$4)) LIMIT 1",[hid,row.date,accountId,Math.abs(row.amountMinor)])).length)continue;
+              await postRow({id:userId},hid,linkId,account.id,accountId,row,{type:row.amountMinor<0?"expense":"income",reviewStatus:"needs_review"});
+            }
+          }catch(error){if(!(error instanceof ApiError&&[400,404].includes(error.status)))throw error;}
         }
         for (const rule of matching) {
           try { await target(userId, hid, rule.account_id, account.currency); }
