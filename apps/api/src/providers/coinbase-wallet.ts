@@ -68,15 +68,18 @@ async function readCoinbaseBalances(raw: unknown, request: typeof fetch, invalid
   const key = credentials.parse(raw);
   await verifyKey(request, key, invalidPermissions);
   const path = "/v2/accounts";
-  const result = await coinbase(request, key, path, z.object({ data: z.array(account).max(100), pagination }),
-    new URLSearchParams({ limit: "50" }));
-  const active = result.data.filter(row => /[1-9]/.test(row.balance.amount)).slice(0, 6);
-  const activity = await Promise.allSettled(active.map(async row => {
+  const all: z.infer<typeof account>[]=[];let cursor:string|null=null;let incomplete=false;
+  for(let page=0;page<10;page++){const query=new URLSearchParams({limit:"50"});if(cursor)query.set("starting_after",cursor);const result=await coinbase(request,key,path,z.object({data:z.array(account).max(100),pagination}),query);all.push(...result.data);cursor=nextPage(result.pagination?.next_uri,path);if(!cursor)break;if(page===9)incomplete=true;}
+  const active = all;
+  const readActivity=async (row:z.infer<typeof account>) => {
     const href = `/v2/accounts/${row.id}/transactions`;
-    const history = await coinbase(request, key, href, z.object({ data: z.array(transaction).max(100), pagination }), new URLSearchParams({ limit: "25" }));
-    return [row.id, { activity: history.data, next: nextPage(history.pagination?.next_uri, href) }] as const;
-  }));
-  return { accounts: result.data, next: nextPage(result.pagination?.next_uri, path), observedAt: nowIso(),
+    const activity:z.infer<typeof transaction>[]=[];let next:string|null=null;
+    for(let page=0;page<10;page++){const query=new URLSearchParams({limit:"100"});if(next)query.set("starting_after",next);const history=await coinbase(request,key,href,z.object({data:z.array(transaction).max(100),pagination}),query);activity.push(...history.data);next=nextPage(history.pagination?.next_uri,href);if(!next||history.data.length===0||history.data.some(t=>Date.parse(t.created_at)<Date.now()-90*86400000))break;}
+    return [row.id,{activity,next}] as const;
+  };
+  const activity:PromiseSettledResult<Awaited<ReturnType<typeof readActivity>>>[]=[];
+  for(let i=0;i<active.length;i+=6)activity.push(...await Promise.allSettled(active.slice(i,i+6).map(readActivity)));
+  return { accounts: all, next: cursor, observedAt: nowIso(), activityError: incomplete||activity.some(row=>row.status==="rejected")?"Some Coinbase activity did not refresh. Previous history was kept; retry scheduled.":undefined,
     coinbaseActivity: Object.fromEntries(activity.flatMap(row => row.status === "fulfilled" ? [row.value] : [])) };
 }
 

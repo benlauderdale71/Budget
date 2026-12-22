@@ -4,7 +4,7 @@ import { scoped, useAccess, useSession } from "../session.js";
 import { ErrorNote, Field, useLoad } from "../ui.js";
 
 type Kind = "crypto-app" | "crypto-exchange";
-type State = { connected: boolean; lastSync: string | null; nextSync: string | null; error: string | null; needsKey: boolean;
+type State = { connected: boolean; lastSync: string | null; stale?:boolean; nextSync: string | null; error: string | null; needsKey: boolean;
   snapshot: { accounts: { id: string; name: string; balance: { amount: string; currency: string } }[];
     activityError?: string;
     recent?: { id: string; date: string; label: string; amount: string | null; currency: string | null }[] } | null };
@@ -27,7 +27,7 @@ export function CryptoComWallets() {
 
 function CryptoComConnection({ kind }: { kind: Kind }) {
   const session = useSession(), { canWrite } = useAccess();
-  const [clock, setClock] = useState(0), [busy, setBusy] = useState(false);
+  const [clock, setClock] = useState(0), [busy, setBusy] = useState(false);const [activityLimit,setActivityLimit]=useState(40);
   const [error, setError] = useState(""), [replace, setReplace] = useState(false);
   const url = scoped(session.householdId, "/crypto-com-wallet/" + kind, session.spaceId);
   const refreshUrl = scoped(session.householdId, "/crypto-com-wallet/" + kind + "/refresh", session.spaceId);
@@ -64,7 +64,7 @@ function CryptoComConnection({ kind }: { kind: Kind }) {
       <p><button className="btn-secondary" type="submit" disabled={busy}>{data.connected ? "Replace key" : "Connect Crypto.com"}</button></p>
     </form>}
     {data?.connected && <>
-      <p>{data.lastSync ? "Last synced " + new Date(data.lastSync).toLocaleString() : "Waiting for first sync"} · refreshes every 15 minutes.</p>
+      <p>{data.lastSync ? "Last synced " + new Date(data.lastSync).toLocaleString() : "Waiting for first sync"} · refreshes every 15 minutes.</p>{data.stale&&<ErrorNote message="Wallet transaction history has not successfully synced in the last 12 hours."/>}
       {canWrite && <button type="button" className="btn-secondary" disabled={busy || data.needsKey}
         onClick={() => void run(() => api(refreshUrl, { method: "POST" }, { queue: false }))}>Refresh now</button>}
       {canWrite && !replace && !data.needsKey && <button type="button" className="btn-quiet" onClick={() => setReplace(true)}>Replace key</button>}
@@ -76,9 +76,9 @@ function CryptoComConnection({ kind }: { kind: Kind }) {
         <ul className="workspace-list">{data.snapshot.accounts.map(row => <li key={row.id}>{row.name} · {row.balance.amount} {row.balance.currency}</li>)}</ul>
         {data.snapshot.activityError && <p role="status">{data.snapshot.activityError}</p>}
         {data.snapshot.recent?.length ? <details><summary>Recent activity</summary>
-          <ul className="workspace-list">{data.snapshot.recent.slice(0, 40).map(row => <li key={row.id}>
+          <ul className="workspace-list">{data.snapshot.recent.slice(0, activityLimit).map(row => <li key={row.id}>
             {row.date ? row.date.slice(0, 10) + " · " : ""}{row.label}{row.amount !== null && " · " + row.amount}
-            {row.currency && " " + row.currency}</li>)}</ul>
+            {row.currency && " " + row.currency}</li>)}</ul>{data.snapshot.recent.length>activityLimit&&<button className="btn-quiet" type="button" onClick={()=>setActivityLimit(n=>n+40)}>Show older activity</button>}
         </details> : null}
       </>}
     </>}

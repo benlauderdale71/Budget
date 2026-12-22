@@ -7,7 +7,7 @@ import { ErrorNote, Field, Notice, useFormError, useLoad } from "../ui.js";
 type Amount = { amount: string; currency: string };
 type Balances = { accounts: { id: string; name: string; balance: Amount }[]; next: string | null; observedAt: string };
 type Activity = { activity: { id: string; type: string; status: string; amount: Amount; created_at: string; network?: { hash?: string | null } | null }[]; next: string | null };
-type Connection = { connected: boolean; snapshot: (Balances & { coinbaseActivity?: Record<string, Activity> }) | null; lastSync: string | null; nextSync: string | null; error: string | null;
+type Connection = { connected: boolean; snapshot: (Balances & { coinbaseActivity?: Record<string, Activity> }) | null; lastSync: string | null; stale?:boolean; nextSync: string | null; error: string | null;
   needsKey: boolean; matches: { exchange_id: string; chain: string; hash: string; quantity: string; observed_at: string }[] };
 
 export function CoinbaseWallets({ bookId, wallets }: { bookId?: string; wallets: WalletBook["wallets"] }) {
@@ -102,7 +102,7 @@ export function CoinbaseWallets({ bookId, wallets }: { bookId?: string; wallets:
       <p><button type="submit" className="btn-secondary" disabled={busy}>{settings.data.connected ? "Replace Coinbase key" : "Connect Coinbase"}</button></p>
     </form>}
     {settings.data?.connected && <>
-      <p>{settings.data.lastSync ? "Last synced " + new Date(settings.data.lastSync).toLocaleString() : "Waiting for first sync"} · refreshes every 15 minutes.</p>
+      <p>{settings.data.lastSync ? "Last synced " + new Date(settings.data.lastSync).toLocaleString() : "Waiting for first sync"} · refreshes every 15 minutes.</p>{settings.data.stale&&<ErrorNote message="Wallet transaction history has not successfully synced in the last 12 hours."/>}
       <button type="button" className="btn-secondary" disabled={busy || !canWrite || settings.data.needsKey} onClick={() => void getBalances()}>Refresh balances</button>{" "}
       {canWrite && !replace && !settings.data.needsKey && <button type="button" className="btn-quiet" onClick={() => setReplace(true)}>Replace key</button>}
       <button type="button" className="btn-quiet" disabled={busy} onClick={() => {

@@ -5,6 +5,7 @@ import { id, nowIso, sha256 } from "../crypto.js";
 import type { Database } from "../db.js";
 import { ApiError, assertWrite, lockHousehold, requireMember, type Actor } from "../finance.js";
 import { openProviderSecret, providerKey, sealProviderSecret } from "./secrets.js";
+import { mountPlaidSync, type SyncInsert } from "./plaid-sync.js";
 
 const base = "/api/households/:hid/providers/plaid";
 const product = z.enum(["transactions", "liabilities", "investments"]);
@@ -59,7 +60,7 @@ async function requestPlaid<T>(env: Env, endpoint: string, data: Record<string, 
   return parsed.data;
 }
 
-export function mountPlaidRoutes(app: Hono, db: Database, actor: (c: Context) => Promise<Actor>, limit: (key: string, max: number) => void, request: typeof fetch = (...args) => fetch(...args)) {
+export function mountPlaidRoutes(app: Hono, db: Database, actor: (c: Context) => Promise<Actor>, limit: (key: string, max: number) => void, request: typeof fetch = (...args) => fetch(...args), prepare?:SyncInsert) {
   async function getConnection(hid: string, uid: string, linkId: string) {
     await requireMember(db, uid, hid);
     const [row] = await db.query<Connection>("SELECT * FROM plaid_connections WHERE id=$1 AND household_id=$2 AND user_id=$3 AND revoked_at IS NULL", [linkId, hid, uid]);
@@ -67,12 +68,24 @@ export function mountPlaidRoutes(app: Hono, db: Database, actor: (c: Context) =>
     return row;
   }
   const access = (row: Connection) => ({ access_token: openProviderSecret(row.secret, secretContext(row)) });
+  const sync=prepare?mountPlaidSync(app,db,actor,{
+    connection:getConnection,prepare,
+    async accounts(link){const row=await getConnection(link.household_id,link.user_id,link.id);const result=await requestPlaid(row.env,"/accounts/get",access(row),z.object({accounts:z.array(account)}),request);return result.accounts.map(a=>({id:a.account_id,type:a.type}));},
+    async page(link,externalId,start,end,offset){
+      const row=await getConnection(link.household_id,link.user_id,link.id);
+      const transaction=z.object({transaction_id:z.string(),account_id:z.string(),date,name:z.string().max(500),amount,pending:z.boolean(),iso_currency_code:currency.nullish(),merchant_name:z.string().nullish(),original_description:z.string().nullish(),personal_finance_category:z.object({detailed:z.string(),confidence_level:z.string().nullish()}).nullish()});
+      const result=await requestPlaid(row.env,"/transactions/get",{...access(row),start_date:start,end_date:end,options:{count:500,offset,account_ids:[externalId],include_original_description:true}},z.object({accounts:z.array(account),transactions:z.array(transaction).max(500),total_transactions:z.number().int().nonnegative()}),request);
+      const source=result.accounts.find(a=>a.account_id===externalId);
+      if(!source||result.transactions.some(t=>t.account_id!==externalId))throw new ApiError(400,"The selected Plaid account is unavailable.");
+      return {source:{currency:source.balances.iso_currency_code??null,type:source.type},total:result.total_transactions,rows:result.transactions.map(t=>({id:"plaid:"+sha256(row.id+":"+t.transaction_id),date:t.date,payee:t.merchant_name?.trim().slice(0,500)||t.name,originalDescription:t.original_description?.trim().slice(0,1000)||t.name,amountMinor:t.iso_currency_code? -units(t.amount,t.iso_currency_code):0,currency:t.iso_currency_code??null,pending:t.pending,bankCategory:t.personal_finance_category&&["VERY_HIGH","HIGH"].includes(t.personal_finance_category.confidence_level??"")?t.personal_finance_category.detailed:undefined}))};
+    }
+  }):null;
   app.get(base, async (c) => {
     const me = await actor(c), hid = c.req.param("hid");
     await requireMember(db, me.id, hid);
     c.header("Cache-Control", "no-store");
-    const connections = await db.query("SELECT id,product,env,institution,created_at FROM plaid_connections WHERE household_id=$1 AND user_id=$2 AND revoked_at IS NULL ORDER BY created_at DESC", [hid, me.id]);
-    return c.json({ configured: !!config(), env: config()?.env ?? null, connections });
+    const connections = await db.query("SELECT c.id,c.product,c.env,c.institution,c.created_at,d.last_success_at AS discovery_success,d.last_error AS discovery_error FROM plaid_connections c LEFT JOIN plaid_sync_discovery d ON d.connection_id=c.id WHERE c.household_id=$1 AND c.user_id=$2 AND c.revoked_at IS NULL ORDER BY c.created_at DESC", [hid, me.id]);
+    return c.json({ configured: !!config(), env: config()?.env ?? null, connections, syncTargets:sync?await sync.list(me.id,hid):[] });
   });
   app.post(`${base}/start`, async (c) => {
     const me = await actor(c), hid = c.req.param("hid");
@@ -243,6 +256,8 @@ export function mountPlaidRoutes(app: Hono, db: Database, actor: (c: Context) =>
     const row = await getConnection(hid, me.id, c.req.param("id"));
     await requestPlaid(row.env, "/item/remove", access(row), z.object({ removed: z.literal(true) }), request);
     await db.query("UPDATE plaid_connections SET revoked_at=$1,secret='' WHERE id=$2 AND user_id=$3", [nowIso(), row.id, me.id]);
+    await db.query("DELETE FROM plaid_sync_targets WHERE connection_id=$1",[row.id]);
     return c.json({ revoked: true });
   });
+  return async()=>{if(config()&&sync)return sync.poll();return undefined;};
 }

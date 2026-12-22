@@ -10,7 +10,10 @@ import { ErrorNote, Field, Money, Notice, useFormError, useLoad } from "../ui.js
 const TradeImport = lazy(async () => ({ default: (await import("./BrokerageImport.js")).BrokerageTradesForm }));
 
 type Product = "transactions" | "liabilities" | "investments";
-type Connection = { id: string; institution: string; product: Product; env: string };
+type SyncTarget={id:string;connection_id:string;external_account_id:string;account_id:string;space_id:string;account_name:string;last_success_at:string|null;next_attempt_at:string;latest_posted:string|null;latest_pending:string|null;pending_count:number;imported_count:number;held_count:number;last_error:string|null};
+type SyncResult={status:string;imported:number;held:number;pending:number;error?:string};
+const syncMessage=(r:SyncResult)=>r.status==="synced"?r.imported+" new posted transactions imported · "+r.held+" need review · "+r.pending+" pending at bank.":r.error??"Sync is already running or was attempted in the last 15 minutes.";
+type Connection = { id: string; institution: string; product: Product; env: string; discovery_error?:string|null };
 type Debt = { name: string; mask: string | null; currency: string | null; statementDate: string | null; statementMinor: number | null;
   minimumMinor: number | null; scheduledMinor: number | null; dueDate: string | null };
 type History = { start: string; end: string; nextOffset: number | null; accounts: { id: string; name: string; mask: string | null }[];
@@ -82,7 +85,7 @@ export function PlaidConnection({ spaceId }: { spaceId?: string }) {
   const [note, setNote] = useState("");
   const [busy, setBusy] = useState(false);
   const form = useFormError();
-  const state = useLoad(() => api<{ configured: boolean; env: string | null; connections: Connection[] }>(path, { cache: "no-store" }), [path, tick]);
+  const state = useLoad(() => api<{ configured: boolean; env: string | null; connections: Connection[]; syncTargets?:SyncTarget[] }>(path, { cache: "no-store" }), [path, tick]);
   return <details className="card">
     <summary>Plaid bank and credit connections</summary>
     <p>Authorize an institution in Plaid. Review and import posted transactions to see them in Activity and reports. Credit statements show what the institution reports.</p>
@@ -116,14 +119,16 @@ export function PlaidConnection({ spaceId }: { spaceId?: string }) {
         finally { setBusy(false); }
       }}>Finish after authorizing</button>}
     </>}
-    {state.data?.connections.map((connection) => <PlaidItem key={connection.id} connection={connection} path={path} spaceId={spaceId} onRemoved={() => reload((value) => value + 1)} />)}
+    {state.data?.connections.map((connection) => <PlaidItem key={connection.id} connection={connection} targets={(state.data?.syncTargets??[]).filter(t=>t.connection_id===connection.id)} onSync={()=>reload(v=>v+1)} path={path} spaceId={spaceId} onRemoved={() => reload((value) => value + 1)} />)}
   </details>;
 }
 
-function PlaidItem({ connection, path, spaceId, onRemoved }: { connection: Connection; path: string; spaceId?: string; onRemoved: () => void }) {
+function PlaidItem({ connection, targets, onSync, path, spaceId, onRemoved }: { connection: Connection; targets:SyncTarget[];onSync:()=>void;path: string; spaceId?: string; onRemoved: () => void }) {
   const session = useSession();
   const access = useAccess();
   const [snapshot, setSnapshot] = useState<Snapshot>();
+  const [destination,setDestination]=useState(""),[consent,setConsent]=useState(false),[syncNote,setSyncNote]=useState("");
+  const ledger=useLoad(()=>connection.product==="transactions"&&spaceId?api<{accounts:{id:string;name:string;kind:string;archived?:boolean}[]}>(scoped(session.householdId,"/dashboard",spaceId)):Promise.resolve(null),[session.householdId,spaceId,session.tick,connection.product]);
   const [busy, setBusy] = useState(false);
   const [account, selectAccount] = useState("");
   const [error, setError] = useState("");
@@ -171,6 +176,12 @@ function PlaidItem({ connection, path, spaceId, onRemoved }: { connection: Conne
         finally { setBusy(false); }
       }}>Disconnect</button>
     </div>
+    {connection.product==="transactions"&&!hidden&&<section className="card"><h3>Automatic transaction sync</h3><p>Match the source and budget account once. Posted purchases and clear income import approximately every six hours; possible duplicates, transfers and unclear credits remain in history for review.</p>
+      {syncNote&&<Notice>{syncNote}</Notice>}{connection.discovery_error&&<Notice kind="bad">{connection.discovery_error}</Notice>}
+      {targets.map(t=><div key={t.id} className="card"><strong>{t.account_name}</strong><p>Last successful sync: {t.last_success_at?new Date(t.last_success_at).toLocaleString():"Not yet synced"}</p><p>Latest posted date returned: {t.latest_posted??"None"} · Pending: {t.pending_count} · Held for review: {t.held_count}</p>{t.last_error&&<Notice kind="bad">{t.last_error}</Notice>}{(!t.last_success_at||Date.now()-Date.parse(t.last_success_at)>12*3600000)&&<Notice kind="bad">Activity has not successfully synced in the last 12 hours.</Notice>}<p>Next attempt: {new Date(t.next_attempt_at).toLocaleString()}</p><div className="row"><button className="btn" disabled={busy||session.offline||!access.canWrite} onClick={async()=>{setBusy(true);setError("");try{const r=await api<{results:SyncResult[]}>(path+"/sync-now",{method:"POST",body:JSON.stringify({spaceId:t.space_id,targetId:t.id})},{queue:false});setSyncNote(r.results.length?syncMessage(r.results[0]):"No active sync mapping.");session.bump();onSync();}catch(e){setError(e instanceof Error?e.message:"Sync failed.");}finally{setBusy(false);}}}>Sync now</button><button className="btn-secondary" disabled={busy||session.offline} onClick={async()=>{if(!window.confirm("Disable automatic imports for this account? Existing transactions stay."))return;setBusy(true);try{await api(path+"/"+connection.id+"/sync-targets/"+t.id,{method:"DELETE"},{queue:false});onSync();}catch(e){setError(e instanceof Error?e.message:"Unable to disable sync.");}finally{setBusy(false);}}}>Disable</button></div></div>)}
+      {!sourceAccount&&<p>Preview bank history below, then select the bank account to set up automatic import.</p>}
+      {sourceAccount&&spaceId&&access.canWrite&&!targets.some(t=>t.external_account_id===sourceAccount.id)&&<><p>Selected bank account: <strong>{sourceAccount.name} {sourceAccount.mask?("•••• "+sourceAccount.mask):""}</strong></p><Field label="Import automatically into"><select value={destination} onChange={e=>{setDestination(e.target.value);setConsent(false);}}><option value="">Choose the matching budget account</option>{ledger.data?.accounts.filter(a=>!a.archived&&["checking","savings","cash","credit","credit_card"].includes(a.kind)).map(a=><option key={a.id} value={a.id}>{a.name}</option>)}</select></Field><label className="row"><input type="checkbox" checked={consent} onChange={e=>setConsent(e.target.checked)}/>I confirm these are the same bank account and authorize automatic posted imports.</label><button className="btn" disabled={!consent||!destination||busy||session.offline} onClick={async()=>{setBusy(true);setError("");try{const r=await api<SyncResult>(path+"/"+connection.id+"/sync-targets",{method:"POST",body:JSON.stringify({externalAccountId:sourceAccount.id,accountId:destination,spaceId,consent:true})},{queue:false});setSyncNote(syncMessage(r));setConsent(false);session.bump();onSync();}catch(e){setError(e instanceof Error?e.message:"Unable to enable sync.");}finally{setBusy(false);}}}>Enable automatic sync &amp; import now</button></>}
+    </section>}
     {snapshot && !hidden && <p>Retrieved {new Date(snapshot.observedAt).toLocaleString()} from Plaid.</p>}
     {debts && !hidden && (debts.length ? <ul className="workspace-list">{debts.map((debt, index) => <li key={index}>
       <strong>{debt.name}{debt.mask ? ` •••• ${debt.mask}` : ""}</strong>
@@ -179,7 +190,7 @@ function PlaidItem({ connection, path, spaceId, onRemoved }: { connection: Conne
     </li>)}</ul> : <p>No statement data was returned for this connection.</p>)}
     {history && !hidden && <>
       <p>Posted history from {history.start} through {history.end}. Choose the source account to review it for import.</p>
-      <Field label="Account to review"><select value={account} onChange={(event) => selectAccount(event.target.value)}><option value="">Choose an account</option>
+      <Field label="Account to review"><select value={account} onChange={(event) => {selectAccount(event.target.value);setDestination("");setConsent(false);}}><option value="">Choose an account</option>
         {history.accounts.map((item) => <option key={item.id} value={item.id}>{item.name}{item.mask ? ` •••• ${item.mask}` : ""}</option>)}
       </select></Field>
       {account && <p>{rows.length} posted rows on this page.</p>}
