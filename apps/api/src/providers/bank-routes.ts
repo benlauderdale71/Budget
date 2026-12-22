@@ -56,7 +56,9 @@ export function mountBankRoutes(app: Hono, db: Database, actor: (c: Context) => 
   }
   async function postRow(me: Pick<Actor, "id">, hid: string, linkId: string, externalAccountId: string, accountId: string, row: SourceRow, details: Record<string, unknown>) {
     const external = `simplefin:${sha256(JSON.stringify([hid, me.id, externalAccountId, row.externalId]))}`;
-    const created = await insert(me, hid, { date: row.date, accountId, amountMinor: row.amountMinor, payee: row.payee, bankStatus: "posted", providerTransactionId: external, opId: external, splits: [], ...details });
+    const [destination] = await db.query<{space_id:string}>("SELECT space_id FROM accounts WHERE id=$1 AND household_id=$2",[accountId,hid]);
+    if(!destination)throw new ApiError(404,"Account unavailable.");
+    const created = await insert(me, hid, { spaceId:destination.space_id,date: row.date, accountId, amountMinor: row.amountMinor, payee: row.payee, bankStatus: "posted", providerTransactionId: external, opId: external, splits: [], ...details });
     if (!created.id) throw new ApiError(409, "This transaction could not be imported.");
     await db.query("INSERT INTO bank_imported_rows (link_id, external_account_id, external_id, transaction_id, fingerprint) VALUES ($1,$2,$3,$4,$5)", [linkId, externalAccountId, row.externalId, created.id, sha256(JSON.stringify(row))]);
   }

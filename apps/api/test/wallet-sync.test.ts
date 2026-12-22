@@ -64,7 +64,9 @@ it("uses only the signed read endpoints for Crypto.com Exchange", async () => {
   const snapshot = await readCryptoExchange(credentials, request);
   expect(snapshot.accounts[0].balance.amount).toBe("2.010000000000000001");
   expect(snapshot.recent?.[0]).toMatchObject({ date: stamp, amount: "-0.001", currency: "ETH" });
-  expect(request).toHaveBeenCalledTimes(2);
+  expect(request).toHaveBeenCalledTimes(3);
+  const windows=request.mock.calls.filter(([,options])=>JSON.parse(String(options?.body)).method==="private/get-transactions").map(([,options])=>JSON.parse(String(options?.body)).params);
+  expect(BigInt(windows[0].start_time)-BigInt(windows[1].start_time)).toBe(7n*86400000n*1000000n);
 });
 
 it("polls encrypted saved connections, retains a failed snapshot and respects disconnect during a refresh", async () => {
@@ -98,14 +100,16 @@ it("polls encrypted saved connections, retains a failed snapshot and respects di
     expect(walletStatus(await savedWallet(db, scope), scope)).toMatchObject({
       connected: true, snapshot, lastSync: stamp, nextSync: "2026-12-10T12:15:00.000Z",
     });
+    const partial = await refreshWallet(db, scope, async () => ({...snapshot,observedAt:"2026-12-10T12:15:00.000Z", activityError:"History failed"}),{now:now+15*60_000});
+    expect(partial).toMatchObject({lastSync:stamp,nextSync:"2026-12-10T12:20:00.000Z",error:"History failed"});
     const offline = await refreshWallet(db, scope, async () => { throw new ApiError(429, "Rate limited"); }, {
-      now: now + 15 * 60_000,
+      now: now + 20 * 60_000,
     });
-    expect(offline).toMatchObject({ connected: true, snapshot, error: "Rate limited", needsKey: false });
+    expect(offline).toMatchObject({ connected: true, lastSync:stamp, error: "Rate limited", needsKey: false });
     const disconnected = await refreshWallet(db, scope, async () => {
       await deleteWallet(db, scope);
       return snapshot;
-    }, { now: now + 20 * 60_000 });
+    }, { now: now + 30 * 60_000 });
     expect(disconnected.connected).toBe(false);
     expect(await savedWallet(db, scope)).toBeUndefined();
   } finally {

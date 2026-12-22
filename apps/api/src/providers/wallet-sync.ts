@@ -47,8 +47,8 @@ export async function saveWallet(db: Database, scope: WalletScope, credentials: 
       sealed_key=EXCLUDED.sealed_key,generation=EXCLUDED.generation,sealed_snapshot=EXCLUDED.sealed_snapshot,
       last_success_at=EXCLUDED.last_success_at,next_attempt_at=EXCLUDED.next_attempt_at,
       lease_until=NULL,lease_token=NULL,failures=0,last_error=NULL,needs_key=false`,
-    [...scope, key, randomUUID(), sealed, snapshot?.observedAt ?? null,
-      snapshot ? new Date(Date.parse(snapshot.observedAt) + interval).toISOString() : new Date().toISOString()]);
+    [...scope, key, randomUUID(), sealed, snapshot?.activityError ? null : snapshot?.observedAt ?? null,
+      snapshot ? new Date(Date.parse(snapshot.observedAt) + (snapshot.activityError?5*60_000:interval)).toISOString() : new Date().toISOString()]);
 }
 export async function deleteWallet(db: Database, scope: WalletScope) {
   await db.query(`DELETE FROM wallet_provider_sync WHERE ${filter}`, scope);

@@ -59,7 +59,7 @@ export async function refreshBankHistory(db: Database, hid: string, userId: stri
         const updated = await db.query("UPDATE bank_background_sync SET next_attempt_at=$1,last_error=NULL WHERE link_id=$2 AND enabled_at=$3 RETURNING link_id", [new Date(clock + 6 * hour).toISOString(), linkId, reserve.generation]);
         if (!updated.length) return null;
         if (!data.warnings.length) await options.post?.({ hid, userId, linkId }, data, startedAt);
-        else await db.query("UPDATE bank_background_sync SET last_error=$1 WHERE link_id=$2", ["The bank reported a warning. Review the saved refresh before importing.", linkId]);
+        else await db.query("UPDATE bank_background_sync SET last_error=$1,next_attempt_at=$2 WHERE link_id=$3", ["The bank reported a warning. Review the saved refresh before importing.", new Date(clock+hour).toISOString(),linkId]);
       }
       await db.query("UPDATE bank_links SET cache_json=$1,cache_fetched_at=$2 WHERE id=$3", [JSON.stringify(data), startedAt, linkId]);
       return { data, fetchedAt: startedAt, cached: false };
