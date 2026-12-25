@@ -1,10 +1,14 @@
 # Requirements ledger
 
-BudgetCents is the product. The original specification remains `docs/source/LedgerOne_Complete_Build_Prompt.txt` and is unchanged. LedgerOne is only that document’s historical title.
+Budget HQ Pro is the current product name. BudgetCents remains in package names, environment variables and earlier verification records. The original specification remains `docs/source/LedgerOne_Complete_Build_Prompt.txt` and is unchanged. LedgerOne is only that document’s historical title.
 
 A row is **Implemented and verified** when the applicable interface, API, persistence, permissions, and error handling were exercised together. Older rows that say **Complete and verified** use that same bar. **Implemented, verification pending** means the code is present and a release build or unit test covers part of it, but that user flow was not run on that platform. **Implemented, awaiting external activation** means the adapter and its contract tests exist and the remaining gap is a production credential or a live endpoint. **Still unimplemented** means the workflow has no such adapter. A status row, a stored request, or a test sink is not awaiting activation. Sandbox bank fixtures are not a live aggregation provider. A provider accepting a test message is not confirmed delivery. **Partial** means one named slice is verified and another named slice is still open.
 
-Verification recorded with this ledger, on November 10, 2026:
+## Current release evidence
+
+See [Quality release](QUALITY_RELEASE.md) for the December candidate, [Providers](PROVIDERS.md) for connection setup, [Android](PLAY.md) for signing, and [Markets](STOCKS_CRYPTO.md) for watchlists and portfolio limits. The following historical results describe the builds tested on the dates shown.
+
+## November 10, 2026 baseline
 
 - `npm run typecheck` passed for domain, API, and web.
 - Domain tests: 33 passed. API tests: 29 passed, including match, restore, a dropped transaction response, category edits, rollover effective dates, and scheduled fills. Web typecheck passed.

@@ -64,6 +64,37 @@ function WalletEntry({ wallet, edit, remove }: { wallet: Wallet; edit: (patch: P
       {!s.user?.privacyMode && result.pendingDelta && result.pendingDelta !== "0" && ` · Pending change ${formatChainUnits(result.pendingDelta, result.decimals)} ${result.unit}`}
       {result.slot != null && ` · Slot ${result.slot}`} · Checked {new Date(result.observedAt).toLocaleString()} via {result.source}</p>}
     <button type="button" className="btn-secondary" disabled={busy || s.offline || !!s.user?.privacyMode || !isWalletAsset(wallet.chain, wallet.address, wallet.tokenAddress)} onClick={() => void refresh()}>{busy ? "Checking balance" : "Refresh balance"}</button>
+    {!s.user?.privacyMode && !s.offline && wallet.chain!=="ethereum" && !wallet.tokenAddress && isWalletAsset(wallet.chain,wallet.address) &&
+      <AddressActivity key={key} wallet={wallet}/>}
     <button type="button" className="btn-quiet" onClick={remove}>Remove address</button>
   </fieldset>;
+}
+
+type AddressPage={items:{id:string;date:string|null;status:string;height:number;delta:string|null}[];next:string|null};
+function AddressActivity({wallet}:{wallet:Wallet}) {
+  const s=useSession();
+  const [page,setPage]=useState<AddressPage>(),[busy,setBusy]=useState(false),[error,setError]=useState("");
+  async function load(after?:string) {
+    setBusy(true);setError("");
+    try {
+      const response=await api<AddressPage>(scoped(s.householdId,"/planning-workspaces/wallet-activity",s.spaceId),
+        {cache:"no-store",method:"POST",body:JSON.stringify({wallet:{chain:wallet.chain,address:wallet.address},after})},{queue:false});
+      setPage(response);
+    } catch {setError("Could not verify activity. Try again later.");}
+    finally {setBusy(false);}
+  }
+  return <div>
+    <button type="button" disabled={busy} className="btn-secondary" onClick={()=>void load()}>{page?"Refresh latest activity":"View address activity"}</button>
+    {error && <ErrorNote message={error}/>}
+    {page && <>
+      <p>{wallet.chain==="bitcoin"?"Net BTC change at this address, including change outputs.":"Finalized signatures involving this address. These may include non-transfer activity."} No entries are added to your budget.</p>
+      {!page.items.length && <p>No more activity returned.</p>}
+      <ul className="workspace-list">{page.items.map(e=><li key={e.id}>
+        {e.date?.slice(0,10)} · {e.status} · {wallet.chain==="bitcoin"?"Block":"Slot"} {e.height}
+        {e.delta!==null && " · "+(e.delta.startsWith("-")?"−":"+")+formatChainUnits(e.delta.replace(/^-/,""),8)+" BTC"}
+        <details><summary>Transaction ID</summary><code style={{overflowWrap:"anywhere"}}>{e.id}</code></details>
+      </li>)}</ul>
+      {page.next && <button type="button" className="btn-quiet" disabled={busy} onClick={()=>void load(page.next!)}>Older activity</button>}
+    </>}
+  </div>;
 }

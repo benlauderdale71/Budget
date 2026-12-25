@@ -6,9 +6,9 @@ Budget HQ PRO is a household finance app for the browser and Android. Categories
 
 The web app also includes a [physical asset inventory](docs/PHYSICAL_ASSETS.md): belongings, categories, locations, file import with review, private documents, and dated estimates with research links and sources.
 
-The product was specified as LedgerOne and renamed to BudgetCents. The original prompt, coverage ledger, and source list are unchanged in [docs/source/LedgerOne_Complete_Build_Prompt.txt](docs/source/LedgerOne_Complete_Build_Prompt.txt).
+The product was specified as LedgerOne, renamed to BudgetCents, and is now Budget HQ PRO. The legacy package and environment names remain for technical compatibility. The original prompt, coverage ledger, and source list are unchanged in [docs/source/LedgerOne_Complete_Build_Prompt.txt](docs/source/LedgerOne_Complete_Build_Prompt.txt).
 
-The November 12 personal-use continuation adds conflict-safe income plans, SimpleFIN history previews/imports, Finnhub price confirmation, SMTP and Android FCM clients, revisioned FIFO sale history, and corrected monthly retirement accounting. Start with [provider setup and costs](docs/PROVIDERS.md) and [the current verification record](docs/CONTINUATION_2026_11_12.md). AmFirst coverage, real delivery, device checks and public deployment remain pending; this is not a claim that the entire original specification is complete.
+The public web application is hosted at budgethqpro.com. See [provider setup and costs](docs/PROVIDERS.md), [quality-release verification](docs/QUALITY_RELEASE.md), and the historical [November 12 verification record](docs/CONTINUATION_2026_11_12.md). Individual bank availability, partner activation and native device checks depend on actual configured connections; this is not a claim that the entire original specification is complete.
 
 ## Run it
 
@@ -19,9 +19,9 @@ npm run dev
 
 Open http://127.0.0.1:5173. The API listens on http://127.0.0.1:8787. Use **Open the sample household** or create an account. Sample data is fictional and lives in its own household.
 
-`npm test` runs the money-engine tests and the API tests. `npm run build` typechecks the engine and API and builds the web app. `npm start` serves the API and, when `apps/web/dist` exists, the built site.
+`npm test` runs the money-engine, API and web regression tests. `npm run build` typechecks the engine and API and builds the web app. `npm start` serves the API and, when `apps/web/dist` exists, the built site.
 
-Without `DATABASE_URL`, BudgetCents uses an embedded Postgres-compatible database (PGlite) under `BUDGETCENTS_DATA`. Set `DATABASE_URL` to use PostgreSQL. See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
+Without `DATABASE_URL`, Budget HQ PRO uses an embedded Postgres-compatible database (PGlite) under `BUDGETCENTS_DATA`. Set `DATABASE_URL` to use PostgreSQL. See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
 
 Receipt reading runs on the API with Tesseract and Poppler. Install `tesseract-ocr`, `tesseract-ocr-eng`, and `poppler-utils` on that host. The browser and Android upload the file and review the draft. See [docs/RECEIPTS.md](docs/RECEIPTS.md).
 

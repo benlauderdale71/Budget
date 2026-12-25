@@ -53,3 +53,13 @@ describe("inventory price research", () => {
     expect(searchDescription({name:"2014 household vehicle",brand:"Ford",model:"Escape"})).toContain("2014");
   });
 });
+
+it("rejects mixed storage sizes, model years, accessories and duplicate tracking URLs",async()=>{
+  const unit=phone("one",query,[["Good 128GB","300","USD"],["Good 256GB","600","USD"]]);
+  const data=shop([unit,{...unit,onlineStoreUrl:unit.onlineStoreUrl+"?utm_medium=affiliate#offer"},
+    phone("two",query+" replacement screen",[["Good","301","USD"]]),
+    phone("three",query+" 2021",[["Good","302","USD"]])]);
+  const report=await researchAsset(query,"Electronics","good","USD",async source=>source==="gazelle"?data:Promise.reject());
+  expect(report.matches.map(m=>m.price)).toEqual([30000]);
+  expect(report.estimate).toBeNull();
+});

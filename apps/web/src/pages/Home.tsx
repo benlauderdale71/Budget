@@ -15,7 +15,7 @@ import {
   type DashboardDeviceClass,
 } from "@budgetcents/domain/dashboard-layout";
 import { ApiError, api } from "../api.js";
-import { forgetHouseholdCache, readDashboardCache, writeDashboardCache, type CachedDashboard } from "../offline-cache.js";
+import { forgetHouseholdCache, loadPrivateDashboard, savePrivateDashboard, type CachedDashboard } from "../offline-cache.js";
 import { DASHBOARD_UNDO_STORAGE, readUndoStacks, withUndoStack, writeUndoStacks, type UndoStacks } from "../dashboard-undo.js";
 import { monthLabel } from "../format.js";
 import { scoped, useAccess, useSession } from "../session.js";
@@ -48,7 +48,7 @@ export function Home() {
   const [customizing, setCustomizing] = useState(false);
   const [saving, setSaving] = useState(false);
   const [status, setStatus] = useState("");
-  const [cached, setCached] = useState<CachedDashboard | null>(null);
+  const [cached, setCached] = useState<{ scope: string; value: CachedDashboard } | null>(null);
   const [failed, setFailed] = useState(false);
   const [focusId, setFocusId] = useState<string | null>(null);
   const [retry, setRetry] = useState<{ cards: DashboardCardPreference[]; message: string; focusId: string | null; mode: "change" | "undo" } | null>(null);
@@ -69,26 +69,37 @@ export function Home() {
   const historyKey = `${userId}:${deviceClass}`;
   const past = historyRef.current.get(historyKey) ?? [];
   const shown = draft?.deviceClass === deviceClass ? draft.cards : saved;
-  const state = useLoad(() => api<Dashboard>(scoped(session.householdId, "/dashboard", session.spaceId)), [session.householdId, session.spaceId, session.tick]);
+  const scope = JSON.stringify([userId, session.householdId, session.spaceId ?? null]);
+  const state = useLoad(async () => {
+    try { return { scope, dashboard: await api<Dashboard>(scoped(session.householdId, "/dashboard", session.spaceId)), error: undefined }; }
+    catch (error) { return { scope, dashboard: undefined, allowCache: error instanceof ApiError && error.status === 0, error: error instanceof Error ? error.message : "Could not load dashboard." }; }
+  }, [scope, session.tick]);
+  const result = state.data?.scope === scope ? state.data : undefined;
+  const dashboard = result?.dashboard;
+  const dashboardError = result?.error ?? state.error;
+  const savedCache = cached?.scope === scope && result?.allowCache && !session.user?.privacyMode ? cached.value : null;
   useEffect(() => {
-    const userId = session.user?.id;
     const householdId = session.householdId;
     if (!userId || !householdId) return;
-    if (state.data) {
-      writeDashboardCache(localStorage, userId, householdId, state.data);
+    let active=true;
+    if (dashboard) {
+      if (!session.user?.privacyMode && dashboard.spaceId) void savePrivateDashboard(localStorage,userId,householdId,dashboard.spaceId,dashboard,
+        ()=>active && localStorage.getItem("budgetcents.userId")===userId).catch(()=>undefined);
+      setCached(null);
+      return ()=>{active=false;};
+    }
+    if (!dashboardError || !session.spaceId) return;
+    if (!result?.allowCache || session.user?.privacyMode) {
+      forgetHouseholdCache(localStorage, userId, householdId, session.spaceId);
       setCached(null);
       return;
     }
-    if (!state.error) return;
-    const message = state.error.toLowerCase();
-    if (message.includes("no longer") || message.includes("not found") || message.includes("do not have")) {
-      forgetHouseholdCache(localStorage, userId, householdId);
-      setCached(null);
-      return;
-    }
-    setCached(readDashboardCache(localStorage, userId, householdId));
-  }, [state.data, state.error, session.user?.id, session.householdId]);
-  useEffect(() => { if (state.data) session.adoptSpace(state.data.spaceId); }, [state.data?.spaceId]);
+    void loadPrivateDashboard(localStorage,userId,householdId,session.spaceId).then(value=>{
+      if(active)setCached(value ? {scope,value} : null);
+    });
+    return ()=>{active=false;};
+  }, [dashboard, dashboardError, scope, result?.allowCache, session.user?.privacyMode]);
+  useEffect(() => { if (dashboard) session.adoptSpace(dashboard.spaceId); }, [dashboard?.spaceId]);
   useEffect(() => {
     try {
       sessionStorage.setItem(DASHBOARD_UNDO_STORAGE, writeUndoStacks(historyRef.current));
@@ -179,19 +190,19 @@ export function Home() {
     void persist(copyCards(snapshot), "Previous dashboard layout restored.", "undo", nextFocus);
   }
 
-  if (state.loading && !state.data) return <Loading label="Loading the household" />;
-  if ((state.error || !state.data) && cached) {
-    const saved = cached.dashboard as Dashboard;
+  if ((state.loading || !result) && !dashboard && !savedCache && !dashboardError) return <Loading label="Loading the household" />;
+  if ((dashboardError || !dashboard) && savedCache) {
+    const saved = savedCache.dashboard as Dashboard;
     return (
       <Page title="Home" lede="This is the last dashboard this sign-in was allowed to store on this device.">
-        <Notice kind="bad">Saved {new Date(cached.savedAt).toLocaleString()}. These figures are not the current ledger. A change still waiting on this device is not saved.</Notice>
+        <Notice kind="bad">Saved {new Date(savedCache.savedAt).toLocaleString()}. These figures are not the current ledger. A change still waiting on this device is not saved.</Notice>
         <p>Ready to Assign <Money minor={saved.budget.readyToAssignMinor} />. Cash <Money minor={saved.budget.cashPoolMinor} />.</p>
         <button className="btn" type="button" onClick={session.bump}>Try again</button>
       </Page>
     );
   }
-  if (state.error || !state.data) return <ErrorNote message={state.error ?? "No dashboard"} onRetry={session.bump} />;
-  const dash = state.data;
+  if (dashboardError || !dashboard) return <ErrorNote message={dashboardError ?? "No dashboard"} onRetry={session.bump} />;
+  const dash = dashboard;
   const rows = dashboardDisplayRows(shown, columns);
   return (
     <section data-device-class={deviceClass}>

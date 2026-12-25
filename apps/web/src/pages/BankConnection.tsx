@@ -6,7 +6,7 @@ import { Field, Money, Notice, useFormError, useLoad } from "../ui.js";
 type BankRow = { externalId: string; date: string; amountMinor: number; payee: string; status: "new" | "imported" | "changed" };
 type BankAccount = { externalAccountId: string; name: string; currency: string; referenceBalance: string; balanceDate: number; rows: BankRow[] };
 type BankPreview = { previewId: string; accounts: BankAccount[]; warnings: string[]; note: string; fetchedAt?: string };
-type BankLink = { id: string; label: string; auto_enabled_at: string | null; cache_fetched_at: string | null; next_attempt_at: string | null; last_error: string | null };
+type BankLink = { latestPosted?:string|null; warningCount?:number; id: string; label: string; auto_enabled_at: string | null; cache_fetched_at: string | null; next_attempt_at: string | null; last_error: string | null };
 type BankPostingRule = { id: string; link_id: string; payee: string; type: "income" | "expense"; starts_after: string; posted_count: number; account_name: string; archived: number };
 const localTime = (timestamp: string) => new Date(timestamp).toLocaleString();
 
@@ -72,9 +72,12 @@ export function BankConnection() {
     </form>}
     {state.data?.links.map((link) => <div key={link.id} className="card">
       <strong>{link.label}</strong>
-      <p>{link.cache_fetched_at ? `Last successful refresh ${localTime(link.cache_fetched_at)}` : "No completed refresh yet."}
+      <p>{link.cache_fetched_at ? `Last data received ${localTime(link.cache_fetched_at)}` : "No completed refresh yet."}
+        {link.cache_fetched_at && <><br/>Latest posted date across this feed (UTC) {link.latestPosted ?? "unavailable"}. Check the preview for each account.</>}
         {link.auto_enabled_at && link.next_attempt_at && <><br />Next scheduled check {localTime(link.next_attempt_at)}</>}
       </p>
+      {!!link.warningCount && <Notice kind="bad">The provider returned warnings. Review the feed before importing.</Notice>}
+      {link.auto_enabled_at && link.next_attempt_at && Date.parse(link.next_attempt_at)<Date.now()-300000 && <Notice kind="bad">Bank refresh is overdue. Check the feed and connection status.</Notice>}
       {link.last_error && <Notice kind="bad">{link.last_error}</Notice>}{link.auto_enabled_at&&(!link.cache_fetched_at||Date.now()-Date.parse(link.cache_fetched_at)>12*3600000)&&<Notice kind="bad">No successful bank refresh in the last 12 hours.</Notice>}{!link.auto_enabled_at&&<Notice>Background refresh is off. Enable it to keep this bank feed updated.</Notice>}
       {state.data?.rules.filter((rule) => rule.link_id === link.id).map((rule) => <p key={rule.id}>
         <strong>{rule.payee}</strong> · {rule.type} into {rule.account_name} · after {rule.starts_after} (UTC) · {rule.posted_count} posted{rule.archived ? " · account archived" : ""}{" "}

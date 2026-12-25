@@ -1,30 +1,29 @@
-const EXPONENTS: Record<string, number> = { JPY: 0, KRW: 0, VND: 0, BHD: 3, KWD: 3, OMR: 3 };
+import { currencyExponent } from "@budgetcents/domain/money";
 
-export function exponent(currency: string): number {
-  return EXPONENTS[currency] ?? 2;
-}
+export const exponent = currencyExponent;
 
 export function formatMoney(minor: number, currency = "USD", hidden = false): string {
   if (hidden) return "••••";
   const factor = 10 ** exponent(currency);
   try {
-    return new Intl.NumberFormat("en-US", { style: "currency", currency, maximumFractionDigits: exponent(currency) }).format(minor / factor);
+    return new Intl.NumberFormat("en-US", { style: "currency", currency, minimumFractionDigits: exponent(currency), maximumFractionDigits: exponent(currency) }).format(minor / factor);
   } catch {
     return `${(minor / factor).toFixed(exponent(currency))} ${currency}`;
   }
 }
 
 export function parseAmount(text: string, currency = "USD"): number {
-  const cleaned = text.trim().replace(/[$,\s]/g, "");
-  if (!cleaned) throw new Error("Enter an amount.");
+  const trimmed = text.trim();
+  if (!trimmed) throw new Error("Enter an amount.");
   const places = exponent(currency);
-  const pattern = places === 0 ? /^-?\d+$/ : new RegExp(`^-?\\d+(\\.\\d{0,${places}})?$`);
-  if (!pattern.test(cleaned)) throw new Error(places === 0 ? "Use a whole number." : `Use up to ${places} decimal places.`);
-  const negative = cleaned.startsWith("-");
-  const [whole, frac = ""] = cleaned.replace("-", "").split(".");
-  const minor = Number(whole) * 10 ** places + Number(frac.padEnd(places, "0"));
-  if (!Number.isSafeInteger(minor)) throw new Error("That amount is too large.");
-  return negative ? -minor : minor;
+  // Only accept en-US grouping; a decimal comma must never become thousands.
+  const pattern = new RegExp(`^-?\\$?(?:\\d+|\\d{1,3}(?:,\\d{3})+)${places ? `(?:\\.\\d{0,${places}})?` : ""}$`);
+  if (!pattern.test(trimmed)) throw new Error(places === 0 ? "Use a whole number with valid comma grouping." : `Use up to ${places} decimal places and valid comma grouping (1,234.56).`);
+  const negative = trimmed.startsWith("-");
+  const [whole, frac = ""] = trimmed.replace(/[-$,]/g, "").split(".");
+  const minor = BigInt(whole) * 10n ** BigInt(places) + BigInt(frac.padEnd(places, "0") || "0");
+  if (minor > BigInt(Number.MAX_SAFE_INTEGER)) throw new Error("That amount is too large.");
+  return negative ? -Number(minor) : Number(minor);
 }
 
 export function minorToInput(minor: number, currency = "USD"): string {

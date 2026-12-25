@@ -27,6 +27,7 @@ const event=z.discriminatedUnion("type",[
     pdf:z.string().max(5_333_336).regex(/^[A-Za-z0-9+/]+={0,2}$/)}).strict(),
 ]);
 
+export const taxPartnerConfigured = () => Boolean(settings());
 function settings() {
   const secret=process.env.BUDGETCENTS_TAX_FILING_SECRET??"";
   const coverage=new Set((process.env.BUDGETCENTS_TAX_FILING_COVERAGE??"").split(",").map(value=>value.trim()));

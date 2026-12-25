@@ -66,7 +66,7 @@ export function mountBankRoutes(app: Hono, db: Database, actor: (c: Context) => 
   app.get("/api/households/:hid/providers/simplefin", async (c) => {
     const me = await actor(c); const hid = c.req.param("hid");
     await requireMember(db, me.id, hid);
-    const links = await db.query(`SELECT b.id,b.label,b.created_at,b.last_fetch_at,b.cache_fetched_at,
+    const links = await db.query(`SELECT b.id,b.label,b.created_at,b.last_fetch_at,b.cache_fetched_at,b.cache_json,
       s.enabled_at AS auto_enabled_at,s.next_attempt_at,s.last_attempt_at,s.last_error
       FROM bank_links b LEFT JOIN bank_background_sync s ON s.link_id=b.id
       WHERE b.household_id=$1 AND b.user_id=$2 AND b.revoked_at IS NULL ORDER BY b.created_at`, [hid, me.id]);
@@ -78,7 +78,20 @@ export function mountBankRoutes(app: Hono, db: Database, actor: (c: Context) => 
         AND (a.visibility<>'private' OR a.owner_user_id=$2)
         AND (s.kind<>'personal' OR s.owner_user_id IS NULL OR s.owner_user_id=$2)
       ORDER BY r.starts_after,r.id`, [hid, me.id]);
-    return c.json({ configured: /^[0-9a-f]{64}$/i.test(process.env.BUDGETCENTS_PROVIDER_KEY ?? ""), links, rules, note });
+    return c.json({ configured: /^[0-9a-f]{64}$/i.test(process.env.BUDGETCENTS_PROVIDER_KEY ?? ""), links:links.map(({cache_json,...link})=>{
+      let latestPosted:string|null=null, warningCount=0;
+      try {
+        const data=JSON.parse(String(cache_json??"{}")) as {accounts?:SimplefinAccount[];warnings?:string[]};
+        warningCount=data.warnings?.length??0;
+        for(const a of data.accounts??[]) for(const t of a.transactions){
+          if(!t.pending && t.posted>0 && Number.isFinite(t.posted)){
+            const date=new Date(t.posted*1000).toISOString().slice(0,10);
+            if(!latestPosted || date>latestPosted)latestPosted=date;
+          }
+        }
+      } catch {warningCount=1;}
+      return {...link,latestPosted,warningCount};
+    }), rules, note });
   });
   app.post("/api/households/:hid/providers/simplefin/:id/posting-rules", async (c) => {
     const me = await actor(c); const hid = c.req.param("hid"); const linkId = c.req.param("id");
@@ -228,12 +241,13 @@ export function mountBankRoutes(app: Hono, db: Database, actor: (c: Context) => 
           const key = `${row.date}:${Math.abs(row.amountMinor)}`;
           dailyAmounts.set(key, (dailyAmounts.get(key) ?? 0) + 1);
         }
-        if(matching.length===0&&candidateIds.size===1){
+        if(candidateIds.size===1 && matching.every(rule=>candidateIds.has(rule.account_id))){
           const accountId=[...candidateIds][0];
           try{
             await target(userId,hid,accountId,account.currency);
             const opening=await openingDate(hid,accountId);
             for(const row of rows){
+              if(matching.some(rule=>rule.payee===row.payee))continue;
               if(!row.externalId||ids.get(row.externalId)!==1||!row.amountMinor||row.date<=opening||row.date>fetchedAt.slice(0,10)||dailyAmounts.get(`${row.date}:${Math.abs(row.amountMinor)}`)!==1)continue;
               if(/\b(transfer|xfer|refund|reimbursement|credit card payment|card payment|loan payment|reversal)\b/i.test(row.payee))continue;
               if(row.amountMinor>0&&!/\b(payroll|salary|direct deposit)\b/i.test(row.payee))continue;

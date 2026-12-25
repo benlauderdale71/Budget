@@ -8,7 +8,7 @@ import { ApiError, assertWrite, loadSpace, lockHousehold, type Actor } from "../
 import { publicWallet } from "../wallet-balances.js";
 import { openProviderSecret, providerKey } from "./secrets.js";
 import { cryptoComKey, readCryptoApp, readCryptoExchange } from "./crypto-com-wallet.js";
-import { deleteWallet, refreshWallet, savedWallet, saveWallet, walletContext, walletStatus, type Snapshot, type WalletProvider, type WalletScope } from "./wallet-sync.js";
+import { deleteWallet, historyPage, refreshWallet, savedWallet, saveWallet, walletContext, walletStatus, type Snapshot, type WalletProvider, type WalletScope } from "./wallet-sync.js";
 
 const route = "/api/households/:hid/coinbase-wallet";
 const host = "api.coinbase.com";
@@ -59,28 +59,103 @@ async function verifyKey(request: typeof fetch, key: Key, invalidPermissions: 40
 
 function nextPage(value: string | null | undefined, intendedPath: string) {
   if (!value) return null;
-  const url = new URL(value, `https://${host}`);
+  let url: URL;
+  try { url = new URL(value, `https://${host}`); } catch { return null; }
   const cursor = identifier.safeParse(url.searchParams.get("starting_after"));
   return url.origin === `https://${host}` && url.pathname === intendedPath && cursor.success ? cursor.data : null;
 }
 
-async function readCoinbaseBalances(raw: unknown, request: typeof fetch, invalidPermissions: 400 | 422 = 422): Promise<Snapshot> {
+async function readCoinbaseBalances(raw: unknown, request: typeof fetch, previous?: Snapshot | null, invalidPermissions: 400 | 422 = 422): Promise<Snapshot> {
   const key = credentials.parse(raw);
   await verifyKey(request, key, invalidPermissions);
   const path = "/v2/accounts";
-  const all: z.infer<typeof account>[]=[];let cursor:string|null=null;let incomplete=false;
-  for(let page=0;page<10;page++){const query=new URLSearchParams({limit:"50"});if(cursor)query.set("starting_after",cursor);const result=await coinbase(request,key,path,z.object({data:z.array(account).max(100),pagination}),query);all.push(...result.data);cursor=nextPage(result.pagination?.next_uri,path);if(!cursor)break;if(page===9)incomplete=true;}
-  const active = all;
-  const readActivity=async (row:z.infer<typeof account>) => {
-    const href = `/v2/accounts/${row.id}/transactions`;
-    const activity:z.infer<typeof transaction>[]=[];let next:string|null=null;
-    for(let page=0;page<10;page++){const query=new URLSearchParams({limit:"100"});if(next)query.set("starting_after",next);const history=await coinbase(request,key,href,z.object({data:z.array(transaction).max(100),pagination}),query);activity.push(...history.data);next=nextPage(history.pagination?.next_uri,href);if(!next||history.data.length===0||history.data.some(t=>Date.parse(t.created_at)<Date.now()-90*86400000))break;}
-    return [row.id,{activity,next}] as const;
+  const all = new Map<string, z.infer<typeof account>>();
+  let cursor: string | null = previous?.accountCursor ?? null;
+  const draining = Boolean(previous?.pendingAccounts?.length);
+  const continuing = Boolean(cursor) || draining;
+  const visited = new Set<string>();
+  let incomplete = false;
+  if (cursor) visited.add(cursor);
+  for (let page=0; !draining && page<10; page++) {
+    const query = new URLSearchParams({limit:"50"});
+    if (cursor) query.set("starting_after",cursor);
+    const result = await coinbase(request,key,path,z.object({data:z.array(account).max(100),pagination}),query);
+    for(const item of result.data)all.set(item.id,item);
+    const uri = result.pagination?.next_uri;
+    cursor = nextPage(uri,path);
+    if (!uri) break;
+    if (!cursor || !result.data.length || visited.has(cursor)) {
+      incomplete = true;
+      cursor = null;
+      break;
+    }
+    visited.add(cursor);
+  }
+  // Preserve the prior pages during a multi-pass account scan. Reset the list
+  // on the next fresh scan so removed accounts do not stay in the balance view.
+  const balances = new Map((continuing ? previous?.accounts ?? [] : []).map(a=>[a.id,a]));
+  for(const account of all.values()) balances.set(account.id,account);
+  const todo = [...new Set([...(previous?.pendingAccounts ?? []),...all.keys(),
+    ...Object.keys(previous?.coinbaseResume ?? {})])].filter(id=>balances.has(id));
+  if (draining && previous?.accountScanPending) incomplete=true;
+  const accountScanPending = incomplete;
+  const deadline = Date.now()+240000;
+  const coinbaseResume = { ...previous?.coinbaseResume };
+  const coinbaseThrough = { ...previous?.coinbaseThrough };
+  const now = Date.now();
+  const readActivity = async (row: {id:string}) => {
+    const href = "/v2/accounts/" + row.id + "/transactions";
+    const activity: z.infer<typeof transaction>[] = [];
+    const saved = Object.hasOwn(coinbaseResume, row.id) ? coinbaseResume[row.id] : undefined;
+    const cutoff = saved?.cutoff ?? (coinbaseThrough[row.id] ? coinbaseThrough[row.id] - 86400000 : now - 90 * 86400000);
+    const started = saved?.started ?? now;
+    let next: string | null = null;
+    const seen = new Set<string>();
+    const output = (partial: boolean) => [row.id, {activity, next}, partial] as const;
+    for (let page = 0; page < 10; page++) {
+      if (Date.now() > deadline) return output(true);
+      const query = new URLSearchParams({limit:"100"});
+      if (next) query.set("starting_after", next);
+      let history;
+      try {
+        history = await coinbase(request, key, href, z.object({data:z.array(transaction).max(100), pagination}), query);
+      } catch {
+        if (next) coinbaseResume[row.id] = {cursor: next, cutoff, started};
+        return output(true);
+      }
+      activity.push(...history.data);
+      const uri = history.pagination?.next_uri;
+      next = nextPage(uri, href);
+      if (uri && (!next || !history.data.length || seen.has(next))) {
+        delete coinbaseResume[row.id];
+        next = null;
+        return output(true);
+      }
+      if (!next || history.data.some(t => Date.parse(t.created_at) < cutoff)) {
+        delete coinbaseResume[row.id];
+        // On a resumed scan keep the original head watermark until the next
+        // pass checks everything that arrived during the backfill.
+        coinbaseThrough[row.id] = started;
+        return output(false);
+      }
+      if (!page && saved) next = saved.cursor;
+      seen.add(next);
+      coinbaseResume[row.id] = {cursor: next, cutoff, started};
+    }
+    return output(true);
   };
-  const activity:PromiseSettledResult<Awaited<ReturnType<typeof readActivity>>>[]=[];
-  for(let i=0;i<active.length;i+=6)activity.push(...await Promise.allSettled(active.slice(i,i+6).map(readActivity)));
-  return { accounts: all, next: cursor, observedAt: nowIso(), activityError: incomplete||activity.some(row=>row.status==="rejected")?"Some Coinbase activity did not refresh. Previous history was kept; retry scheduled.":undefined,
-    coinbaseActivity: Object.fromEntries(activity.flatMap(row => row.status === "fulfilled" ? [row.value] : [])) };
+  const activity: PromiseSettledResult<Awaited<ReturnType<typeof readActivity>>>[] = [];
+  while(todo.length && Date.now()<=deadline){
+    const batch = todo.splice(0,6);
+    const results = await Promise.allSettled(batch.map(id=>readActivity({id})));
+    activity.push(...results);
+  }
+  if (cursor || todo.length || Object.keys(coinbaseResume).some(id=>balances.has(id))) incomplete=true;
+  return { accounts: [...balances.values()], next: cursor, accountCursor: cursor ?? undefined, pendingAccounts: todo, accountScanPending,
+    observedAt: nowIso(), coinbaseResume, coinbaseThrough,
+    activityError: incomplete || activity.some(row => row.status === "rejected" || row.value[2])
+      ? "Some Coinbase activity did not refresh. Previous history was kept and a retry is scheduled." : undefined,
+    coinbaseActivity: Object.fromEntries(activity.flatMap(row => row.status === "fulfilled" ? [[row.value[0],row.value[1]] as const] : [])) };
 }
 
 export const walletReaders = { coinbase: readCoinbaseBalances, "crypto-app": readCryptoApp, "crypto-exchange": readCryptoExchange };
@@ -147,6 +222,15 @@ export function mountCoinbaseWallet(app: Hono, db: Database, actor: (c: Context)
     await verifyKey(request, key);
     return key;
   };
+  app.get("/api/households/:hid/wallet-history/:provider", async c => {
+    const provider = z.enum(["coinbase","crypto-app","crypto-exchange"]).parse(c.req.param("provider"));
+    const state = await read(c,provider);
+    if (!state.connection) throw new ApiError(404,"Wallet disconnected.");
+    limit("history:"+state.me.id,60);
+    const stream = provider === "coinbase" ? identifier.parse(c.req.query("account")) : "";
+    const cursor = z.string().regex(/^[a-f0-9]{64}$/).optional().parse(c.req.query("after"));
+    return c.json(await historyPage(db,state.walletScope,state.connection.generation,stream,cursor));
+  });
   app.get(route, async (c) => {
     const state = await read(c);
     const matches = await db.query(`SELECT exchange_id,chain,hash,public_address,quantity,observed_at FROM wallet_exchange_matches
@@ -164,7 +248,7 @@ export function mountCoinbaseWallet(app: Hono, db: Database, actor: (c: Context)
     const parsed = credentials.safeParse(form.data);
     if (!parsed.success) throw new ApiError(400, "Paste the ECDSA private key from Coinbase. It starts with -----BEGIN and ends with -----END.");
     const key = parsed.data;
-    const snapshot = await readCoinbaseBalances(key, request, 400);
+    const snapshot = await readCoinbaseBalances(key, request, null, 400);
     await db.tx(async () => {
       await lockHousehold(db, state.hid);
       assertWrite((await loadSpace(db, state.me, state.hid, state.loaded.spaceId)).member);

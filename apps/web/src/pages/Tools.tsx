@@ -392,9 +392,14 @@ function ImportWorkspace({ source }: { source?: PlaidImportSource }) {
         <Field label="Format"><select name="format" aria-label="Format" value={format} onChange={e=>{setFormat(e.target.value);setPreview(null);}}><option value="csv">CSV</option><option value="ofx">OFX / QFX</option><option value="qif">QIF</option><option value="pdf">Bank statements and screenshots</option></select></Field>
         {format==="pdf" ? <BankStatementPdf key={session.householdId+"/"+spaceId+"/"+importAccountId} url={scoped(session.householdId,"/import/statement-pdf",spaceId)} accountId={importAccountId} onEdit={()=>setPreview(null)} onPreview={text=>previewFile({format:"csv",text})}/> : <><fieldset>
         <legend>How to read the file</legend>
+        {format==="csv" && <details><summary>Import real investment cash activity</summary>
+          <p>Choose Investment cash activity and the account that received the funds. Use this exact CSV header and order.</p>
+          <code style={{overflowWrap:"anywhere"}}>Date,Activity ID,Type,Payee,Amount,Currency,Mode,Status</code>
+          <p>Use YYYY-MM-DD and a unique ID from the source. Enter positive dividend or interest amounts and negative fee amounts. Use USD, real and settled for the last three columns. Exclude trades, simulated activity and transfers. Check against bank imports before confirming.</p>
+        </details>}
         <div className="grid two">
 
-          <Field label="Source"><select name="profile" aria-label="Source"><option value="">Automatic columns</option>{format==="csv"&&<option value="apple-card">Apple Card (Wallet CSV)</option>}<option value="amfirst">America’s First Federal Credit Union</option><option value="mint">Mint</option><option value="ynab">YNAB</option><option value="monarch">Monarch</option><option value="simplifi">Simplifi</option><option value="rocket">Rocket Money</option><option value="everydollar">EveryDollar</option><option value="empower">Empower</option><option value="goodbudget">Goodbudget</option></select></Field>
+          <Field label="Source"><select name="profile" aria-label="Source"><option value="">Automatic columns</option>{format==="csv"&&<><option value="apple-card">Apple Card (Wallet CSV)</option><option value="market-cash">Investment cash activity (USD)</option></>}<option value="amfirst">America’s First Federal Credit Union</option><option value="mint">Mint</option><option value="ynab">YNAB</option><option value="monarch">Monarch</option><option value="simplifi">Simplifi</option><option value="rocket">Rocket Money</option><option value="everydollar">EveryDollar</option><option value="empower">Empower</option><option value="goodbudget">Goodbudget</option></select></Field>
           <Field label="Date order"><select name="dateOrder" aria-label="Date order"><option value="mdy">Month/day/year</option><option value="dmy">Day/month/year</option></select></Field>
           <Field label="Decimal mark"><select name="decimal" aria-label="Decimal mark"><option value="period">1,234.56</option><option value="comma">1.234,56</option></select></Field>
           <Field label="Sign"><select name="inflowSign" aria-label="Sign"><option value="positive_in">Positive amounts enter the account</option><option value="positive_out">Positive amounts leave the account</option></select></Field>
@@ -545,6 +550,7 @@ export function Providers() {
   const [note, setNote] = useState("");
   const [attemptId, setAttemptId] = useState("");
   const [attemptStatus, setAttemptStatus] = useState("");
+  if (state.error) return <Page title="Connections"><Notice kind="bad">{state.error}</Notice></Page>;
   if (!state.data) return <Loading />;
   return (
     <Page title="Connections" lede="Connect a data source, review its history, and choose what enters your ledger. Provider setup and delivery status are listed below.">
@@ -619,6 +625,8 @@ export function Providers() {
       <LiveMessageTests />
       {note ? <Notice>{note}</Notice> : null}
       {state.data.note ? <p className="muted">{state.data.note}</p> : null}
+      <h2>Service setup</h2>
+      <p>Configured means the server has settings for that service. Check enrollment and delivery separately.</p>
       {state.data.providers.map((provider) => (
         <article key={provider.id} className="card" style={{ marginBottom: 12 }}>
           <div className="link-row"><h2>{provider.name}</h2><span>{provider.status.replaceAll("_", " ")}</span></div>

@@ -44,6 +44,7 @@ export function Investments() {
   if (!state.data) return state.loading ? <Loading /> : <ErrorNote message={state.error ?? "No investments"} />;
   return (
     <Page title="Investments" lede={state.data.note}>
+      <p><a href="/import">Review investment cash activity from CSV</a>. Paper trades and changes in portfolio value stay outside your budget.</p>
       <p>{state.data.coverage.pricedCount} of {state.data.coverage.holdingCount} visible holdings have a price. {state.data.coverage.complete ? "The allocation covers the whole visible portfolio." : "The allocation covers only the priced holdings."}</p>
       <div className="table-scroll">
         <table>

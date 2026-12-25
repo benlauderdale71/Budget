@@ -20,7 +20,7 @@ import { fetchFundProfile } from "./providers/fund-profile.js";
 import { serviceContactUrl } from "@budgetcents/domain/service-savings";
 import { mountServiceContacts } from "./service-contacts.js";
 import { mountLegalDocumentCases } from "./legal-documents.js";
-import { publicWallet, readWalletBalance } from "./wallet-balances.js";
+import { publicWallet, readWalletBalance, readAddressActivity } from "./wallet-balances.js";
 import { amazonChargeSuggestions, amazonGroupError } from "@budgetcents/domain/amazon-matching";
 import { performanceError } from "@budgetcents/domain/performance";
 import { benchmarkSymbol, loadMonthlyBenchmark, type BenchmarkSymbol } from "./benchmark-provider.js";
@@ -443,6 +443,15 @@ export function mountPlanningWorkspaces(app: Hono, db: Database, actor: (context
     const accounts = loaded.input.accounts.filter((account) => loaded.visibleAccountIds.has(account.id) && account.currency === loaded.member.currency);
     c.header("Cache-Control", "no-store");
     return c.json({ accounts: accounts.map(({ id, name }) => ({ id, name })), categories: loaded.input.buckets.map(({ id, name, group }) => ({ id, name, group })) });
+  });
+
+  app.post(`${base}/wallet-activity`, bodyLimit({maxSize:4000}), async c=>{
+    const {me}=await context(c);
+    if(me.privacyMode)throw new ApiError(403,"Show amounts to view address activity.");
+    limit("wallet-activity:"+me.id,12);
+    const input=z.object({wallet:publicWallet,after:z.string().max(100).optional()}).parse(await c.req.json());
+    c.header("Cache-Control","no-store");
+    return c.json(await readAddressActivity(input.wallet,input.after));
   });
 
   app.post(`${base}/wallet-balance`, bodyLimit({ maxSize: 4000 }), async (c) => {

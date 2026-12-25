@@ -538,6 +538,14 @@ CREATE TABLE IF NOT EXISTS wallet_provider_sync (
   needs_key boolean NOT NULL DEFAULT false,
   PRIMARY KEY (household_id,space_id,user_id,provider)
 );
+CREATE TABLE IF NOT EXISTS wallet_activity_history (
+  household_id text NOT NULL, space_id text NOT NULL, user_id text NOT NULL, provider text NOT NULL,
+  generation text NOT NULL, stream text NOT NULL, event_key text NOT NULL, occurred_at text NOT NULL, sealed_event text NOT NULL,
+  PRIMARY KEY (household_id,space_id,user_id,provider,generation,stream,event_key),
+  FOREIGN KEY (household_id,space_id,user_id,provider) REFERENCES wallet_provider_sync ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS wallet_activity_order ON wallet_activity_history
+  (household_id,space_id,user_id,provider,generation,stream,occurred_at DESC,event_key DESC);
 CREATE INDEX IF NOT EXISTS wallet_provider_sync_due ON wallet_provider_sync(next_attempt_at);
 INSERT INTO wallet_provider_sync (household_id,space_id,user_id,provider,sealed_key,generation,next_attempt_at)
 SELECT household_id,space_id,user_id,'coinbase',sealed_key,created_at,created_at FROM wallet_exchange_connections
@@ -1871,6 +1879,18 @@ CREATE TABLE IF NOT EXISTS plaid_sync_targets (
  UNIQUE(connection_id,external_account_id)
 );
 CREATE INDEX IF NOT EXISTS plaid_sync_due ON plaid_sync_targets(next_attempt_at);
+-- A held item is not a ledger entry; retain it after the provider lookback expires.
+CREATE TABLE IF NOT EXISTS plaid_sync_held (
+ target_id text NOT NULL REFERENCES plaid_sync_targets(id) ON DELETE CASCADE,
+ provider_id text NOT NULL,
+ row_json text NOT NULL,
+ posted_date text NOT NULL,
+ first_seen_at text NOT NULL,
+ last_seen_at text NOT NULL,
+ dismissed_at text,
+ PRIMARY KEY(target_id,provider_id)
+);
+CREATE INDEX IF NOT EXISTS plaid_sync_held_review ON plaid_sync_held(target_id,posted_date DESC);
 
 CREATE TABLE IF NOT EXISTS plaid_sync_discovery (
  connection_id text PRIMARY KEY REFERENCES plaid_connections(id) ON DELETE CASCADE,

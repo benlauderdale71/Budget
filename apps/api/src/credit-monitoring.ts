@@ -38,6 +38,7 @@ type Enrollment = {
   details_consent_at:string|null;
 };
 
+export const creditPartnerConfigured = () => Boolean(settings());
 function settings() {
   const encryption = process.env.BUDGETCENTS_PROVIDER_KEY ?? "";
   const key = process.env.BUDGETCENTS_CREDIT_PARTNER_WEBHOOK_SECRET ?? "";
