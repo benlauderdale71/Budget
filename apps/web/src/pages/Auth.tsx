@@ -86,6 +86,10 @@ export function Auth() {
         </ul>
       </section>
       <main className="auth-panel">
+        {marketDestination && <aside aria-label="Market Pulse sign-in" style={{ marginBottom: 16 }}>
+          <strong>Continue to Market Pulse</strong>
+          <p className="muted">Stocks &amp; Crypto uses your Budget HQ PRO sign-in. After you sign in, you’ll return to your requested Market Pulse page.</p>
+        </aside>}
         <div className="wordmark" style={{ marginBottom: 16 }}>Budget <i>HQ</i> PRO</div>
         <div className="chips" role="group" aria-label="Account">
           <button className="chip" aria-pressed={mode === "login"} onClick={() => setMode("login")}>Sign in</button>
