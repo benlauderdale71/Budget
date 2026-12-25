@@ -41,7 +41,7 @@ try {
   }
   async function evaluate(expression){
     const out=await cdp("Runtime.evaluate",{expression,returnByValue:true,awaitPromise:true});
-    if(out.exceptionDetails)throw new Error(out.exceptionDetails.text);
+    if(out.exceptionDetails)throw new Error(out.exceptionDetails.exception?.description??out.exceptionDetails.text);
     return out.result.value;
   }
   async function waitPage(path,expression){
@@ -56,8 +56,10 @@ try {
   assert.equal(await evaluate('Boolean(document.querySelector("input[name=currency]"))'),false);
   await evaluate('[...document.querySelectorAll("button")].find(b=>b.textContent.includes("Open the sample household")).click()');
   await until(()=>evaluate('Boolean(document.querySelector(".shell .sidebar"))'),"authenticated demo shell");
-  await evaluate('(()=>{const el=document.getElementById("tool-filter");const setter=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,"value").set;setter.call(el,"monthly budget");el.dispatchEvent(new Event("input",{bubbles:true}));return true;})()');
-  await until(()=>evaluate('document.querySelectorAll("nav[aria-label=Primary] a").length<10 && document.querySelector("nav[aria-label=Primary] a[href=\"/monthly-budget\"]")!==null'),"sidebar tool search");
+  await evaluate('document.getElementById("tool-filter").focus()');
+  await cdp("Input.insertText",{text:"monthly budget"});
+  await until(()=>evaluate(`document.querySelectorAll('nav[aria-label="Primary"] a').length<10 && document.querySelector('nav[aria-label="Primary"] a[href="/monthly-budget"]')!==null`),"sidebar tool search");
+  console.log("Authenticated demo and sidebar tool search passed.");
   for(const path of ["/","/activity","/accounts","/monthly-budget","/providers","/reports","/more"]){
     await waitPage(path,'Boolean(document.querySelector("main .page h1") || document.querySelector("main h1"))');
     assert.equal(await evaluate('Boolean(document.querySelector(".auth-panel"))'),false,"unexpected sign-out on "+path);
