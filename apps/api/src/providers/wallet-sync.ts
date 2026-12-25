@@ -102,6 +102,10 @@ export async function refreshWallet(db: Database, scope: WalletScope, read: Wall
   return walletStatus(await savedWallet(db, scope), scope);
 }
 export async function pollWalletProviders(db: Database, readers: WalletReaders, now = Date.now()) {
+  const [counts] = await db.query<{configured:number;needs_key:number;overdue:number}>(`
+    SELECT count(*)::int AS configured, count(*) FILTER (WHERE needs_key)::int AS needs_key,
+    count(*) FILTER (WHERE last_success_at IS NULL OR last_success_at<$1)::int AS overdue
+    FROM wallet_provider_sync`,[new Date(now-12*3600000).toISOString()]);
   const rows = await db.query<{ household_id: string; space_id: string; user_id: string; provider: WalletProvider }>(`
     SELECT w.household_id,w.space_id,w.user_id,w.provider FROM wallet_provider_sync w
     JOIN users u ON u.id=w.user_id
@@ -115,5 +119,5 @@ export async function pollWalletProviders(db: Database, readers: WalletReaders, 
   for (const row of rows) {
     try{const result=await refreshWallet(db, [row.household_id, row.space_id, row.user_id, row.provider], readers[row.provider], { now });if(result.error)failed++;else synced++;}catch{failed++;}
   }
-  return {due:rows.length,synced,failed};
+  return {due:rows.length,synced,failed,configured:Number(counts?.configured??0),needsKey:Number(counts?.needs_key??0),overdue:Number(counts?.overdue??0)};
 }

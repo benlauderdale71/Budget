@@ -88,9 +88,9 @@ export function queuedCount(): number {
 function needsManualReplay(method: string, opId?: string) {
   return !opId && method !== "PUT" && method !== "DELETE";
 }
-function withQueueLock<T>(name: string, action: () => T | Promise<T>): Promise<T> {
-  if (typeof navigator !== "undefined" && navigator.locks) return navigator.locks.request(name, () => Promise.resolve(action()));
-  return Promise.resolve(action());
+async function withQueueLock<T>(name: string, action: () => T | Promise<T>): Promise<T> {
+  if (typeof navigator !== "undefined" && navigator.locks) return await navigator.locks.request(name, () => action());
+  return await action();
 }
 type FlushResult = { sent: number; rejected: string };
 let flushing: Promise<FlushResult> | null = null;

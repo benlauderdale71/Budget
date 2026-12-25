@@ -64,7 +64,7 @@ function CryptoComConnection({ kind }: { kind: Kind }) {
       <p><button className="btn-secondary" type="submit" disabled={busy}>{data.connected ? "Replace key" : "Connect Crypto.com"}</button></p>
     </form>}
     {data?.connected && <>
-      <p>{data.lastSync ? "Last synced " + new Date(data.lastSync).toLocaleString() : "Waiting for first sync"} · refreshes every 15 minutes.</p>{data.stale&&<ErrorNote message="Wallet transaction history has not successfully synced in the last 12 hours."/>}
+      <p>{data.lastSync ? "Last synced " + new Date(data.lastSync).toLocaleString() : "Waiting for first sync"} · scheduled approximately every 15 minutes. {data.nextSync&&<>Next attempt {new Date(data.nextSync).toLocaleString()}.</>}</p><p className="muted">The last refresh is not the date of the last trade. Activity displayed here is an exchange history, not posted household transactions.</p>{data.stale&&<ErrorNote message="Wallet transaction history has not successfully synced in the last 12 hours."/>}
       {canWrite && <button type="button" className="btn-secondary" disabled={busy || data.needsKey}
         onClick={() => void run(() => api(refreshUrl, { method: "POST" }, { queue: false }))}>Refresh now</button>}
       {canWrite && !replace && !data.needsKey && <button type="button" className="btn-quiet" onClick={() => setReplace(true)}>Replace key</button>}

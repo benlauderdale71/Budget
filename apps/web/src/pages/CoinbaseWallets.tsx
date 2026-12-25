@@ -102,7 +102,7 @@ export function CoinbaseWallets({ bookId, wallets }: { bookId?: string; wallets:
       <p><button type="submit" className="btn-secondary" disabled={busy}>{settings.data.connected ? "Replace Coinbase key" : "Connect Coinbase"}</button></p>
     </form>}
     {settings.data?.connected && <>
-      <p>{settings.data.lastSync ? "Last synced " + new Date(settings.data.lastSync).toLocaleString() : "Waiting for first sync"} · refreshes every 15 minutes.</p>{settings.data.stale&&<ErrorNote message="Wallet transaction history has not successfully synced in the last 12 hours."/>}
+      <p>{settings.data.lastSync ? "Last synced " + new Date(settings.data.lastSync).toLocaleString() : "Waiting for first sync"} · scheduled approximately every 15 minutes. {settings.data.nextSync&&<>Next attempt {new Date(settings.data.nextSync).toLocaleString()}.</>}</p><p className="muted">The last refresh is not the date of the last trade. Activity displayed here is an exchange history, not posted household transactions.</p>{settings.data.stale&&<ErrorNote message="Wallet transaction history has not successfully synced in the last 12 hours."/>}
       <button type="button" className="btn-secondary" disabled={busy || !canWrite || settings.data.needsKey} onClick={() => void getBalances()}>Refresh balances</button>{" "}
       {canWrite && !replace && !settings.data.needsKey && <button type="button" className="btn-quiet" onClick={() => setReplace(true)}>Replace key</button>}
       <button type="button" className="btn-quiet" disabled={busy} onClick={() => {
