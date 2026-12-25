@@ -41,14 +41,14 @@ export async function saveWallet(db: Database, scope: WalletScope, credentials: 
   const key = sealProviderSecret(JSON.stringify(credentials), walletContext(scope));
   const sealed = snapshot ? sealProviderSecret(JSON.stringify(snapshot), snapshotContext(scope)) : null;
   await db.query(`INSERT INTO wallet_provider_sync (household_id,space_id,user_id,provider,sealed_key,generation,
-    sealed_snapshot,last_success_at,next_attempt_at)
-    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+    sealed_snapshot,last_success_at,next_attempt_at,last_error)
+    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
     ON CONFLICT (household_id,space_id,user_id,provider) DO UPDATE SET
       sealed_key=EXCLUDED.sealed_key,generation=EXCLUDED.generation,sealed_snapshot=EXCLUDED.sealed_snapshot,
       last_success_at=EXCLUDED.last_success_at,next_attempt_at=EXCLUDED.next_attempt_at,
-      lease_until=NULL,lease_token=NULL,failures=0,last_error=NULL,needs_key=false`,
+      lease_until=NULL,lease_token=NULL,failures=0,last_error=EXCLUDED.last_error,needs_key=false`,
     [...scope, key, randomUUID(), sealed, snapshot?.activityError ? null : snapshot?.observedAt ?? null,
-      snapshot ? new Date(Date.parse(snapshot.observedAt) + (snapshot.activityError?5*60_000:interval)).toISOString() : new Date().toISOString()]);
+      snapshot ? new Date(Date.parse(snapshot.observedAt) + (snapshot.activityError?5*60_000:interval)).toISOString() : new Date().toISOString(),snapshot?.activityError??null]);
 }
 export async function deleteWallet(db: Database, scope: WalletScope) {
   await db.query(`DELETE FROM wallet_provider_sync WHERE ${filter}`, scope);

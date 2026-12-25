@@ -1,4 +1,4 @@
-import { currencyExponent } from "@budgetcents/domain";
+import { currencyExponent } from "@budgetcents/domain/money";
 
 export const exponent = currencyExponent;
 
@@ -6,7 +6,7 @@ export function formatMoney(minor: number, currency = "USD", hidden = false): st
   if (hidden) return "••••";
   const factor = 10 ** exponent(currency);
   try {
-    return new Intl.NumberFormat("en-US", { style: "currency", currency, maximumFractionDigits: exponent(currency) }).format(minor / factor);
+    return new Intl.NumberFormat("en-US", { style: "currency", currency, minimumFractionDigits: exponent(currency), maximumFractionDigits: exponent(currency) }).format(minor / factor);
   } catch {
     return `${(minor / factor).toFixed(exponent(currency))} ${currency}`;
   }

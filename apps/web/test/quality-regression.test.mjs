@@ -1,5 +1,5 @@
 import {registerHooks} from 'node:module';
-registerHooks({resolve(s,c,next){if(s==="@budgetcents/domain")return next(new URL("../../../packages/domain/src/money.ts",import.meta.url).href,c);if(s.endsWith('.js')&&s.startsWith('.')){try{return next(s,c)}catch(e){return next(s.slice(0,-3)+'.ts',c)}}return next(s,c)}});
+registerHooks({resolve(s,c,next){if(s==="@budgetcents/domain/money")return next(new URL("../../../packages/domain/src/money.ts",import.meta.url).href,c);if(s.endsWith('.js')&&s.startsWith('.')){try{return next(s,c)}catch(e){return next(s.slice(0,-3)+'.ts',c)}}return next(s,c)}});
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 const [api,fmt,money,cache,queue]=await Promise.all([import('../src/api.ts'),import('../src/format.ts'),import('../../../packages/domain/src/money.ts'),import('../src/offline-cache.ts'),import('../src/queue.ts')]);

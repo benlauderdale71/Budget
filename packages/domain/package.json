@@ -6,6 +6,7 @@
   "description": "BudgetCents shared financial calculations. Integer minor units only.",
   "exports": {
     ".": "./src/index.ts",
+    "./money": "./src/money.ts",
     "./dashboard-layout": "./src/dashboard-layout.ts",
     "./access": "./src/access.ts",
     "./lots": "./src/lots.ts",
