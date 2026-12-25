@@ -45,3 +45,15 @@ Before a production rollout, restore matching database and receipt backups into
 an isolated environment with workers disabled. Compare account totals, pending
 items, encrypted history and receipt hashes before and after migration. Record
 backup identifiers and restore time. Never point the drill at a live ledger.
+
+## Optional extended checks
+
+After building, run `node scripts/browser-quality-smoke.mjs --all-routes` with
+Chrome available through `BHQ_CHROME`. This checks signed-in navigation at
+1366 and 390 pixels, encrypted dashboard persistence, uncaught exceptions,
+unexpected sign-outs and page overflow. The separately hosted Markets document
+requires a separate authenticated test. This sweep does not submit every form.
+
+On Windows, `npm run encrypted-bank-sync -- self-test` checks the native profile
+protection round trip without accessing a saved profile. The helper now selects
+the system Windows PowerShell modules even when launched from PowerShell 7.

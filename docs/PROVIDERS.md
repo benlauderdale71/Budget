@@ -114,6 +114,7 @@ To refresh a supported SimpleFIN account, use the **Encrypted bank sync devices*
 | `npm run encrypted-bank-sync -- list` | Claim the setup token locally and list bank account IDs, encrypted account IDs, and recent payees and directions. |
 | `npm run encrypted-bank-sync -- authorize` | Approve future ordinary income or expenses for an exact payee, direction and matching account pair. Enter transfers separately. |
 | `npm run encrypted-bank-sync -- once` | Refresh locally and push ciphertext only. The helper skips pending rows, pre-authorization history and ambiguous existing matches. |
+| `npm run encrypted-bank-sync -- self-test` | Verify Windows profile encryption with a temporary in-memory value. No bank contact or profile change. |
 | `npm run encrypted-bank-sync -- schedule` | Register an hourly Windows task for the next 30 days while the same Windows user is signed in. Rerun to renew the schedule. |
 | `npm run encrypted-bank-sync -- renew` | Replace the expired device token and keep the locally approved posting rules. |
 | `npm run encrypted-bank-sync -- clear-rules` | Remove the local posting authorizations. |

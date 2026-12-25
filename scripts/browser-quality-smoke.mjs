@@ -60,6 +60,28 @@ try {
   await cdp("Input.insertText",{text:"monthly budget"});
   await until(()=>evaluate(`document.querySelectorAll('nav[aria-label="Primary"] a').length<10 && document.querySelector('nav[aria-label="Primary"] a[href="/monthly-budget"]')!==null`),"sidebar tool search");
   console.log("Authenticated demo and sidebar tool search passed.");
+  if (process.argv.includes("--all-routes")) {
+    const source=await readFile(resolve("apps/web/src/suite-navigation.ts"),"utf8");
+    const paths=[...new Set(Array.from(source.split("export const mobileTabs")[0].matchAll(/\["(\/[^"]*)",/g),match=>match[1]))]
+      .filter(path=>path!=="/stocks-crypto/");
+    assert.ok(paths.length>=63,"Navigation coverage unexpectedly decreased");
+    await until(()=>evaluate('Object.keys(localStorage).filter(k=>k.startsWith("budgetcents.cache.")).some(k=>{const v=JSON.parse(localStorage.getItem(k));return v.dashboard.version===1 && v.dashboard.data.length>0})'),"encrypted dashboard persisted");
+    const issues=[];
+    for(const mobile of [false,true]){
+      await cdp("Emulation.setDeviceMetricsOverride",{width:mobile?390:1366,height:mobile?844:900,deviceScaleFactor:1,mobile});
+      for(const path of paths){
+        try {
+          await waitPage(path,'Boolean(document.querySelector("main h1"))');
+          await sleep(150);
+          assert.equal(await evaluate('Boolean(document.querySelector(".auth-panel"))'),false,"unexpected sign-out");
+          assert.equal(await evaluate('document.documentElement.scrollWidth<=window.innerWidth+2'),true,"page overflow");
+        } catch(error) { issues.push({path,mobile,error:error.message}); }
+      }
+      console.log(mobile?"Mobile":"Desktop",paths.length,"routes checked.");
+    }
+    assert.deepEqual(issues,[],"Route failures: "+JSON.stringify(issues));
+    await cdp("Emulation.setDeviceMetricsOverride",{width:1366,height:900,deviceScaleFactor:1,mobile:false});
+  }
   for(const path of ["/","/activity","/accounts","/monthly-budget","/providers","/reports","/more","/wallet-balances","/physical-assets","/import","/investments"]){
     await waitPage(path,'Boolean(document.querySelector("main .page h1") || document.querySelector("main h1"))');
     assert.equal(await evaluate('Boolean(document.querySelector(".auth-panel"))'),false,"unexpected sign-out on "+path);
