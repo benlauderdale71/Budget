@@ -58,7 +58,7 @@ export function projectCash(input: {
       if (event.date !== date) continue;
       if (event.expectedIncome && !input.includeExpectedIncome) continue;
       assertMinor(event.amountMinor, event.label);
-      balance += event.amountMinor;
+      balance = assertMinor(balance + event.amountMinor, "forecast balance");
     }
     if (balance < minimum) {
       minimum = balance;

@@ -228,12 +228,13 @@ export function mountBankRoutes(app: Hono, db: Database, actor: (c: Context) => 
           const key = `${row.date}:${Math.abs(row.amountMinor)}`;
           dailyAmounts.set(key, (dailyAmounts.get(key) ?? 0) + 1);
         }
-        if(matching.length===0&&candidateIds.size===1){
+        if(candidateIds.size===1 && matching.every(rule=>candidateIds.has(rule.account_id))){
           const accountId=[...candidateIds][0];
           try{
             await target(userId,hid,accountId,account.currency);
             const opening=await openingDate(hid,accountId);
             for(const row of rows){
+              if(matching.some(rule=>rule.payee===row.payee))continue;
               if(!row.externalId||ids.get(row.externalId)!==1||!row.amountMinor||row.date<=opening||row.date>fetchedAt.slice(0,10)||dailyAmounts.get(`${row.date}:${Math.abs(row.amountMinor)}`)!==1)continue;
               if(/\b(transfer|xfer|refund|reimbursement|credit card payment|card payment|loan payment|reversal)\b/i.test(row.payee))continue;
               if(row.amountMinor>0&&!/\b(payroll|salary|direct deposit)\b/i.test(row.payee))continue;

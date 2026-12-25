@@ -75,14 +75,14 @@ export async function refreshWallet(db: Database, scope: WalletScope, read: Wall
     const key = JSON.parse(openProviderSecret(row.sealed_key, walletContext(scope)));
     const snapshot = await read(key, options.request ?? fetch);
     const previous = walletStatus(row, scope).snapshot;
-    if (snapshot.recent) {
-      snapshot.recent = [...new Map([...(previous?.recent ?? []), ...snapshot.recent].map(item => [item.id, item])).values()]
-        .sort((a, b) => b.date.localeCompare(a.date)).slice(0, 10000);
+    if (snapshot.recent || previous?.recent) {
+      snapshot.recent = [...new Map([...(previous?.recent ?? []), ...(snapshot.recent ?? [])].map(item => [item.id, item])).values()]
+        .sort((a, b) => b.date.localeCompare(a.date));
     }
-    if (snapshot.coinbaseActivity) {
+    if (snapshot.coinbaseActivity || previous?.coinbaseActivity) {
       const history = {...previous?.coinbaseActivity};
-      for(const [accountId,current] of Object.entries(snapshot.coinbaseActivity)){
-        const old=history[accountId];history[accountId]={next:current.next,activity:[...new Map([...(old?.activity??[]),...current.activity].map(row=>[row.id,row])).values()].sort((a,b)=>b.created_at.localeCompare(a.created_at)).slice(0,10000)};
+      for(const [accountId,current] of Object.entries(snapshot.coinbaseActivity ?? {})){
+        const old=history[accountId];history[accountId]={next:current.next,activity:[...new Map([...(old?.activity??[]),...current.activity].map(row=>[row.id,row])).values()].sort((a,b)=>b.created_at.localeCompare(a.created_at))};
       }
       snapshot.coinbaseActivity=history;
     }

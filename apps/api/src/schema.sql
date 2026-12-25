@@ -1871,6 +1871,18 @@ CREATE TABLE IF NOT EXISTS plaid_sync_targets (
  UNIQUE(connection_id,external_account_id)
 );
 CREATE INDEX IF NOT EXISTS plaid_sync_due ON plaid_sync_targets(next_attempt_at);
+-- A held item is not a ledger entry; retain it after the provider lookback expires.
+CREATE TABLE IF NOT EXISTS plaid_sync_held (
+ target_id text NOT NULL REFERENCES plaid_sync_targets(id) ON DELETE CASCADE,
+ provider_id text NOT NULL,
+ row_json text NOT NULL,
+ posted_date text NOT NULL,
+ first_seen_at text NOT NULL,
+ last_seen_at text NOT NULL,
+ dismissed_at text,
+ PRIMARY KEY(target_id,provider_id)
+);
+CREATE INDEX IF NOT EXISTS plaid_sync_held_review ON plaid_sync_held(target_id,posted_date DESC);
 
 CREATE TABLE IF NOT EXISTS plaid_sync_discovery (
  connection_id text PRIMARY KEY REFERENCES plaid_connections(id) ON DELETE CASCADE,

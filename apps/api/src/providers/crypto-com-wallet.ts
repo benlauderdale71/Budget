@@ -94,10 +94,30 @@ export async function readCryptoExchange(raw: unknown, request: typeof fetch): P
     return object(payload.result);
   }
   const now = Date.now();
-  const [balance, history] = await Promise.all([
+  const historyRows: z.infer<typeof events> = [];
+  let partial=false, requests=0;
+  async function windowHistory(start:bigint,end:bigint):Promise<void>{
+    if(++requests>24){partial=true;return;}
+    try {
+      const result=await call("private/get-transactions",{start_time:String(start),end_time:String(end),limit:100});
+      const rows=format(events.max(100),result.data);
+      historyRows.push(...rows);
+      if(rows.length<100)return;
+      if(start>=end||requests>=24){partial=true;return;}
+      const mid=(start+end)/2n;
+      await windowHistory(start,mid);
+      await windowHistory(mid+1n,end);
+    } catch {partial=true;}
+  }
+  const [balance] = await Promise.all([
     call("private/user-balance"),
-    Promise.all([0,1].map(week=>call("private/get-transactions",{start_time:String(BigInt(now-(week+1)*7*86_400_000)*1_000_000n),end_time:String(BigInt(now-week*7*86_400_000)*1_000_000n),limit:100}).then(result=>format(events.max(100),result.data)))).then(pages=>pages.flat()).catch(()=>null),
+    (async()=>{for(let week=0;week<2;week++){
+      const start=BigInt(now-(week+1)*7*86_400_000)*1_000_000n;
+      const end=BigInt(now-week*7*86_400_000)*1_000_000n-(week?1n:0n);
+      await windowHistory(start,end);
+    }})(),
   ]);
+  const history=[...new Map(historyRows.map(row=>[[row.journal_id,row.event_timestamp_ns,row.isolation_id,row.instrument_name].join(":"),row])).values()];
   const positions = z.array(z.object({ instrument_name: currency, quantity: decimal })).max(500);
   const groups = format(z.array(z.object({ position_balances: positions, isolated_positions: z.array(z.object({
     position_balances: positions, isolation_id: id,
@@ -109,7 +129,7 @@ export async function readCryptoExchange(raw: unknown, request: typeof fetch): P
       id: wallet.isolation_id + ":" + p.instrument_name, name: p.instrument_name + " isolated",
       balance: { amount: p.quantity, currency: p.instrument_name },
     }))),
-  ]), activityError: history === null ? activityError : undefined, recent: (history ?? []).flatMap(row => {
+  ]), activityError: partial ? activityError + " A history window was incomplete; retry is scheduled." : undefined, recent: history.flatMap(row => {
     const journal = id.safeParse(row.journal_id);
     if (!journal.success) return [];
     return [{ id: [journal.data,row.event_timestamp_ns,row.isolation_id,row.instrument_name].join(":"),

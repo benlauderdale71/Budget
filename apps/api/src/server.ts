@@ -88,10 +88,11 @@ serve({ fetch: app.fetch, port, hostname: process.env.HOST }, () => {
   if (/^[0-9a-f]{64}$/i.test(process.env.BUDGETCENTS_PROVIDER_KEY ?? "")) {
     console.log("Linked account background sync started (bank 6h, wallet 15min).");
     let walletPollRunning = false;
+    let walletHeartbeat = 0;
     const pollWallets = async () => {
       if (walletPollRunning) return;
       walletPollRunning = true;
-      try { const r=await pollWalletProviders(db, walletReaders);if(r.due)console.log("Wallet sync",JSON.stringify(r)); }
+      try { const r=await pollWalletProviders(db, walletReaders);if(r.due||Date.now()-walletHeartbeat>=3600000){console.log("Wallet sync",JSON.stringify(r));walletHeartbeat=Date.now();} }
       catch { console.error("The background wallet sync poll could not finish."); }
       finally { walletPollRunning = false; }
     };

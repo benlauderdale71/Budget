@@ -117,3 +117,16 @@ it("polls encrypted saved connections, retains a failed snapshot and respects di
     vi.unstubAllEnvs();
   }
 }, 20_000);
+
+it("splits capped Crypto.com exchange history windows and flags unresolved coverage",async()=>{
+ const request=vi.fn<typeof fetch>(async(_input,options)=>{
+   const body=JSON.parse(String(options?.body));if(body.method==="private/user-balance")return Response.json({code:0,result:{data:[]}});
+   const start=BigInt(body.params.start_time),end=BigInt(body.params.end_time);
+   const full=end-start>4n*86400000n*1000000n;
+   const data=Array.from({length:full?100:2},(_,i)=>({journal_id:String(start+BigInt(i)),event_timestamp_ns:String(start+BigInt(i)),instrument_name:"ETH",transaction_qty:"1",journal_type:"TRADE"}));
+   return Response.json({code:0,result:{data}});
+ });
+ const snapshot=await readCryptoExchange(credentials,request);expect(snapshot.activityError).toBeUndefined();expect(request.mock.calls.length).toBeGreaterThan(3);expect(snapshot.recent?.length).toBeGreaterThan(100);
+ const failure=await readCryptoExchange(credentials,async(input,opts)=>JSON.parse(String(opts?.body)).method==="private/get-transactions"?new Response(null,{status:429}):request(input,opts));
+ expect(failure.activityError).toContain("incomplete");
+});

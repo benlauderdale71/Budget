@@ -2,7 +2,7 @@ import { lazy, Suspense, useEffect, useState } from "react";
 import { NavLink, Navigate, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import { mobileTabs, suiteGroups } from "./suite-navigation.js";
 import { SuiteIcon } from "./SuiteIcon.js";
-import { api } from "./api.js";
+import { api, discardQueuedEdit, downloadBlob, flushQueue, queuedEdits } from "./api.js";
 import { isDeviceSuite, openDeviceMarkets } from "./device-suite.js";
 import { encryptedHomeKey, scoped, useAccess, useSession } from "./session.js";
 import { DevMail, ResetPassword, VerifyEmail } from "./pages/AccountAccess.js";
@@ -161,7 +161,8 @@ function Shell({ children }: { children: React.ReactNode }) {
           {access.readOnly ? <div className="banner" role="status">{ROLE_LABEL[access.role] ?? "Read-only"} access can view shared accounts and the plan. Private accounts stay with their owner. {access.canReview ? "You can comment and mark a shared transaction for review. That does not change the amount, category, or balance." : "You can comment on a shared transaction. A comment does not change the amount, category, or balance."} Saving, importing, and deleting stay with an owner, admin, editor, or contributor.</div> : null}
           {session.incoming ? <div className="banner" role="status">{session.incoming} <button className="btn-secondary" type="button" onClick={() => session.acceptIncoming()}>Reload</button></div> : null}
           {session.offline ? <div className="banner bad" role="status">This browser is offline. A waiting transaction or assignment is not saved until the server accepts it. Figures from the last open session are not the current ledger.{session.queued ? ` ${session.queued} waiting.` : ""}</div> : null}
-          {session.syncError ? <div className="banner bad" role="alert">{session.syncError}</div> : null}
+          {session.syncError ? <div className="banner bad" role="alert">{session.syncError} Your waiting edit has been retained.</div> : null}
+          {session.queued>0&&<OutboxReview/>}
           {updateReady ? <div className="banner" role="status">A new version is ready. Unsent transactions stay on this device. <button className="btn-secondary" type="button" onClick={() => {
             sessionStorage.setItem("budgetcents.reload", "1");
             navigator.serviceWorker.getRegistration().then((registration) => registration?.waiting?.postMessage("skip-waiting"));
@@ -294,3 +295,17 @@ export function App() {
   );
 }
 
+
+
+function OutboxReview(){
+  const session=useSession();
+  const [busy,setBusy]=useState(false),[message,setMessage]=useState("");
+  const entries=queuedEdits();
+  return <details className="banner" role="region" aria-label="Waiting edits"><summary>{entries.length} waiting edit{entries.length===1?"":"s"} on this device</summary>
+    <p>These edits are not confirmed by the server. Review a conflict before retrying. Export a private copy before discarding anything.</p>
+    {message&&<p role="status">{message}</p>}
+    <div className="row"><button className="btn-secondary" disabled={busy||session.offline} onClick={async()=>{setBusy(true);try{const result=await flushQueue();setMessage(result.rejected||`${result.sent} edit(s) confirmed. ${queuedEdits().length} still waiting.`);if(result.sent)session.bump();}catch(e){setMessage(e instanceof Error?e.message:"Could not retry.");}finally{setBusy(false);}}}>Retry waiting edits</button>
+    <button className="btn-secondary" disabled={busy} onClick={()=>{if(window.confirm("Export waiting edits? The file contains private financial information. Store it securely."))downloadBlob(new Blob([JSON.stringify(queuedEdits(),null,2)],{type:"application/json"}),"budgethqpro-waiting-edits.json");}}>Export waiting edits</button></div>
+    <ul>{entries.map((item,i)=><li key={item.queueId??i}>{new Date(item.at).toLocaleString()} · {item.method} {item.path.includes("/transactions")?"transaction":"budget edit"} {item.lastError&&<strong> · {item.lastError}</strong>} {item.queueId&&(item.manualReview||(!item.opId&&item.method!=="PUT"&&item.method!=="DELETE"))&&<button className="btn-secondary" disabled={busy||session.offline||i!==0} onClick={async()=>{if(!window.confirm("Check your ledger first. Retry this edit only if the original operation did not take effect. Continue?"))return;setBusy(true);try{const result=await flushQueue(item.queueId);setMessage(result.rejected||`${result.sent} edit(s) confirmed.`);if(result.sent)session.bump();}finally{setBusy(false);}}}>Confirm &amp; retry</button>} {item.queueId&&<button className="btn-quiet" disabled={busy} onClick={async()=>{if(!window.confirm("Discard this unsent edit from this device? Check the ledger and export a copy first."))return;setBusy(true);try{await discardQueuedEdit(item.queueId!);setMessage("Waiting edit removed from this device; the ledger was not changed.");}catch(e){setMessage(e instanceof Error?e.message:"Could not remove edit.");}finally{setBusy(false);}}}>Discard edit</button>}</li>)}</ul>
+  </details>;
+}

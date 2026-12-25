@@ -14,23 +14,23 @@ export interface CachedDashboard {
   dashboard: unknown;
 }
 
-function keyFor(userId: string, householdId: string) {
-  return `${PREFIX}${userId}.${householdId}`;
+function keyFor(userId: string, householdId: string, spaceId?: string) {
+  return PREFIX + JSON.stringify([userId, householdId, spaceId ?? null]);
 }
 
-export function writeDashboardCache(store: CacheStorage, userId: string, householdId: string, dashboard: unknown, now = Date.now()) {
+export function writeDashboardCache(store: CacheStorage, userId: string, householdId: string, dashboard: unknown, now = Date.now(), spaceId?: string) {
   if (!userId || !householdId) return;
-  store.setItem(keyFor(userId, householdId), JSON.stringify({ savedAt: new Date(now).toISOString(), dashboard }));
+  store.setItem(keyFor(userId, householdId, spaceId), JSON.stringify({ savedAt: new Date(now).toISOString(), dashboard }));
 }
 
-export function readDashboardCache(store: CacheStorage, userId: string, householdId: string, now = Date.now()): CachedDashboard | null {
+export function readDashboardCache(store: CacheStorage, userId: string, householdId: string, now = Date.now(), spaceId?: string): CachedDashboard | null {
   if (!userId || !householdId) return null;
-  const key = keyFor(userId, householdId);
+  const key = keyFor(userId, householdId, spaceId);
   const raw = store.getItem(key);
   if (!raw) return null;
   try {
     const parsed = JSON.parse(raw) as CachedDashboard;
-    if (!parsed.savedAt || Date.parse(parsed.savedAt) + MAX_AGE_MS < now) {
+    if (!parsed.savedAt || !Number.isFinite(Date.parse(parsed.savedAt)) || Date.parse(parsed.savedAt) > now || Date.parse(parsed.savedAt) + MAX_AGE_MS < now || !parsed.dashboard) {
       store.removeItem(key);
       return null;
     }
@@ -41,8 +41,8 @@ export function readDashboardCache(store: CacheStorage, userId: string, househol
   }
 }
 
-export function forgetHouseholdCache(store: CacheStorage, userId: string, householdId: string) {
-  store.removeItem(keyFor(userId, householdId));
+export function forgetHouseholdCache(store: CacheStorage, userId: string, householdId: string, spaceId?: string) {
+  store.removeItem(keyFor(userId, householdId, spaceId));
 }
 
 export function clearDashboardCaches(store: CacheStorage) {

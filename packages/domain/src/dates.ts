@@ -144,10 +144,12 @@ export function nextDateForCadence(current: string, cadence: Cadence, customDays
 
 export function occurrences(start: string, cadence: Cadence, until: string, limit = 400, customDays?: number): string[] {
   const out: string[] = [];
+  const monthSteps: Partial<Record<Cadence, number>> = { monthly: 1, every_2_months: 2, every_3_months: 3, every_6_months: 6, annual: 12 };
+  const step = monthSteps[cadence];
   let cursor = start;
   for (let i = 0; i < limit && cursor <= until; i++) {
     out.push(cursor);
-    cursor = nextDateForCadence(cursor, cadence, customDays);
+    cursor = step ? addMonths(start, (i + 1) * step) : nextDateForCadence(cursor, cadence, customDays);
   }
   return out;
 }
