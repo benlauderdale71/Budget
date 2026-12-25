@@ -103,7 +103,9 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     }
     setHouseholdId(next);
     deviceHousehold(next);
-    const storedSpace = localStorage.getItem(`budgetcents.space.${next}`) ?? undefined;
+    const lastProfile = readProfile();
+    const defaultSpace = lastProfile?.user.id===data.user.id && lastProfile.householdId===next ? lastProfile.spaceId : undefined;
+    const storedSpace = localStorage.getItem(`budgetcents.space.${next}`) ?? defaultSpace;
     localStorage.setItem("budgetcents.household", next);
     setSpaceId(storedSpace);
     writeProfile(data.user, data.households, next, storedSpace);
@@ -118,7 +120,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     setUser(cached.user);
     setHouseholds(cached.households);
     setHouseholdId(cached.householdId);
-    setSpaceId(cached.spaceId);
+    setSpaceId(localStorage.getItem(`budgetcents.space.${cached.householdId}`) ?? cached.spaceId);
     setQueueOwner(cached.user.id);
     return true;
   }
@@ -248,9 +250,18 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     chooseSpace: (id) => {
       if (householdId) localStorage.setItem(`budgetcents.space.${householdId}`, id);
       setSpaceId(id);
+      if (user && householdId && !offline) writeProfile(user,households,householdId,id);
       setTick((item) => item + 1);
     },
-    adoptSpace: (id) => setSpaceId((current) => current ?? id),
+    adoptSpace: (id) => {
+      if (spaceId || !id || !user || !householdId) return;
+      setSpaceId(current=>current ?? id);
+      // Persist only the exact space returned by the server. Otherwise a new
+      // tab has no way to select the correct encrypted dashboard when offline.
+      if (localStorage.getItem("budgetcents.userId")===user.id &&
+          localStorage.getItem("budgetcents.household")===householdId)
+        writeProfile(user,households,householdId,id);
+    },
     patchMe: async (body) => {
       const owner = userIdRef.current;
       const gen = sessionGen.current;

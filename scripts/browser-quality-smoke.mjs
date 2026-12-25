@@ -66,6 +66,14 @@ try {
       .filter(path=>path!=="/stocks-crypto/");
     assert.ok(paths.length>=63,"Navigation coverage unexpectedly decreased");
     await until(()=>evaluate('Object.keys(localStorage).filter(k=>k.startsWith("budgetcents.cache.")).some(k=>{const v=JSON.parse(localStorage.getItem(k));return v.dashboard.version===1 && v.dashboard.data.length>0})'),"encrypted dashboard persisted");
+    await cdp("Network.enable");
+    await cdp("Network.setBlockedURLs",{urls:["*/dashboard*"]});
+    try {
+      await waitPage("/",'document.body.innerText.includes("These figures are not the current ledger")');
+    } finally { await cdp("Network.setBlockedURLs",{urls:[]}); }
+    await evaluate('[...document.querySelectorAll("button")].find(b=>b.textContent==="Try again").click()');
+    await until(()=>evaluate('!document.body.innerText.includes("These figures are not the current ledger") && !!document.querySelector("main h1")'),"live dashboard restored");
+    console.log("Scoped dashboard recovered from encrypted storage and reconnected.");
     const issues=[];
     for(const mobile of [false,true]){
       await cdp("Emulation.setDeviceMetricsOverride",{width:mobile?390:1366,height:mobile?844:900,deviceScaleFactor:1,mobile});
