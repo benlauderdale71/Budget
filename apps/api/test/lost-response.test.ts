@@ -58,7 +58,7 @@ describe("lost response retry", () => {
       body: JSON.stringify({ spaceId: dash.spaceId, name: "Checking", kind: "checking", onBudget: true, openingBalanceMinor: 8000, openingDate: "2026-11-01" }),
     })).json() as { id: string };
     store.set("budgetcents.token", session.token);
-    const { api, flushQueue, setQueueOwner } = await client();
+    const { api, flushQueue, setQueueOwner, queuedEdits, discardQueuedEdit } = await client();
     setQueueOwner(session.user.id);
     await expect(api(`/api/households/${hid}/transactions`, {
       method: "POST",
@@ -87,7 +87,18 @@ describe("lost response retry", () => {
     }]));
     const rejected = await flushQueue();
     expect(rejected.rejected).toMatch(/\bint(?:eger)?\b/i);
-    expect(JSON.parse(store.get("budgetcents.queue") ?? "[]")).toEqual([]);
+    // Validation failures are deliberately retained for explicit user review.
+    const invalid = queuedEdits();
+    expect(invalid).toHaveLength(1);
+    expect(invalid[0]).toMatchObject({ opId: "bad-1", ownerId: session.user.id, manualReview: true });
+    expect(invalid[0].lastError).toMatch(/\bint(?:eger)?\b/i);
+    expect(JSON.parse(invalid[0].body!).amountMinor).toBe(1.5);
+    expect(await db.query(`SELECT id FROM transactions WHERE payee = 'Bad cents'`)).toHaveLength(0);
+    // A normal background retry must not repeatedly submit a known rejected edit.
+    expect((await flushQueue()).sent).toBe(0);
+    expect(queuedEdits()).toHaveLength(1);
+    await discardQueuedEdit(invalid[0].queueId!);
+    expect(queuedEdits()).toEqual([]);
     expect(await db.query(`SELECT id FROM transactions WHERE payee = 'Bad cents'`)).toHaveLength(0);
 
     store.set("budgetcents.queue", JSON.stringify([{
