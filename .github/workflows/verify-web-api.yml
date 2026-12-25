@@ -2,41 +2,105 @@ name: Verify web and API
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - 'apps/**'
       - 'packages/**'
       - 'scripts/**'
       - 'docker/**'
+      - 'android/**'
+      - 'ios/**'
       - 'Dockerfile'
       - '.dockerignore'
+      - '.npmrc'
       - 'package*.json'
-      - '.github/workflows/verify-web-api.yml'
+      - '.github/workflows/**'
+      - '.github/scripts/**'
+      - '!ios/README.md'
+      - '!android/README.md'
   workflow_dispatch:
+    inputs:
+      mode:
+        description: Full regression and production container, or dependency security only
+        type: choice
+        options: [full, security]
+        default: full
+  schedule:
+    - cron: '23 8 * * 1'
 
 permissions:
   contents: read
 
+concurrency:
+  group: budget-verify-${{ github.event_name == 'pull_request' && github.event.pull_request.number || (github.event_name == 'schedule' && 'weekly-security' || github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   verify:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 2
+      - name: Select verification scope
+        id: scope
+        env:
+          MODE: ${{ github.event_name == 'schedule' && 'security' || (github.event_name == 'workflow_dispatch' && inputs.mode || 'auto') }}
+        run: |
+          node --test scripts/ci-scope.test.mjs
+          node scripts/ci-scope.mjs "$MODE" | tee -a "$GITHUB_OUTPUT"
+          echo "### Verification scope" >> "$GITHUB_STEP_SUMMARY"
+          node scripts/ci-scope.mjs "$MODE" | sed 's/^/- /' >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        if: steps.scope.outputs.web == 'true' || steps.scope.outputs.api == 'true' || steps.scope.outputs.domain == 'true'
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        if: steps.scope.outputs.security == 'true' && steps.scope.outputs.web != 'true' && steps.scope.outputs.api != 'true' && steps.scope.outputs.domain != 'true'
         with:
           node-version: '22'
           package-manager-cache: false
-      - name: Install PDF and OCR tools
+      - name: Check dependency vulnerabilities
+        if: steps.scope.outputs.security == 'true'
+        run: npm audit --audit-level=high --include=dev
+      - name: Install PDF and OCR tools when absent
+        if: steps.scope.outputs.api == 'true'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-eng poppler-utils python3-pil fonts-dejavu-core
+          if ! command -v tesseract >/dev/null || ! tesseract --list-langs | grep -qx eng || ! command -v pdftoppm >/dev/null || ! /usr/bin/python3 -c 'import PIL' || ! dpkg -s fonts-dejavu-core >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-eng poppler-utils python3-pil fonts-dejavu-core
+          fi
           echo "BUDGETCENTS_TEST_PYTHON=/usr/bin/python3" >> "$GITHUB_ENV"
-      - run: npm ci --include=dev
-      - run: npm run build
-      - run: npm run test -w @budgetcents/domain
-      - run: npm run test -w @budgetcents/web
-      - run: npm run test -w @budgetcents/api -- --silent
-      - name: Build the production container
+      - name: Install locked dependencies once
+        if: steps.scope.outputs.web == 'true' || steps.scope.outputs.api == 'true' || steps.scope.outputs.domain == 'true'
+        run: npm ci --include=dev --prefer-offline --no-audit --no-fund
+      - name: Build and typecheck all workspaces
+        if: steps.scope.outputs.api == 'true' || steps.scope.outputs.domain == 'true'
+        run: npm run build
+      - name: Build and typecheck web only
+        if: steps.scope.outputs.web == 'true' && steps.scope.outputs.api != 'true' && steps.scope.outputs.domain != 'true'
+        run: npm run build -w @budgetcents/web
+      - name: Test domain money engine
+        if: steps.scope.outputs.domain == 'true'
+        run: npm run test -w @budgetcents/domain
+      - name: Test web (already typechecked by build)
+        if: steps.scope.outputs.web == 'true'
+        run: npm run test:unit -w @budgetcents/web
+      - name: Test API, migrations and integration
+        if: steps.scope.outputs.api == 'true'
+        run: npm run test -w @budgetcents/api -- --silent
+      - name: Validate native release scripts without compiling
+        if: steps.scope.outputs.native == 'true'
+        run: |
+          bash -n android/gradlew
+          bash -n ios/package-signed.sh
+          bash -n ios/upload-app-store.sh
+          python3 -c 'import ast; from pathlib import Path; ast.parse(Path(".github/scripts/publish_android_apks.py").read_text())'
+      - name: Build the production container for build-system changes or full release verification
+        if: steps.scope.outputs.container == 'true'
         run: docker build --tag budgethqpro-ci .

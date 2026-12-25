@@ -5,8 +5,6 @@ on:
     branches: [main]
     paths:
       - 'downloads/android/**/*.apk'
-      - '.github/workflows/publish-android-apk.yml'
-      - '.github/scripts/publish_android_apks.py'
   workflow_dispatch:
 
 permissions:
@@ -20,6 +18,7 @@ jobs:
   publish:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
