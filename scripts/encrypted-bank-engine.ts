@@ -13,7 +13,7 @@ const transactionHash=(value:unknown)=>createHash("sha256").update(JSON.stringif
 export function planEncryptedBankRows(ledger:PrivateLedger,accounts:SimplefinAccount[],rules:BankRule[],latestDate=new Date().toISOString().slice(0,10)) {
   const balances=new Map(ledgerAccounts(ledger).map(account=>[account.id,account.currency]));
   const existing=privateLedgerEntries(ledger), additions:LedgerEntry[]=[];
-  const sourceIds=new Set(existing.map(entry=>entry.sourceId).filter(Boolean));
+  const sources=new Map(existing.filter(entry=>entry.sourceId).map(entry=>[entry.sourceId,entry]));
   const existingIds=new Set([
     ...existing.map(entry=>entry.id),...Object.keys(ledger.edits??{}),...Object.keys(ledger.pending??{}),
   ]);
@@ -22,7 +22,11 @@ export function planEncryptedBankRows(ledger:PrivateLedger,accounts:SimplefinAcc
   let held=0;
   for(const account of accounts) {
     const relevant=rules.filter(rule=>rule.externalAccountId===account.id);
-    if(!relevant.length||accounts.filter(source=>source.id===account.id).length!==1) continue;
+    if(!relevant.length)continue;
+    if(accounts.filter(source=>source.id===account.id).length!==1) {
+      held+=account.transactions.filter(t=>!t.pending).length;
+      continue;
+    }
     const rows=simplefinTransactions(account);
     const observed=new Map<string,number>();
     for(const row of rows) observed.set(row.externalId,(observed.get(row.externalId)??0)+1);
@@ -33,7 +37,13 @@ export function planEncryptedBankRows(ledger:PrivateLedger,accounts:SimplefinAcc
       if(approved.length!==1) {held++;continue;}
       const rule=approved[0],hash=transactionHash([account.id,row.externalId]);
       const sourceId=`simplefin-device:${hash}`,id=`bank-${hash}`;
-      if(sourceIds.has(sourceId)||existingIds.has(id)) continue;
+      const original=sources.get(sourceId);
+      if(original) {
+        if(original.amountMinor!==row.amountMinor || original.date!==row.date || original.accountId!==rule.ledgerAccountId ||
+          original.currency!==account.currency || bankPayee(original.payee)!==bankPayee(row.payee) || observed.get(row.externalId)!==1) held++;
+        continue;
+      }
+      if(existingIds.has(id))continue;
       const probable=matches.get(JSON.stringify([rule.ledgerAccountId,row.date,row.amountMinor,bankPayee(row.payee)]));
       if(row.date<=rule.startsAfter||row.date>latestDate||observed.get(row.externalId)!==1||
         balances.get(rule.ledgerAccountId)!==account.currency||(probable&&!probable.sourceId?.startsWith("simplefin-device:"))) {
@@ -41,7 +51,7 @@ export function planEncryptedBankRows(ledger:PrivateLedger,accounts:SimplefinAcc
       }
       additions.push({id,sourceId,date:row.date,payee:row.payee.trim(),amountMinor:row.amountMinor,currency:account.currency,
         accountId:rule.ledgerAccountId,counterAccountId:null,type:direction==="inflow"?"income":"expense",bankStatus:"posted"});
-      sourceIds.add(sourceId);
+      sources.set(sourceId,additions[additions.length-1]);
     }
   }
   return {additions,held};
@@ -86,7 +96,7 @@ export async function refreshEncryptedBank(origin:string,config:BankDeviceConfig
   let snapshot=await device.read();
   let ledger=await open(snapshot);
   const end=Math.floor((options.now??Date.now())/1000)+1;
-  const provider=await fetchSimplefin(config.access,end-30*86400,end,options.request);
+  const provider=await fetchSimplefin(config.access,end-90*86400,end,options.request);
   if(provider.warnings.length) return {posted:0,held:0,warnings:provider.warnings.length};
   const today=new Date(end*1000-1000).toISOString().slice(0,10);
   for(let attempt=0;attempt<3;attempt++) {

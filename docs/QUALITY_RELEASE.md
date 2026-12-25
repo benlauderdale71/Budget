@@ -22,3 +22,26 @@
 ## Still dependent on external access or additional development
 
 Market Pulse does not push transactions into the household ledger, and its watchlists are browser-local. Public-address wallet balance checks are not a complete historical transaction feed. Live card issuing, bureau enrollment, automatic bill negotiation, and other partner workflows require their actual provider approval and credentials. Signed Android/iOS and encrypted Windows helper verification, a real restore drill, valuation accuracy validation, and browser-session credential hardening remain separate acceptance tasks.
+
+## Follow-up implementation and acceptance
+
+| Finding | Work on this branch | Remaining acceptance |
+| --- | --- | --- |
+| 07, 16 | Overdue warnings, feed dates, warning counts and idle worker logs | Reconcile each authorized mapping with statements over 24–48 hours |
+| 08, 09, 19 | Encrypted continuation, archive and paginated history, 10,013-event test | Real exchange response limits, delayed events and storage growth |
+| 17 | Explicit settled cash CSV import | Verified live source, account mapping and treatment of trades |
+| 18 | On-demand BTC changes and Solana signatures | Ethereum and tokens, background consent and chain reorganization handling |
+| 25 | Configuration reporting for partner services | Contracts, enrollment and delivery |
+| 26, 32 | Larger isolated browser suite and Android compile check | Production test household and signed native devices |
+| 30 | Encrypted dashboard, cache cleanup and session change handling | Browser bearer migration and offline edit protection |
+| 33 | Longer encrypted-device lookback and changed-ID holds | Trusted device and schedule verification |
+| 34 | Revised platform, provider, security and Markets notes | Recheck against each deployed revision |
+| 35 | Variant and duplicate URL filtering | Real completed-sale benchmarks and image accuracy |
+| 36 | Local restore with receipt verification and repeat migration | Production backups, retention and provider restore drill |
+| 37 | Account favorites proxy regression | Two-device sync and offline conflict acceptance |
+
+Run the disposable recovery check with `npm run test -w @budgetcents/api -- quality-recovery`.
+Before a production rollout, restore matching database and receipt backups into
+an isolated environment with workers disabled. Compare account totals, pending
+items, encrypted history and receipt hashes before and after migration. Record
+backup identifiers and restore time. Never point the drill at a live ledger.

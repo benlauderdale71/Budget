@@ -1,6 +1,6 @@
 # Providers and personal-use setup
 
-SimpleFIN, Finnhub, Resend HTTPS, SMTP, and Android Firebase Cloud Messaging clients are implemented. Configuration is separate from delivery verification. `GET /api/providers` reports configuration; it does not certify bank coverage or delivery. Calculations remain in BudgetCents. No bank password is collected by BudgetCents.
+SimpleFIN, Finnhub, Resend HTTPS, SMTP, and Android Firebase Cloud Messaging clients are implemented. Configuration is separate from delivery verification. `GET /api/providers` reports configuration; it does not certify bank coverage or delivery. Calculations remain in Budget HQ Pro. No bank password is collected by Budget HQ Pro.
 
 For a primarily personal U.S. installation, start with SimpleFIN for supported bank history, Finnhub for eligible personal stock/ETF quotes, Resend HTTPS for mail, and FCM for Android push. Supabase can supply PostgreSQL hosting; it does not supply bank aggregation or market prices.
 
@@ -10,7 +10,7 @@ For a primarily personal U.S. installation, start with SimpleFIN for supported b
 | [Finnhub](https://finnhub.io/pricing) | Free personal plan where eligible | U.S. instrument coverage and personal-use terms apply. No public redistribution or fund look-through rights are implied. |
 | [Resend](https://resend.com/pricing) | Free: 3,000 emails/month, 100/day | Verify a sending domain. Domain registration and hosting are separate costs. |
 | [Firebase Cloud Messaging](https://firebase.google.com/pricing) | No messaging charge | Firebase project, messaging permission, Android configuration and device consent. Other Firebase products can cost money. |
-| [Supabase](https://supabase.com/pricing) | Free development tier; paid hosting optional | An account is not a BudgetCents deployment. No unrelated project was changed. The Node API and receipt files also need hosting. |
+| [Supabase](https://supabase.com/pricing) | Free development tier; paid hosting optional | An account is not a Budget HQ Pro deployment. No unrelated project was changed. The Node API and receipt files also need hosting. |
 
 These are provider prices, not an all-in hosting estimate. Use manual/CSV entry if AmFirst is unsupported. SMS, credit-bureau feeds, property/vehicle estimates and professional-service providers can wait for a personal installation.
 
@@ -181,10 +181,31 @@ When mail or push is enabled, the server checks eligible member alerts every min
 
 ## Supabase and hosting
 
-BudgetCents owns authentication and runs a Node API. Server-side `DATABASE_URL` can point to Supabase PostgreSQL; this does not migrate the app to Supabase Auth, Storage or Realtime. Keep these tables inaccessible to the public Data API: disable that API for a dedicated project, or use a non-exposed schema with reviewed permissions. Never expose the database password or service-role key in clients. Review migrations/backups before using a real database. Do not repurpose unrelated projects without a migration plan.
+Budget HQ Pro owns authentication and runs a Node API. Server-side `DATABASE_URL` can point to Supabase PostgreSQL; this does not migrate the app to Supabase Auth, Storage or Realtime. Keep these tables inaccessible to the public Data API: disable that API for a dedicated project, or use a non-exposed schema with reviewed permissions. Never expose the database password or service-role key in clients. Review migrations/backups before using a real database. Do not repurpose unrelated projects without a migration plan.
 
 The API needs persistent receipt files, Tesseract/Poppler, HTTPS and a running process for workers. Node does not automatically read `.env`: export environment values, or run `node --env-file=.env --import tsx apps/api/src/server.ts` from the repository root. Gradle reads Firebase values from the build environment.
 
 ## Remaining service integrations
 
 Direct e-filing, automated savings transfers, SMS/web push and staffed coaching appointments require separate service integrations. Live consumer card issuance, monitoring enrollment and catalog coverage depend on connected programs and participating providers. Supported provider clients and manual workflows are described above.
+
+## Activity and setup checks
+
+Connections separates provider settings from enrollment and service delivery.
+Specialist valuations require RentCast or MarketCheck settings. Photo identification
+requires a configured vision model. Review the proposed identity, variant and
+condition before saving an estimate. Retailer listings show asking prices.
+
+The Windows encrypted helper reads up to 90 days of SimpleFIN activity. It
+holds corrections to recognized IDs and ambiguous accounts for review. Shared
+refresh and encrypted-device refresh remain separate.
+
+Coinbase saves bounded activity cursors and Crypto.com Exchange saves unfinished
+time windows. Browse saved history shows 50 events per page after archival on
+refresh. Replacing the connection or disconnecting it removes archived activity.
+Older data already dropped by earlier releases requires provider availability.
+
+Bitcoin address activity uses [Blockstream confirmed history](https://github.com/Blockstream/esplora/blob/master/API.md).
+Solana uses [finalized signatures](https://solana.com/docs/rpc/http/getsignaturesforaddress).
+These are manual public lookups. They send an address to the provider and do
+not post ledger entries. Ethereum and token lookups still show balances only.

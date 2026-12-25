@@ -1,3 +1,7 @@
+import { creditPartnerConfigured } from "./credit-monitoring.js";
+import { taxPartnerConfigured } from "./tax-filing-partner.js";
+import { cardProgramMode } from "./envelope-issuing.js";
+import { assetVisionAvailable } from "./asset-vision.js";
 import { mailConfigured } from "./providers/mail.js";
 
 export interface Lesson {
@@ -112,7 +116,21 @@ export const PROVIDERS = [
 ] as const;
 
 export function providerCatalog() {
-  return PROVIDERS.map((provider) => {
+  const mode=cardProgramMode();
+  const additions=[
+    {id:"asset-vision",name:"Asset photo identification",group:"Net worth",status:assetVisionAvailable()?"configured":"needs_configuration",
+      implementation:"implemented",capabilities:["Photo suggestions for review"],needs:"Requires a configured image model. Verify all model numbers and condition details.",cost:"Provider pricing"},
+    {id:"envelope-card",name:"Envelope debit card",group:"Accounts",status:mode==="production"?"configured":mode==="sandbox"?"sandbox":"needs_configuration",
+      implementation:"implemented",capabilities:["Authorization and settlement events"],needs:"Live operation requires a supported approved program and card assignment. Sandbox events use test balances.",cost:"Partner terms"},
+  ];
+  return [...PROVIDERS,...additions].map((provider) => {
+    const partner = {
+      property: {name:"RentCast property valuation",ready:Boolean(process.env.RENTCAST_API_KEY?.trim()),needs:"Requires address coverage and a configured RentCast plan."},
+      vehicle: {name:"MarketCheck vehicle valuation",ready:Boolean(process.env.MARKETCHECK_API_KEY?.trim()),needs:"Requires an eligible VIN, mileage, ZIP code and a configured data plan."},
+      credit: {name:"Credit monitoring",ready:creditPartnerConfigured(),needs:"Bureau data requires a contracted partner and individual enrollment. Manual reports remain available."},
+      tax: {name:"Tax filing partner",ready:taxPartnerConfigured(),needs:"Filing requires supported year and jurisdiction coverage, consent and partner confirmation."},
+    }[provider.id];
+    if(partner)return {...provider,name:partner.name,status:partner.ready?"configured":"needs_configuration",implementation:"implemented",needs:partner.needs};
     if (provider.id === "aggregation") return { ...provider, name: "SimpleFIN bank history", status: /^[0-9a-f]{64}$/i.test(process.env.BUDGETCENTS_PROVIDER_KEY ?? "") ? "ready_to_connect" : "needs_configuration", implementation: "implemented", capabilities: ["Encrypted read-only connection", "Posted-history preview", "Opt-in background refresh", "Selected imports with duplicate protection"], needs: "Enter a SimpleFIN setup token after checking your bank in its selector. AmFirst coverage is unverified. Bank balances are reference values. Review downloaded transactions and changed records before updating the ledger.", cost: "SimpleFIN subscription" };
     if (provider.id === "market") return { ...provider, name: "Finnhub market prices", status: process.env.FINNHUB_API_KEY ? "configured" : "needs_configuration", implementation: "implemented", capabilities: ["U.S. stock and ETF price preview", "Confirm dated valuation"], needs: "A server API key and a suitable provider license are needed. Personal-use pricing does not authorize public redistribution. Fund look-through and historical index feeds are separate licensed products.", cost: "Free personal plan where eligible" };
     if (provider.id === "smtp") return { ...provider, status: mailConfigured() ? "configured" : "local_outbox", implementation: "implemented", capabilities: ["Account email queue", "Generic alert email", "Explicit test to verified address"], needs: "Connect Resend or an SMTP mail provider with a verified sender. Provider acceptance does not prove inbox delivery. Old local-outbox copies are never sent automatically.", cost: "Free Resend plan within its limits, or mail host plan" };

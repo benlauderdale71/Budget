@@ -60,7 +60,7 @@ try {
   await cdp("Input.insertText",{text:"monthly budget"});
   await until(()=>evaluate(`document.querySelectorAll('nav[aria-label="Primary"] a').length<10 && document.querySelector('nav[aria-label="Primary"] a[href="/monthly-budget"]')!==null`),"sidebar tool search");
   console.log("Authenticated demo and sidebar tool search passed.");
-  for(const path of ["/","/activity","/accounts","/monthly-budget","/providers","/reports","/more"]){
+  for(const path of ["/","/activity","/accounts","/monthly-budget","/providers","/reports","/more","/wallet-balances","/physical-assets","/import","/investments"]){
     await waitPage(path,'Boolean(document.querySelector("main .page h1") || document.querySelector("main h1"))');
     assert.equal(await evaluate('Boolean(document.querySelector(".auth-panel"))'),false,"unexpected sign-out on "+path);
     console.log("Authenticated desktop:",path);
@@ -69,10 +69,15 @@ try {
   await waitPage("/monthly-budget",'Boolean(document.querySelector(".finance-workspace"))');
   assert.equal(await evaluate('document.documentElement.scrollWidth<=window.innerWidth+2'),true,"mobile monthly budget has horizontal page overflow");
   assert.equal(await evaluate('Boolean(document.querySelector(".finance-week-picker"))'),true);
+  for(const path of ["/wallet-balances","/providers","/physical-assets","/import","/investments"]) {
+    await waitPage(path,'Boolean(document.querySelector("main h1"))');
+    assert.equal(await evaluate('document.documentElement.scrollWidth<=window.innerWidth+2'),true,"mobile overflow on "+path);
+    console.log("Authenticated mobile:",path);
+  }
   await waitPage("/more",'Boolean(document.querySelector("main h1"))');
   assert.equal(await evaluate('Boolean(document.querySelector(".tool-search"))'),true);
   assert.deepEqual(exceptions,[],"uncaught browser errors");
-  console.log("Isolated browser quality smoke passed: login, join, demo, navigation search, seven desktop routes and two mobile routes.");
+  console.log("Isolated browser quality smoke passed: login, join, demo, navigation search, eleven desktop routes and seven mobile routes.");
 } catch(error) {
   console.error(apiLog.slice(-3000));throw error;
 } finally {

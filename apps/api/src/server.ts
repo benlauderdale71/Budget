@@ -98,14 +98,15 @@ serve({ fetch: app.fetch, port, hostname: process.env.HOST }, () => {
     };
     void pollWallets();
     setInterval(pollWallets, 60_000).unref();
+    let plaidHeartbeat=0, bankHeartbeat=0;
     let plaidPollRunning=false;
-    const pollPlaid=async()=>{if(plaidPollRunning)return;plaidPollRunning=true;try{const result=await app.pollPlaid();if(result&&(result.due||result.discovery))console.log("Plaid sync",JSON.stringify(result));}catch{console.error("Plaid background sync poll could not finish.");}finally{plaidPollRunning=false;}};
+    const pollPlaid=async()=>{if(plaidPollRunning)return;plaidPollRunning=true;try{const result=await app.pollPlaid();if(result&&(result.due||result.discovery||Date.now()-plaidHeartbeat>=3600000)){console.log("Plaid sync",JSON.stringify(result));plaidHeartbeat=Date.now();}}catch{console.error("Plaid background sync poll could not finish.");}finally{plaidPollRunning=false;}};
     void pollPlaid();setInterval(pollPlaid,60000).unref();
     let bankPollRunning = false;
     const pollBanks = async () => {
       if (bankPollRunning) return;
       bankPollRunning = true;
-      try { const r=await app.pollBanks();if(r.updated||r.failures)console.log("SimpleFIN sync",JSON.stringify(r)); }
+      try { const r=await app.pollBanks();if(r.updated||r.failures||Date.now()-bankHeartbeat>=3600000){console.log("SimpleFIN sync",JSON.stringify(r));bankHeartbeat=Date.now();} }
       catch { console.error("The background bank sync poll could not finish."); }
       finally { bankPollRunning = false; }
     };

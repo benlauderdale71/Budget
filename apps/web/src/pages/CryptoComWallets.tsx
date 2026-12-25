@@ -1,12 +1,13 @@
+import { SavedWalletActivity } from "./SavedWalletActivity.js";
 import { useEffect, useState, type FormEvent } from "react";
 import { api } from "../api.js";
 import { scoped, useAccess, useSession } from "../session.js";
 import { ErrorNote, Field, useLoad } from "../ui.js";
 
 type Kind = "crypto-app" | "crypto-exchange";
-type State = { connected: boolean; lastSync: string | null; stale?:boolean; nextSync: string | null; error: string | null; needsKey: boolean;
+type State = { connected: boolean; lastSync: string | null; stale?:boolean; overdue?:boolean; nextSync: string | null; error: string | null; needsKey: boolean;
   snapshot: { accounts: { id: string; name: string; balance: { amount: string; currency: string } }[];
-    activityError?: string;
+    archived?: boolean; activityError?: string;
     recent?: { id: string; date: string; label: string; amount: string | null; currency: string | null }[] } | null };
 
 export function CryptoComWallets() {
@@ -45,6 +46,7 @@ function CryptoComConnection({ kind }: { kind: Kind }) {
   }
   function connect(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (data?.connected && !window.confirm("Replace this connection? This will remove its saved balances and activity history.")) return;
     const element = event.currentTarget, fields = new FormData(element);
     void run(async () => {
       await api(url, { method: "POST", body: JSON.stringify({ key: fields.get("crypto-provider-key"),
@@ -64,16 +66,17 @@ function CryptoComConnection({ kind }: { kind: Kind }) {
       <p><button className="btn-secondary" type="submit" disabled={busy}>{data.connected ? "Replace key" : "Connect Crypto.com"}</button></p>
     </form>}
     {data?.connected && <>
-      <p>{data.lastSync ? "Last synced " + new Date(data.lastSync).toLocaleString() : "Waiting for first sync"} · scheduled approximately every 15 minutes. {data.nextSync&&<>Next attempt {new Date(data.nextSync).toLocaleString()}.</>}</p><p className="muted">The last refresh is not the date of the last trade. Activity displayed here is an exchange history, not posted household transactions.</p>{data.stale&&<ErrorNote message="Wallet transaction history has not successfully synced in the last 12 hours."/>}
+      <p>{data.lastSync ? "Last synced " + new Date(data.lastSync).toLocaleString() : "Waiting for first sync"} · scheduled approximately every 15 minutes. {data.nextSync&&<>Next attempt {new Date(data.nextSync).toLocaleString()}.</>}</p><p className="muted">The last refresh is not the date of the last trade. Activity displayed here is an exchange history, not posted household transactions.</p>{data.overdue && <ErrorNote message="Automatic refresh is overdue. Check the connection or refresh now."/>}{data.stale&&<ErrorNote message="Wallet transaction history has not successfully synced in the last 12 hours."/>}
       {canWrite && <button type="button" className="btn-secondary" disabled={busy || data.needsKey}
         onClick={() => void run(() => api(refreshUrl, { method: "POST" }, { queue: false }))}>Refresh now</button>}
       {canWrite && !replace && !data.needsKey && <button type="button" className="btn-quiet" onClick={() => setReplace(true)}>Replace key</button>}
       <button type="button" className="btn-quiet" disabled={busy} onClick={() => {
-        if (window.confirm("Disconnect this Crypto.com account and remove its saved credentials and snapshot?"))
+        if (window.confirm("Disconnect this Crypto.com account and remove its saved credentials, balances and activity history?"))
           void run(() => api(url, { method: "DELETE" }, { queue: false }));
       }}>Disconnect</button>
       {data.snapshot && <>
         <ul className="workspace-list">{data.snapshot.accounts.map(row => <li key={row.id}>{row.name} · {row.balance.amount} {row.balance.currency}</li>)}</ul>
+        {data.snapshot.archived && <SavedWalletActivity provider={kind}/>}
         {data.snapshot.activityError && <p role="status">{data.snapshot.activityError}</p>}
         {data.snapshot.recent?.length ? <details><summary>Recent activity</summary>
           <ul className="workspace-list">{data.snapshot.recent.slice(0, activityLimit).map(row => <li key={row.id}>

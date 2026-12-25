@@ -15,7 +15,7 @@ import {
   type DashboardDeviceClass,
 } from "@budgetcents/domain/dashboard-layout";
 import { ApiError, api } from "../api.js";
-import { forgetHouseholdCache, readDashboardCache, writeDashboardCache, type CachedDashboard } from "../offline-cache.js";
+import { forgetHouseholdCache, loadPrivateDashboard, savePrivateDashboard, type CachedDashboard } from "../offline-cache.js";
 import { DASHBOARD_UNDO_STORAGE, readUndoStacks, withUndoStack, writeUndoStacks, type UndoStacks } from "../dashboard-undo.js";
 import { monthLabel } from "../format.js";
 import { scoped, useAccess, useSession } from "../session.js";
@@ -72,30 +72,33 @@ export function Home() {
   const scope = JSON.stringify([userId, session.householdId, session.spaceId ?? null]);
   const state = useLoad(async () => {
     try { return { scope, dashboard: await api<Dashboard>(scoped(session.householdId, "/dashboard", session.spaceId)), error: undefined }; }
-    catch (error) { return { scope, dashboard: undefined, error: error instanceof Error ? error.message : "Could not load dashboard." }; }
+    catch (error) { return { scope, dashboard: undefined, allowCache: error instanceof ApiError && error.status === 0, error: error instanceof Error ? error.message : "Could not load dashboard." }; }
   }, [scope, session.tick]);
   const result = state.data?.scope === scope ? state.data : undefined;
   const dashboard = result?.dashboard;
   const dashboardError = result?.error ?? state.error;
-  const savedCache = cached?.scope === scope ? cached.value : null;
+  const savedCache = cached?.scope === scope && result?.allowCache && !session.user?.privacyMode ? cached.value : null;
   useEffect(() => {
     const householdId = session.householdId;
     if (!userId || !householdId) return;
+    let active=true;
     if (dashboard) {
-      try { writeDashboardCache(localStorage, userId, householdId, dashboard, Date.now(), dashboard.spaceId); } catch { /* Storage is optional; the live dashboard stays usable. */ }
+      if (!session.user?.privacyMode && dashboard.spaceId) void savePrivateDashboard(localStorage,userId,householdId,dashboard.spaceId,dashboard,
+        ()=>active && localStorage.getItem("budgetcents.userId")===userId).catch(()=>undefined);
       setCached(null);
-      return;
+      return ()=>{active=false;};
     }
     if (!dashboardError || !session.spaceId) return;
-    const message = dashboardError.toLowerCase();
-    if (message.includes("no longer") || message.includes("not found") || message.includes("do not have")) {
+    if (!result?.allowCache || session.user?.privacyMode) {
       forgetHouseholdCache(localStorage, userId, householdId, session.spaceId);
       setCached(null);
       return;
     }
-    const value = readDashboardCache(localStorage, userId, householdId, Date.now(), session.spaceId);
-    setCached(value ? { scope, value } : null);
-  }, [dashboard, dashboardError, scope]);
+    void loadPrivateDashboard(localStorage,userId,householdId,session.spaceId).then(value=>{
+      if(active)setCached(value ? {scope,value} : null);
+    });
+    return ()=>{active=false;};
+  }, [dashboard, dashboardError, scope, result?.allowCache, session.user?.privacyMode]);
   useEffect(() => { if (dashboard) session.adoptSpace(dashboard.spaceId); }, [dashboard?.spaceId]);
   useEffect(() => {
     try {

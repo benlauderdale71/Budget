@@ -67,6 +67,7 @@ function secret(value:string|undefined) {
   return key.length>=16?key:null;
 }
 
+export const cardProgramMode = () => config()?.mode ?? null;
 function config():{mode:CardMode;authorization:Buffer;events:Buffer;cards:Binding[]}|null {
   const mode=process.env.BUDGETCENTS_LITHIC_MODE, authorization=secret(process.env.BUDGETCENTS_LITHIC_ASA_SECRET),
     events=secret(process.env.BUDGETCENTS_LITHIC_EVENTS_SECRET);

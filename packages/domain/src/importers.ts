@@ -100,6 +100,11 @@ export interface ImportParseOptions {
 
 export const IMPORT_PROFILES: { id: string; label: string; map: ColumnMap; missing: string[] }[] = [
   {
+    id: "market-cash", label: "Investment cash activity",
+    map: { date:"Date", amount:"Amount", payee:"Payee", transactionId:"Activity ID",transactionType:"Type",currency:"Currency" },
+    missing: ["Only settled real cash dividends, interest and fees are eligible. Trades, paper activity and transfers are excluded."],
+  },
+  {
     id: "apple-card", label: "Apple Card (Wallet CSV)",
     map: { date: "Transaction Date", effectiveDate: "Clearing Date", amount: "Amount (USD)", payee: "Merchant",
       description: "Description", bankCategory: "Category", transactionType: "Type", inflowSign: "positive_out" },
@@ -454,6 +459,30 @@ export function mapCsv(text: string, map: ColumnMap, options: ImportParseOptions
     };
     if (parsedDate.date && amount != null) row.duplicateKey = duplicateKey({ date: parsedDate.date, amountMinor: amount, description: payee, account: row.account ?? "" });
     return row;
+  });
+}
+
+// Explicit cash-only interchange. Portfolio positions and paper trades never become income.
+export function mapMarketCashCsv(text:string):ImportRow[] {
+  const [header,...lines]=parseCsv(text);
+  const fields=["Date","Activity ID","Type","Payee","Amount","Currency","Mode","Status"];
+  if(header?.join(",")!==fields.join(",") || lines.some(line=>line.length!==fields.length))
+    throw new Error("Expected these exact investment cash columns in order: "+fields.join(", "));
+  const ids=new Set<string>();
+  for(const [date,id,type,payee,amount,currency,mode,status] of lines){
+    if(mode!=="real" || status!=="settled" || currency!=="USD" || !["dividend","interest","fee"].includes(type))
+      throw new Error("Only settled real USD dividends, interest and fees are eligible. Exclude simulated activity, transfers and trades.");
+    if(!/^\d{4}-\d{2}-\d{2}$/.test(date) || !payee.trim() || !/^[a-zA-Z0-9._:-]{1,100}$/.test(id) || ids.has(id))
+      throw new Error("Check the date, payee and unique investment activity ID.");
+    if(!/^-?\d+(?:\.\d{1,2})?$/.test(amount) || !Number(amount) || amount.startsWith("-")!==(type==="fee"))
+      throw new Error("Use positive dividends and interest, and negative fees with at most two decimal places.");
+    ids.add(id);
+  }
+  const profile=IMPORT_PROFILES.find(p=>p.id==="market-cash")!;
+  return mapCsv(text,profile.map,{decimal:"period",inflowSign:"positive_in"}).map(row=>{
+    if(!row.fitId || !ids.has(row.fitId) || !Number.isSafeInteger(row.amountMinor) || row.errors.length)
+      throw new Error("Invalid investment cash activity. Check the source statement.");
+    return {...row,fitId:"market-cash:"+row.fitId,currency:"USD",bankStatus:"posted" as const};
   });
 }
 

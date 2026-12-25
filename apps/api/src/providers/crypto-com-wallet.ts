@@ -76,7 +76,7 @@ export async function readCryptoApp(raw: unknown, request: typeof fetch): Promis
   }) };
 }
 
-export async function readCryptoExchange(raw: unknown, request: typeof fetch): Promise<Snapshot> {
+export async function readCryptoExchange(raw: unknown, request: typeof fetch, previous?: Snapshot | null): Promise<Snapshot> {
   const key = format(cryptoComKey, raw);
   async function call(method: "private/user-balance" | "private/get-transactions", params: Record<string, string | number> = {}) {
     const nonce = Date.now();
@@ -95,34 +95,59 @@ export async function readCryptoExchange(raw: unknown, request: typeof fetch): P
   }
   const now = Date.now();
   const historyRows: z.infer<typeof events> = [];
-  let partial=false, requests=0;
-  async function windowHistory(start:bigint,end:bigint):Promise<void>{
-    if(++requests>24){partial=true;return;}
-    try {
-      const result=await call("private/get-transactions",{start_time:String(start),end_time:String(end),limit:100});
-      const rows=format(events.max(100),result.data);
-      historyRows.push(...rows);
-      if(rows.length<100)return;
-      if(start>=end||requests>=24){partial=true;return;}
-      const mid=(start+end)/2n;
-      await windowHistory(start,mid);
-      await windowHistory(mid+1n,end);
-    } catch {partial=true;}
+  const week = 7 * 86400000;
+  const ns = (ms: number) => BigInt(ms) * 1000000n;
+  const windows: [string, string][] = [];
+  // Continue pending intervals and also check for newly arrived records.
+  // Partition long outages one week per request. Never advance past a failed interval.
+  const through = previous?.exchangeThrough;
+  let end = ns(now);
+  const startAt = ns(through == null ? now - 2 * week : Math.min(now, through - 60000));
+  const pending = previous?.exchangeWindows ?? [];
+  for (let n = 0; end >= startAt && n < 2; n++) {
+    const start = end - ns(week) < startAt ? startAt : end - ns(week) + (n ? 1n : 0n);
+    windows.push([String(start), String(end)]);
+    end = start - 1n;
   }
-  const [balance] = await Promise.all([
-    call("private/user-balance"),
-    (async()=>{for(let week=0;week<2;week++){
-      const start=BigInt(now-(week+1)*7*86_400_000)*1_000_000n;
-      const end=BigInt(now-week*7*86_400_000)*1_000_000n-(week?1n:0n);
-      await windowHistory(start,end);
-    }})(),
-  ]);
+  if (end >= startAt) windows.push([String(startAt), String(end)]);
+  if (pending.length) windows.splice(1,0,...pending);
+  const balance = await call("private/user-balance");
+  const failed: typeof windows = [];
+  for (let calls = 0; windows.length && calls < 24; calls++) {
+    const range = windows.shift()!;
+    const [start, finish] = range.map(BigInt);
+    const from = finish - start > ns(week) ? finish - ns(week) : start;
+    if (from > start) windows.unshift([String(start), String(from - 1n)]);
+    try {
+      const result = await call("private/get-transactions", {start_time:String(from), end_time:String(finish), limit:100});
+      const rows = format(events.max(100), result.data);
+      if (rows.some(row => !id.safeParse(row.journal_id).success)) throw new Error("Missing journal identifier");
+      historyRows.push(...rows);
+      if (rows.length < 100) continue;
+      if (from === finish) {
+        failed.push([String(from), String(finish)]);
+        continue;
+      }
+      const mid = (from + finish) / 2n;
+      windows.push([String(mid + 1n), String(finish)], [String(from), String(mid)]);
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 422) throw error;
+      failed.push([String(from), String(finish)]);
+      // On provider failure preserve the cursor and avoid a burst of retries.
+      break;
+    }
+  }
+  windows.push(...failed);
+  const partial = windows.length > 0;
+  // If the provider returned no usable activity at all, retry from the same
+  // watermark. Do not accumulate another failed interval on every outage.
+  const stalled = partial && historyRows.length === 0 && through !== undefined;
   const history=[...new Map(historyRows.map(row=>[[row.journal_id,row.event_timestamp_ns,row.isolation_id,row.instrument_name].join(":"),row])).values()];
   const positions = z.array(z.object({ instrument_name: currency, quantity: decimal })).max(500);
   const groups = format(z.array(z.object({ position_balances: positions, isolated_positions: z.array(z.object({
     position_balances: positions, isolation_id: id,
   })).max(100).optional() })).max(100), balance.data);
-  return { observedAt: new Date().toISOString(), next: null, accounts: groups.flatMap((row,i) => [
+  return { observedAt: new Date().toISOString(), next: null, exchangeThrough: stalled ? through : now, exchangeWindows: stalled ? pending : windows, accounts: groups.flatMap((row,i) => [
     ...row.position_balances.map(p => ({ id: "wallet:" + i + ":" + p.instrument_name, name: p.instrument_name,
       balance: { amount: p.quantity, currency: p.instrument_name } })),
     ...(row.isolated_positions ?? []).flatMap(wallet => wallet.position_balances.map(p => ({

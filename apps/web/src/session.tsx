@@ -3,7 +3,7 @@ import { allows } from "@budgetcents/domain/access";
 import { createContext, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { followAppearance } from "./appearance.js";
 import { ApiError, api, clearLocalSession, flushQueue, queuedCount, setQueueOwner } from "./api.js";
-import { clearDashboardCaches } from "./offline-cache.js";
+import { clearDashboardCaches, pruneDashboardCaches } from "./offline-cache.js";
 import type { HouseholdRow, User } from "./types.js";
 
 interface SessionValue {
@@ -35,13 +35,16 @@ const SessionContext = createContext<SessionValue | null>(null);
 const PROFILE = "budgetcents.profile";
 
 function writeProfile(user: User, households: HouseholdRow[], householdId: string, spaceId?: string) {
-  localStorage.setItem(PROFILE, JSON.stringify({ user, households, householdId, spaceId }));
+  localStorage.setItem(PROFILE, JSON.stringify({ user, households, householdId, spaceId, savedAt: Date.now() }));
 }
 
 function readProfile(): { user: User; households: HouseholdRow[]; householdId: string; spaceId?: string } | null {
   try {
-    const parsed = JSON.parse(localStorage.getItem(PROFILE) || "null") as { user?: User; households?: HouseholdRow[]; householdId?: string; spaceId?: string } | null;
-    if (!parsed?.user?.id || !parsed.households || !parsed.householdId) return null;
+    const parsed = JSON.parse(localStorage.getItem(PROFILE) || "null") as { savedAt?: number; user?: User; households?: HouseholdRow[]; householdId?: string; spaceId?: string } | null;
+    if (!parsed?.user?.id || !parsed.households || !parsed.householdId || !Number.isFinite(parsed.savedAt)
+      || parsed.savedAt! > Date.now() || Date.now()-parsed.savedAt! > 7*86400000
+      || parsed.user.id !== localStorage.getItem("budgetcents.userId")
+      || !parsed.households.some(row=>row.id===parsed.householdId)) return null;
     return { user: parsed.user, households: parsed.households, householdId: parsed.householdId, spaceId: parsed.spaceId };
   } catch {
     return null;
@@ -121,6 +124,13 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   }
 
   useEffect(() => {
+    try { pruneDashboardCaches(localStorage); } catch { /* Cache is optional. */ }
+    const onStorage = (e: StorageEvent) => {
+      if (!deviceOwner() && (e.key === "budgetcents.token" || e.key === null) && e.oldValue !== e.newValue) {
+        window.location.reload();
+      }
+    };
+    window.addEventListener("storage",onStorage);
     const onAuth = () => { setUser(null); setHouseholdId(""); setQueueOwner(null); };
     const onOff = () => setOffline(true);
     const onOn = () => {
@@ -150,12 +160,13 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     else {
       refresh().catch((error: unknown) => {
         const denied = error instanceof ApiError && error.status === 401;
-        if (!denied && error instanceof ApiError && restoreProfile()) return;
+        if (!denied && error instanceof ApiError && error.status === 0 && restoreProfile()) return;
         localStorage.removeItem("budgetcents.token");
         localStorage.removeItem(PROFILE);
       }).finally(() => setReady(true));
     }
     return () => {
+      window.removeEventListener("storage",onStorage);
       window.removeEventListener("budgetcents-unauthorized", onAuth);
       window.removeEventListener("budgetcents-access", onAccess);
       window.removeEventListener("offline", onOff);

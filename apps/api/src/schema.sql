@@ -538,6 +538,14 @@ CREATE TABLE IF NOT EXISTS wallet_provider_sync (
   needs_key boolean NOT NULL DEFAULT false,
   PRIMARY KEY (household_id,space_id,user_id,provider)
 );
+CREATE TABLE IF NOT EXISTS wallet_activity_history (
+  household_id text NOT NULL, space_id text NOT NULL, user_id text NOT NULL, provider text NOT NULL,
+  generation text NOT NULL, stream text NOT NULL, event_key text NOT NULL, occurred_at text NOT NULL, sealed_event text NOT NULL,
+  PRIMARY KEY (household_id,space_id,user_id,provider,generation,stream,event_key),
+  FOREIGN KEY (household_id,space_id,user_id,provider) REFERENCES wallet_provider_sync ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS wallet_activity_order ON wallet_activity_history
+  (household_id,space_id,user_id,provider,generation,stream,occurred_at DESC,event_key DESC);
 CREATE INDEX IF NOT EXISTS wallet_provider_sync_due ON wallet_provider_sync(next_attempt_at);
 INSERT INTO wallet_provider_sync (household_id,space_id,user_id,provider,sealed_key,generation,next_attempt_at)
 SELECT household_id,space_id,user_id,'coinbase',sealed_key,created_at,created_at FROM wallet_exchange_connections

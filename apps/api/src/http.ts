@@ -69,7 +69,7 @@ import {
 } from "./finance.js";
 import { decorateGroups, decorateRows, importFingerprint, importLedger, importProviderId, readStoredImport, sourceGroups, summarizeCategories, type StoredImport } from "./import-batch.js";
 import { readerStatus } from "./ocr.js";
-import { mapAppleCardCsv } from "@budgetcents/domain";
+import { mapAppleCardCsv, mapMarketCashCsv } from "@budgetcents/domain";
 import { textPdf } from "./pdf.js";
 import { mountReceipts } from "./receipts.js";
 import { DEMO_EMAIL, DEMO_PASSWORD, ensureDemo } from "./seed.js";
@@ -1765,6 +1765,8 @@ export function createApp(db: Database) {
     const profileId = body.profile?.trim() || undefined;
     const profile = profileId ? IMPORT_PROFILES.find((item) => item.id === profileId) : undefined;
     if (profileId && !profile) throw new ApiError(400, "Choose a supported source.");
+    const marketCash = profileId === "market-cash";
+    if(marketCash && (body.format!=="csv" || !body.accountId)) throw new ApiError(400,"Select a USD account and investment cash CSV.");
     const appleCard = profileId === "apple-card";
     if (appleCard && (body.format !== "csv" || !body.accountId)) {
       throw new ApiError(400, "Choose an Apple Card CSV and its USD credit-card account.");
@@ -1773,14 +1775,16 @@ export function createApp(db: Database) {
     if (body.accountId) {
       const account = await mustAccount(me.id, member.householdId, body.accountId);
       if (String(account.space_id) !== body.spaceId) throw new ApiError(400, "Choose an account in this space.");
+      if (marketCash && (account.currency!=="USD" || num(account.archived)===1 || !["brokerage","checking","savings"].includes(String(account.kind))))
+        throw new ApiError(400,"Select an active USD investment, checking or savings account.");
       if (appleCard && (account.kind !== "credit_card" || account.currency !== "USD" || num(account.archived) === 1)) {
         throw new ApiError(400, "Choose an active USD credit-card account for Apple Card.");
       }
     }
-    const map: ColumnMap = { ...(profile?.map ?? {}), ...(appleCard ? {} : cleanImportColumns(body.mapping)) };
+    const map: ColumnMap = { ...(profile?.map ?? {}), ...(appleCard || marketCash ? {} : cleanImportColumns(body.mapping)) };
     let rows;
     try { rows = body.format === "csv"
-      ? appleCard ? mapAppleCardCsv(body.text) : mapCsv(body.text, map, { dateOrder: body.dateOrder, decimal: body.decimal, inflowSign: body.inflowSign })
+      ? marketCash ? mapMarketCashCsv(body.text) : appleCard ? mapAppleCardCsv(body.text) : mapCsv(body.text, map, { dateOrder: body.dateOrder, decimal: body.decimal, inflowSign: body.inflowSign })
       : rowsFromBank(body.format === "ofx" ? parseOfx(body.text) : parseQif(body.text));
     } catch (error) { throw new ApiError(400, error instanceof Error ? error.message : "The file could not be read."); }
     if (rows.length > 5000) throw new ApiError(400, "This file has more than 5,000 rows. Split it and import each part. Nothing was imported.");
@@ -1797,7 +1801,7 @@ export function createApp(db: Database) {
     const report = importFieldReport(rows, []);
     const columns = body.format === "csv" ? resolvedColumnMap(body.text, map) : null;
     const stored: StoredImport = { version: 2, rows, groups,
-      accountScope: appleCard && body.accountId ? { owner: me.id, account: body.accountId } : undefined };
+      accountScope: (appleCard || marketCash) && body.accountId ? { owner: me.id, account: body.accountId } : undefined };
     const batchId = id();
     await db.query(`INSERT INTO import_batches (id, household_id, space_id, source, status, preview_json, created_at) VALUES ($1,$2,$3,$4,'preview',$5,$6)`, [batchId, member.householdId, body.spaceId, profileId ?? body.format, JSON.stringify(stored), nowIso()]);
     return c.json({
@@ -1891,7 +1895,10 @@ export function createApp(db: Database) {
       const stored = readStoredImport(String(batches[0].preview_json));
       if (stored.accountScope) {
         if (stored.accountScope.owner !== me.id) throw new ApiError(404, "Not found");
-        if (stored.accountScope.account !== body.accountId || account.kind !== "credit_card" ||
+        if (batches[0].source==="market-cash") {
+          if (stored.accountScope.account!==body.accountId || account.currency!=="USD" || num(account.archived)===1 ||
+            !["brokerage","checking","savings"].includes(String(account.kind))) throw new ApiError(400,"Preview this cash activity again for the selected account.");
+        } else if (stored.accountScope.account !== body.accountId || account.kind !== "credit_card" ||
           account.currency !== "USD" || num(account.archived) === 1) {
           throw new ApiError(400, "Preview the Apple Card CSV again for the active destination account.");
         }

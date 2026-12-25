@@ -1,9 +1,10 @@
-import { createHmac } from "node:crypto";
+import { walletReaders } from "../src/providers/coinbase-wallet.js";
+import { createHmac, generateKeyPairSync } from "node:crypto";
 import { expect, it, vi } from "vitest";
 import { openMemoryDatabase } from "../src/db.js";
 import { ApiError } from "../src/finance.js";
 import { readCryptoApp, readCryptoExchange } from "../src/providers/crypto-com-wallet.js";
-import { deleteWallet, pollWalletProviders, refreshWallet, savedWallet, saveWallet, walletStatus,
+import { deleteWallet, historyPage, pollWalletProviders, refreshWallet, savedWallet, saveWallet, walletStatus,
   type Snapshot, type WalletScope } from "../src/providers/wallet-sync.js";
 
 const credentials = { key: "example-read-key", secret: "example-read-secret" };
@@ -106,17 +107,29 @@ it("polls encrypted saved connections, retains a failed snapshot and respects di
       now: now + 20 * 60_000,
     });
     expect(offline).toMatchObject({ connected: true, lastSync:stamp, error: "Rate limited", needsKey: false });
+    const batch = Array.from({length: 10013},(_,i)=>({id:"secret-"+i,date:new Date(now-i*1000).toISOString(),label:"Private",amount:"1",currency:"BTC"}));
+    const migrated = await refreshWallet(db,scope,async ()=>({...snapshot,recent:batch,observedAt:new Date(now+1800000).toISOString()}),{now:now+1800000});
+    expect(migrated.snapshot?.recent).toHaveLength(100);
+    const first = await historyPage(db,scope,saved.generation,"");
+    expect(first.items[0].id).toBe("secret-0");
+    expect((await historyPage(db,scope,saved.generation,"",first.next!)).items[0].id).toBe("secret-50");
+    expect((await historyPage(db,scope,saved.generation,"other")).items).toHaveLength(0);
+    const corrected = {...batch[0],amount:"2"};
+    await refreshWallet(db,scope,async ()=>({...snapshot,recent:[corrected]}),{now:now+3600000});
+    expect((await historyPage(db,scope,saved.generation,"")).items[0].amount).toBe("2");
+    expect(await db.query("SELECT count(*)::int AS n FROM wallet_activity_history")).toEqual([{n:10013}]);
     const disconnected = await refreshWallet(db, scope, async () => {
       await deleteWallet(db, scope);
       return snapshot;
-    }, { now: now + 30 * 60_000 });
+    }, { now: now + 90 * 60_000 });
+    expect(await db.query("SELECT 1 FROM wallet_activity_history LIMIT 1")).toEqual([]);
     expect(disconnected.connected).toBe(false);
     expect(await savedWallet(db, scope)).toBeUndefined();
   } finally {
     await db.close();
     vi.unstubAllEnvs();
   }
-}, 20_000);
+}, 60_000);
 
 it("splits capped Crypto.com exchange history windows and flags unresolved coverage",async()=>{
  const request=vi.fn<typeof fetch>(async(_input,options)=>{
@@ -129,4 +142,69 @@ it("splits capped Crypto.com exchange history windows and flags unresolved cover
  const snapshot=await readCryptoExchange(credentials,request);expect(snapshot.activityError).toBeUndefined();expect(request.mock.calls.length).toBeGreaterThan(3);expect(snapshot.recent?.length).toBeGreaterThan(100);
  const failure=await readCryptoExchange(credentials,async(input,opts)=>JSON.parse(String(opts?.body)).method==="private/get-transactions"?new Response(null,{status:429}):request(input,opts));
  expect(failure.activityError).toContain("incomplete");
+});
+
+it("resumes capped Coinbase history after a restart and checks the head for new entries",async()=>{
+  const {privateKey}=generateKeyPairSync("ec",{namedCurve:"prime256v1"});
+  const key={name:"organizations/org-fixture/apiKeys/key-fixture",pem:privateKey.export({format:"pem",type:"pkcs8"}).toString()};
+  const seen:number[]=[];
+  const request:typeof fetch=async input=>{
+    const url=new URL(String(input));
+    if(url.pathname.endsWith("key_permissions"))return Response.json({can_view:true,can_trade:false,can_transfer:false});
+    const amount={amount:"1",currency:"BTC"};
+    if(url.pathname==="/v2/accounts")return Response.json({data:[{name:"BTC",id:"abc",balance:amount,type:"wallet"}]});
+    const page=Number(url.searchParams.get("starting_after")??0)+1;
+    seen.push(page);
+    return Response.json({data:[{id:String(page),type:"buy",status:"completed",amount,created_at:new Date().toISOString()}],
+      pagination:{next_uri:page<14?url.pathname+"?starting_after="+page:null}});
+  };
+  const first=await walletReaders.coinbase(key,request);
+  expect(first.activityError).toBeTruthy();
+  expect(first.coinbaseResume?.abc.cursor).toBe("10");
+  const next=await walletReaders.coinbase(key,request,JSON.parse(JSON.stringify(first)));
+  expect(seen.slice(10)).toEqual([1,11,12,13,14]);
+  expect(next.activityError).toBeUndefined();
+  expect(next.coinbaseResume).toEqual({});
+});
+
+it("keeps unfinished Crypto.com windows across refreshes including a provider interruption",async()=>{
+  let fail=true;
+  const seen:string[]=[];
+  const request:typeof fetch=async(_,options)=>{
+    const body=JSON.parse(String(options?.body));
+    if(body.method==="private/get-transactions"){
+      seen.push(body.params.start_time);
+      if(fail)return new Response(null,{status:429});
+    }
+    return Response.json({code:0,result:{data:[]}});
+  };
+  const first=await readCryptoExchange(credentials,request);
+  expect(first.exchangeWindows).toHaveLength(2);
+  fail=false;
+  const next=await readCryptoExchange(credentials,request,first);
+  expect(next.activityError).toBeUndefined();
+  expect(seen.slice(1)).toContain(seen[0]);
+  expect(next.exchangeWindows).toEqual([]);
+});
+
+it("continues Coinbase balance pages past the tenth and rejects malformed next links",async()=>{
+  const {privateKey}=generateKeyPairSync("ec",{namedCurve:"prime256v1"});
+  const key={name:"organizations/org-fixture/apiKeys/key-fixture",pem:privateKey.export({format:"pem",type:"pkcs8"}).toString()};
+  let malformed=false;
+  const request:typeof fetch=async input=>{
+    const url=new URL(String(input));
+    if(url.pathname.endsWith("key_permissions"))return Response.json({can_view:true,can_trade:false,can_transfer:false});
+    if(url.pathname!=="/v2/accounts")return Response.json({data:[]});
+    const n=Number(url.searchParams.get("starting_after")??0)+1;
+    return Response.json({data:[{name:"Account",id:String(n),balance:{amount:"1",currency:"BTC"},type:"wallet"}],
+      pagination:{next_uri:malformed?"http://[":n<12?"/v2/accounts?starting_after="+n:null}});
+  };
+  const first=await walletReaders.coinbase(key,request);
+  expect(first.accountCursor).toBe("10");
+  expect(first.activityError).toBeTruthy();
+  const next=await walletReaders.coinbase(key,request,first);
+  expect(next.accounts).toHaveLength(12);
+  expect(next.activityError).toBeUndefined();
+  malformed=true;
+  expect((await walletReaders.coinbase(key,request,next)).activityError).toBeTruthy();
 });
