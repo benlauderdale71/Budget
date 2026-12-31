@@ -67,6 +67,20 @@ export function Home() {
   const [, setHistoryVersion] = useState(0);
   const savingRef = useRef(false);
   const historyKey = `${userId}:${deviceClass}`;
+  const viewKey = "bhq.dashboard.view." + historyKey;
+  const [view, setView] = useState<{key:string; full:boolean} | null>(null);
+  function fullPreference() {
+    if (view?.key === viewKey) return view.full;
+    try {
+      const preference = localStorage.getItem(viewKey);
+      if (preference) return preference === "full";
+    } catch { /* Storage is optional. */ }
+    return JSON.stringify(saved) !== JSON.stringify(defaultDashboardCards());
+  }
+  function chooseView(full: boolean) {
+    setView({key:viewKey,full});
+    try { localStorage.setItem(viewKey, full ? "full" : "simple"); } catch { /* Session only. */ }
+  }
   const past = historyRef.current.get(historyKey) ?? [];
   const shown = draft?.deviceClass === deviceClass ? draft.cards : saved;
   const scope = JSON.stringify([userId, session.householdId, session.spaceId ?? null]);
@@ -203,14 +217,17 @@ export function Home() {
   }
   if (dashboardError || !dashboard) return <ErrorNote message={dashboardError ?? "No dashboard"} onRetry={session.bump} />;
   const dash = dashboard;
-  const rows = dashboardDisplayRows(shown, columns);
+  const visible = shown.filter(card => !card.hidden);
+  const essentials = ["safe","worth","review","upcoming","alerts","recent"]
+    .flatMap(id => visible.filter(card => card.id === id));
+  const full = fullPreference() || !essentials.length;
+  const rows = full ? dashboardDisplayRows(shown, columns) : [essentials];
   return (
-    <section data-device-class={deviceClass}>
+    <section className="money-home" data-device-class={deviceClass}>
       <header className="page-head">
         <div>
           <p className="kicker">{monthLabel(dash.budget.periodKey)}</p>
-          <h1>{dash.household.name}</h1>
-          <p className="lede">{dash.household.budgetApproach === "envelope" ? "Envelope view of the same cash." : "The plan and the register use the same transactions."}</p>
+          <h1>Dashboard</h1>
         </div>
         <div className="page-actions">
           {dash.spaces.length > 1 ? (
@@ -218,8 +235,8 @@ export function Home() {
               {dash.spaces.map((space) => <option key={space.id} value={space.id}>{space.name}</option>)}
             </select>
           ) : null}
-          <button id="dashboard-customize" type="button" className="btn-secondary" onClick={() => setCustomizing(true)}>Customize dashboard</button>
-          <button id="dashboard-undo-page" type="button" className="btn-secondary" aria-disabled={past.length === 0 || saving} onClick={() => undo("page")}>Undo</button>
+          <button id="dashboard-customize" type="button" className="btn-secondary" onClick={() => { chooseView(true); setCustomizing(true); }}>Customize</button>
+          <button hidden={!past.length} id="dashboard-undo-page" type="button" className="btn-secondary" aria-disabled={past.length === 0 || saving} onClick={() => undo("page")}>Undo</button>
           {access.canWrite ? <Link className="btn" to="/activity">Add transaction</Link> : <Link className="btn-secondary" to="/activity">View activity</Link>}
         </div>
       </header>
@@ -231,16 +248,20 @@ export function Home() {
         <h2>Setup</h2>
         <p className="muted">Bank linking is optional. Manage linked accounts on the Connections page.</p>
         <div className="row"><Link to="/setup">Continue setup</Link><Link to="/providers">Bank connections</Link></div>
-      </article> : <article className="card">
-        <h2>Setup</h2>
-        <p><Link to="/setup">Review optional setup</Link></p>
-      </article>}
+      </article> : null}
       {session.user && !session.user.emailVerified && Number(session.households.find((item) => item.id === session.householdId)?.is_demo) !== 1 ? <div className="banner" role="status">Email is not verified. Invitations stay closed until the verification link is used.</div> : null}
+      <div className="home-switch">
+        <div role="group" aria-label="Dashboard view">
+          <button disabled={!essentials.length} aria-pressed={!full} onClick={()=>chooseView(false)}>Overview</button>
+          <button aria-pressed={full} onClick={()=>chooseView(true)}>My layout</button>
+        </div>
+        <Link to="/more">All tools &rarr;</Link>
+      </div>
       <div className="dashboard-flow">
         {rows.map((row) => {
           const single = columns === 1 || (row.length === 1 && row[0].size === "wide");
           return (
-            <div key={row.map((card) => card.id).join("-")} className={single ? "dashboard-row single" : "dashboard-row"}>
+            <div key={row.map((card) => card.id).join("-")} className={!full ? "overview-grid" : single ? "dashboard-row single" : "dashboard-row"}>
               {row.map((card) => <DashboardCard key={card.id} card={card} dash={dash} session={session} />)}
             </div>
           );
@@ -249,6 +270,7 @@ export function Home() {
       {dash.budget.cardGaps.some((gap) => gap.gapMinor > 0) ? (
         <div className="banner" style={{ marginTop: 16 }}>A card balance is larger than the payment reserve. That gap is debt, not missing cash in another category.</div>
       ) : null}
+      <p><Link to="/setup">Review optional setup</Link></p>
       {customizing ? (
         <Modal title="Customize dashboard" onClose={() => setCustomizing(false)}>
           <LayoutStatus status={status} failed={failed} retry={retry} onRetry={() => { if (retry) void persist(retry.cards, retry.message, retry.mode, retry.focusId); }} />
@@ -392,9 +414,9 @@ function DashboardCard({ card, dash, session }: { card: DashboardCardPreference;
   const committed = dash.budget.claimsMinor - dash.budget.readyToAssignMinor - dash.budget.futureAssignedMinor;
   const nextBill = dash.upcoming.find((item) => item.amountMinor < 0);
   const props = { className: "card dashboard-card", "data-card-id": card.id, "data-card-size": card.size };
-  if (card.id === "safe") return <article {...props}><p className="kicker">{short ? "Short before upcoming bills" : "Safe to spend"}</p><p className={`figure ${short ? "shortage" : ""}`}><Money minor={short ? dash.guidance.shortageMinor : dash.guidance.cashSafeMinor} tone={!short} /></p><p className="formula">{dash.guidance.formula}</p>{dash.guidance.projectedUsesExpectedIncome ? <p className="muted">Projected allowance, including expected income that is not cash: <Money minor={dash.guidance.projectedAllowanceMinor} />. Daily cash figure: <Money minor={dash.guidance.dailyCashMinor} />.</p> : null}</article>;
+  if (card.id === "safe") return <article {...props}><p className="kicker">{short ? "Short before upcoming bills" : "Safe to spend"}</p><p className={`figure ${short ? "shortage" : ""}`}><Money minor={short ? dash.guidance.shortageMinor : dash.guidance.cashSafeMinor} tone={!short} /></p><details><summary>How this is calculated</summary><p className="formula">{dash.guidance.formula}</p></details>{dash.guidance.projectedUsesExpectedIncome ? <p className="muted">Projected allowance, including expected income that is not cash: <Money minor={dash.guidance.projectedAllowanceMinor} />. Daily cash figure: <Money minor={dash.guidance.dailyCashMinor} />.</p> : null}</article>;
   if (card.id === "ready") return <article {...props}><p className="kicker">Ready to Assign</p><p className="figure"><Money minor={dash.budget.readyToAssignMinor} /></p><p className="formula">{dash.explain.formula}</p></article>;
-  if (card.id === "worth") return <article {...props}><p className="kicker">Net worth</p><p className="figure"><Money minor={dash.netWorth.netMinor} /></p><p className="muted">Liquid <Money minor={dash.netWorth.liquidMinor} /></p></article>;
+  if (card.id === "worth") return <article {...props}><Link className="kicker" to="/wealth">Net worth &rarr;</Link><p className="figure"><Money minor={dash.netWorth.netMinor} /></p><p className="muted">Liquid <Money minor={dash.netWorth.liquidMinor} /></p></article>;
   if (card.id === "age") return <article {...props}><p className="kicker">Age of money</p><p className="figure">{dash.ageOfMoney.days == null ? "—" : `${dash.ageOfMoney.days}d`}</p><p className="formula">{dash.ageOfMoney.formula}</p></article>;
   if (card.id === "committed") return <article {...props}><p className="kicker">Already given a job</p><p className="figure"><Money minor={committed} /></p><p className="muted">Cash sitting in categories, envelopes, and reserves. It is not also free to spend.</p></article>;
   if (card.id === "bill") return <article {...props}><p className="kicker">Next bill</p>{nextBill ? <p className="figure"><Money minor={nextBill.amountMinor} /></p> : <p className="figure">None</p>}<p className="muted">{nextBill ? `${nextBill.date} · ${nextBill.label}` : "No outflow is scheduled in the next month."}</p></article>;
@@ -444,17 +466,16 @@ function DashboardCard({ card, dash, session }: { card: DashboardCardPreference;
   );
   if (card.id === "recent") return (
     <article {...props}>
-      <h2>Recent</h2>
+      <div className="link-row"><h2>Recent transactions</h2><Link to="/activity">View all</Link></div>
       {dash.recent.length === 0 ? <p className="muted">No transactions yet. Add an account, then record what happened.</p> : (
-        <div className="table-wrap">
-          <table>
-            <caption>Recent transactions</caption>
-            <thead><tr><th>Date</th><th>Payee</th><th>Type</th><th className="num">Amount</th></tr></thead>
-            <tbody>
-              {dash.recent.map((txn) => <tr key={txn.id}><td>{txn.date}</td><td>{txn.payee}</td><td>{txn.type.replaceAll("_", " ")}</td><td className="num"><Money minor={txn.amountMinor} /></td></tr>)}
-            </tbody>
-          </table>
-        </div>
+        <ul className="list recent-list">
+          {dash.recent.map(txn => <li key={txn.id}>
+            <span><strong>{txn.payee || txn.type.replaceAll("_", " ")}</strong>
+              <small>{txn.date} &middot; {txn.type.replaceAll("_", " ")}</small>
+            </span>
+            <Money minor={txn.amountMinor} />
+          </li>)}
+        </ul>
       )}
     </article>
   );

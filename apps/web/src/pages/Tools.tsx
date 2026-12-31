@@ -13,18 +13,18 @@ import { scoped, useAccess, useSession } from "../session.js";
 import type { Dashboard, Txn } from "../types.js";
 import { ErrorNote, Field, Loading, Money, Notice, Page, useFormError, useLoad } from "../ui.js";
 
-import { suiteGroups } from "../suite-navigation.js";
+import { findTools } from "../suite-navigation.js";
 import { isAppearanceMode } from "../appearance.js";
 import { deviceAppearance, isDeviceSuite, openDeviceTools, saveTextFile, setDeviceAppearance, subscribeDeviceAppearance } from "../device-suite.js";
 
 export function More() {
   const [query,setQuery]=useState("");
   const terms=query.trim().toLowerCase().split(/\s+/);
-  const groups=suiteGroups.map(g=>({...g,tools:g.tools.filter(t=>terms.every(q=>[g.name,...t].join(" ").toLowerCase().includes(q)))})).filter(g=>g.tools.length);
+  const groups=findTools(query);
   return <Page title="All tools">
     <Field label="Find a tool"><input className="tool-search" type="search" value={query} onChange={e=>setQuery(e.target.value)} placeholder="Search tools, reports or settings"/></Field>
-    {groups.map(g=><section className="tool-group" key={g.name}><h2>{g.name}</h2><div className="tool-list">
-      {g.tools.map(([to,title,description])=><Link key={to} to={to} reloadDocument={to==="/stocks-crypto/"}><span><strong>{title}</strong><small>{description}</small></span><span aria-hidden="true">›</span></Link>)}</div></section>)}
+    {groups.map(g=><details className="tool-group directory" key={g.name + Boolean(query.trim())} open={Boolean(query.trim())}><summary>{g.name} <small>{g.tools.length}</small></summary><div className="tool-list">
+      {g.tools.map(([to,title,description])=><Link key={to} to={to} reloadDocument={to==="/stocks-crypto/"}><span><strong>{title}</strong><small>{description}</small></span><span aria-hidden="true">›</span></Link>)}</div></details>)}
     {isDeviceSuite() && terms.every(q=>"android device tools widgets biometric offline".includes(q)) && <section className="tool-group"><h2>On this phone</h2><button type="button" className="btn-secondary" onClick={openDeviceTools}>Device tools &amp; offline dashboard</button></section>}
     {!groups.length && <p role="status">No matching tools. Try a different search.</p>}
   </Page>;

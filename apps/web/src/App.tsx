@@ -1,6 +1,6 @@
 import { lazy, Suspense, useEffect, useState } from "react";
 import { NavLink, Navigate, Route, Routes, useLocation, useNavigate } from "react-router-dom";
-import { mobileTabs, suiteGroups } from "./suite-navigation.js";
+import { mobileTabs, everydayLinks, findTools } from "./suite-navigation.js";
 import { SuiteIcon } from "./SuiteIcon.js";
 import { api, discardQueuedEdit, downloadBlob, flushQueue, queuedEdits } from "./api.js";
 import { isDeviceSuite, openDeviceMarkets } from "./device-suite.js";
@@ -119,19 +119,22 @@ function Shell({ children }: { children: React.ReactNode }) {
   if (!session.ready) return <p className="state">Opening Budget HQ PRO…</p>;
   if (!session.user || !session.householdId) return <Navigate to="/login" replace />;
   const household = session.households.find((item) => item.id === session.householdId);
-  const searchTerms=toolQuery.toLowerCase().trim().split(/\s+/).filter(Boolean);
-  const matchingTools=suiteGroups.map(group=>({...group,tools:group.tools.filter(tool=>searchTerms.every(term=>[group.name,...tool].join(" ").toLowerCase().includes(term)))})).filter(group=>group.tools.length);
+  const searching = Boolean(toolQuery.trim());
+  const matchingTools = searching ? findTools(toolQuery) : [];
   return (
     <div className="shell">
       <a className="skip" href="#main">Skip to content</a>
       <aside className="sidebar">
         <div className="wordmark">Budget <i>HQ</i> PRO</div>
-        <label htmlFor="tool-filter" className="sr">Find a tool</label><input id="tool-filter" className="tool-search" type="search" placeholder="Find a tool…" value={toolQuery} onChange={e=>setToolQuery(e.target.value)}/>
+        <label htmlFor="tool-filter" className="sr">Find a tool</label><input id="tool-filter" className="tool-search" type="search" placeholder="Search all tools" value={toolQuery} onChange={e=>setToolQuery(e.target.value)}/>
         <nav aria-label="Primary">
-          {toolQuery&&!matchingTools.length&&<p role="status" className="muted">No matching tools. Try another search.</p>}
+          {!searching && everydayLinks.map(([to,label,icon]) =>
+            <NavLink key={to} className="nav-link" to={to} end={to==="/"}><SuiteIcon name={icon}/>{label}</NavLink>)}
+          {searching&&!matchingTools.length&&<p role="status" className="muted">No matching tools. Try another search.</p>}
           {matchingTools.map(group=><div key={group.name}><div className="nav-group">{group.name}</div>
             {group.tools.map(([to,label])=><NavLink className="nav-link" key={to} to={to} end={to==="/"} reloadDocument={to==="/stocks-crypto/"} onClick={()=>setToolQuery("")}>{label}</NavLink>)}</div>)}
-          <NavLink className="nav-link" to="/more">All tools</NavLink>
+          <NavLink className="nav-link" to="/more" onClick={()=>setToolQuery("")}><SuiteIcon name="All tools"/>All tools</NavLink>
+          {!searching && <NavLink className="nav-link" to="/settings"><SuiteIcon name="Settings"/>Settings</NavLink>}
         </nav>
       </aside>
       <div className="main">
@@ -178,7 +181,7 @@ function Shell({ children }: { children: React.ReactNode }) {
         </main>
       </div>
       <nav className="tabbar" aria-label="Mobile">
-        {mobileTabs.map(([to,label])=><NavLink key={to} to={to} end={to==="/"} reloadDocument={to==="/stocks-crypto/"}><SuiteIcon name={label}/><span>{label}</span></NavLink>)}
+        {mobileTabs.map(([to,label])=><NavLink key={to} to={to} end={to==="/"}><SuiteIcon name={label}/><span>{label}</span></NavLink>)}
       </nav>
     </div>
   );

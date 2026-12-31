@@ -56,6 +56,11 @@ try {
   assert.equal(await evaluate('Boolean(document.querySelector("input[name=currency]"))'),false);
   await evaluate('[...document.querySelectorAll("button")].find(b=>b.textContent.includes("Open the sample household")).click()');
   await until(()=>evaluate('Boolean(document.querySelector(".shell .sidebar"))'),"authenticated demo shell");
+  await until(()=>evaluate('!!document.querySelector(".overview-grid")'),"overview");
+  await evaluate('document.querySelector(".home-switch button:last-child").click()');
+  await until(()=>evaluate('!!document.querySelector(".dashboard-row")'),"custom layout");
+  await evaluate('document.querySelector(".home-switch button:first-child").click()');
+  await until(()=>evaluate('!!document.querySelector(".overview-grid")'),"return to overview");
   await evaluate('document.getElementById("tool-filter").focus()');
   await cdp("Input.insertText",{text:"monthly budget"});
   await until(()=>evaluate(`document.querySelectorAll('nav[aria-label="Primary"] a').length<10 && document.querySelector('nav[aria-label="Primary"] a[href="/monthly-budget"]')!==null`),"sidebar tool search");
@@ -64,6 +69,10 @@ try {
     const source=await readFile(resolve("apps/web/src/suite-navigation.ts"),"utf8");
     const paths=[...new Set(Array.from(source.split("export const mobileTabs")[0].matchAll(/\["(\/[^"]*)",/g),match=>match[1]))]
       .filter(path=>path!=="/stocks-crypto/");
+    await waitPage("/more",'!!document.querySelector(".directory")');
+    const links = await evaluate('[...document.querySelectorAll(".directory a")].map(a=>a.getAttribute("href"))');
+    for(const path of [...paths,"/stocks-crypto/"]) assert.ok(links.includes(path),"Missing tool "+path);
+    await waitPage("/",'!!document.querySelector(".overview-grid")');
     assert.ok(paths.length>=63,"Navigation coverage unexpectedly decreased");
     await until(()=>evaluate('Object.keys(localStorage).filter(k=>k.startsWith("budgetcents.cache.")).some(k=>{const v=JSON.parse(localStorage.getItem(k));return v.dashboard.version===1 && v.dashboard.data.length>0})'),"encrypted dashboard persisted");
     await cdp("Network.enable");
@@ -106,6 +115,16 @@ try {
   }
   await waitPage("/more",'Boolean(document.querySelector("main h1"))');
   assert.equal(await evaluate('Boolean(document.querySelector(".tool-search"))'),true);
+  await waitPage("/",'!!document.querySelector(".overview-grid")');
+  await evaluate('document.querySelector("#dashboard-customize").click()');
+  await until(()=>evaluate('!!document.querySelector("#dash-hide-worth")'),"layout editor");
+  await evaluate('document.querySelector("#dash-hide-worth").click()');
+  await until(()=>evaluate('document.querySelector("#dash-restore-worth")?.getAttribute("aria-disabled")==="false"'),"saved hidden card");
+  await evaluate('document.querySelector(".dialog button").click()');
+  await evaluate('document.querySelector(".home-switch button:first-child").click()');
+  await waitPage("/",'!!document.querySelector(".overview-grid")');
+  assert.equal(await evaluate('!!document.querySelector("[data-card-id=worth]")'),false,"hidden card reappeared");
+  console.log("Mobile layout preference and hidden card survived reload.");
   assert.deepEqual(exceptions,[],"uncaught browser errors");
   console.log("Isolated browser quality smoke passed: login, join, demo, navigation search, eleven desktop routes and seven mobile routes.");
 } catch(error) {
