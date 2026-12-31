@@ -74,7 +74,24 @@ function Editor({data,month,neighbors,onMonth,onDirty}:{data:State;month:string;
   const visibleWeeks=selectedWeek==="all"?calendar.weeks:activeWeek?[activeWeek]:[];
   const itemRows=orderedLines(plan.lines,month).filter(r=>`${r.name} ${r.notes} ${r.aliases}`.toLowerCase().includes(query.toLowerCase()));
   function addItem(){setDraft(newLine("first"));}
-  function applyItem(){if(invalidAmounts.size){setError("Correct the highlighted amount fields first.");return;}if(!draft||!draft.name.trim()||draft.dueDay!==null&&(!Number.isInteger(draft.dueDay)||draft.dueDay<1||draft.dueDay>31))return;const row={...draft,name:draft.name.trim()};change({...plan,lines:plan.lines.some(r=>r.id===row.id)?plan.lines.map(r=>r.id===row.id?row:r):[...plan.lines,row]});setDraft(null);}
+  function applyItem(form:HTMLFormElement){if(invalidAmounts.size){setError("Correct the highlighted amount fields first.");return;}if(!draft||!draft.name.trim()||draft.dueDay!==null&&(!Number.isInteger(draft.dueDay)||draft.dueDay<1||draft.dueDay>31))return;const fields=new FormData(form);
+    function readAmount(name:string){
+      const value=fields.get(name);
+      if(typeof value!=="string")throw new Error("Amount field unavailable.");
+      if(!value.trim())return null;
+      const cents=parseAmount(value,session.currency);
+      if(cents<0)throw new Error("Use a nonnegative amount.");
+      return cents;
+    }
+    const row={...draft,name:draft.name.trim()};
+    try {
+      row.amountMinor=readAmount("budgeted")??0;
+      row.balanceMinor=readAmount("balance");
+    } catch(err){
+      setError(err instanceof Error?err.message:"Check the amounts.");
+      return;
+    }
+    change({...plan,lines:plan.lines.some(r=>r.id===row.id)?plan.lines.map(r=>r.id===row.id?row:r):[...plan.lines,row]});setDraft(null);}
 
   function classify(t:Transaction,value:string){const decisions={...plan.decisions};if(value)decisions[t.id]=value;else delete decisions[t.id];change({...plan,decisions});}
   function addTransaction(t:Transaction){
@@ -141,21 +158,21 @@ function Editor({data,month,neighbors,onMonth,onDirty}:{data:State;month:string;
       <div className="row"><button className="btn-secondary" disabled={locked} onClick={()=>applyImport(false)}>Append to draft</button><button className="btn-secondary" disabled={locked} onClick={()=>applyImport(true)}>Replace draft</button><button className="btn-quiet" onClick={()=>setPreview(null)}>Cancel</button></div></>}
     </section>
 </>}
-    {draft&&<Modal title={plan.lines.some(r=>r.id===draft.id)?"Edit budget item":"Add budget item"} onClose={()=>setDraft(null)}><form className="finance-editor" onSubmit={e=>{e.preventDefault();applyItem();}}>
+    {draft&&<Modal title={plan.lines.some(r=>r.id===draft.id)?"Edit budget item":"Add budget item"} onClose={()=>setDraft(null)}><form className="finance-editor" onSubmit={e=>{e.preventDefault();applyItem(e.currentTarget);}}>
       <Field label="Bill or expense name"><input required value={draft.name} onChange={e=>setDraft({...draft,name:e.target.value})}/></Field>
-      <div className="finance-fields"><Field label="Budgeted amount"><Amount value={draft.amountMinor} disabled={locked} onValue={n=>setDraft(d=>d?{...d,amountMinor:n??0}:d)}/></Field><Field label="Due day of month"><input type="number" min={1} max={31} value={draft.dueDay??""} onChange={e=>setDraft({...draft,dueDay:e.target.value?Number(e.target.value):null})}/></Field><Field label="Expense type"><select value={draft.kind} onChange={e=>setDraft({...draft,kind:e.target.value as Line["kind"]})}><option value="fixed">Fixed bill</option><option value="variable">Variable allowance</option></select></Field><Field label="Original allocation period"><select value={draft.period} onChange={e=>setDraft({...draft,period:e.target.value as Line["period"]})}><option value="first">First</option><option value="second">Second</option></select></Field></div>
-      <details className="finance-details"><summary>Payment and matching details</summary><Field label="Merchant aliases (comma separated)"><input value={draft.aliases} onChange={e=>setDraft({...draft,aliases:e.target.value})}/></Field><Field label="Payment method"><input value={draft.paymentMethod} onChange={e=>setDraft({...draft,paymentMethod:e.target.value})}/></Field><Field label="Balance owed"><Amount value={draft.balanceMinor} disabled={locked} onValue={n=>setDraft(d=>d?{...d,balanceMinor:n}:d)}/></Field><Field label="Imported paid reference"><input value={draft.paidReference} onChange={e=>setDraft({...draft,paidReference:e.target.value})}/></Field><Field label="Notes"><textarea value={draft.notes} onChange={e=>setDraft({...draft,notes:e.target.value})}/></Field></details>
+      <div className="finance-fields"><Field label="Budgeted amount"><Amount name="budgeted" value={draft.amountMinor} disabled={locked} onValue={n=>setDraft(d=>d?{...d,amountMinor:n??0}:d)}/></Field><Field label="Due day of month"><input type="number" min={1} max={31} value={draft.dueDay??""} onChange={e=>setDraft({...draft,dueDay:e.target.value?Number(e.target.value):null})}/></Field><Field label="Expense type"><select value={draft.kind} onChange={e=>setDraft({...draft,kind:e.target.value as Line["kind"]})}><option value="fixed">Fixed bill</option><option value="variable">Variable allowance</option></select></Field><Field label="Original allocation period"><select value={draft.period} onChange={e=>setDraft({...draft,period:e.target.value as Line["period"]})}><option value="first">First</option><option value="second">Second</option></select></Field></div>
+      <details className="finance-details"><summary>Payment and matching details</summary><Field label="Merchant aliases (comma separated)"><input value={draft.aliases} onChange={e=>setDraft({...draft,aliases:e.target.value})}/></Field><Field label="Payment method"><input value={draft.paymentMethod} onChange={e=>setDraft({...draft,paymentMethod:e.target.value})}/></Field><Field label="Balance owed"><Amount name="balance" value={draft.balanceMinor} disabled={locked} onValue={n=>setDraft(d=>d?{...d,balanceMinor:n}:d)}/></Field><Field label="Imported paid reference"><input value={draft.paidReference} onChange={e=>setDraft({...draft,paidReference:e.target.value})}/></Field><Field label="Notes"><textarea value={draft.notes} onChange={e=>setDraft({...draft,notes:e.target.value})}/></Field></details>
       <div className="finance-toolbar"><button className="btn" type="submit" disabled={locked||!draft.name.trim()}>Apply changes</button>{plan.lines.some(r=>r.id===draft.id)&&<button className="btn-danger" type="button" disabled={locked} onClick={()=>{if(window.confirm("Remove this budget item? Ledger transactions will not change.")){remove(draft.id);setDraft(null);}}}>Remove item</button>}</div><p className="muted">Apply to draft, then save the monthly budget.</p>
     </form></Modal>}
   </div></AmountValidity.Provider>;
 
 }
-function Amount({value,disabled,onValue}:{value:number|null;disabled:boolean;onValue:(n:number|null)=>void}){
+function Amount({name,value,disabled,onValue}:{name?:string;value:number|null;disabled:boolean;onValue:(n:number|null)=>void}){
   const session=useSession();
   const [text,setText]=useState(value==null?"":minorToInput(value,session.currency));
   const [invalid,setInvalid]=useState("");
   const id=useId(),report=useContext(AmountValidity);
   useEffect(()=>{report(id,Boolean(invalid));return()=>report(id,false);},[id,invalid,report]);
   useEffect(()=>{setText(value==null?"":minorToInput(value,session.currency));setInvalid("");},[value,session.currency]);
-  return <div><input aria-label="Amount" aria-invalid={Boolean(invalid)} inputMode="decimal" value={text} disabled={disabled} onChange={e=>{const next=e.target.value;setText(next);try{if(next.trim()&&parseAmount(next,session.currency)<0)throw new Error("Use a nonnegative amount.");setInvalid("");}catch(err){setInvalid(err instanceof Error?err.message:"Invalid amount.");}}} onBlur={()=>{if(!text.trim()){setInvalid("");onValue(null);return;}try{const n=parseAmount(text,session.currency);if(n<0)throw new Error("Use a nonnegative amount.");setInvalid("");onValue(n);}catch(e){setInvalid((e instanceof Error?e.message:"Invalid amount.")+" Previous saved value is unchanged.");}}}/>{invalid&&<><small role="alert" className="muted">{invalid}</small><button type="button" className="btn-quiet" onClick={()=>{setText(value==null?"":minorToInput(value,session.currency));setInvalid("");}}>Restore previous amount</button></>}</div>;
+  return <div><input name={name} aria-label="Amount" aria-invalid={Boolean(invalid)} inputMode="decimal" value={text} disabled={disabled} onChange={e=>{const next=e.target.value;setText(next);try{if(next.trim()&&parseAmount(next,session.currency)<0)throw new Error("Use a nonnegative amount.");setInvalid("");}catch(err){setInvalid(err instanceof Error?err.message:"Invalid amount.");}}} onBlur={()=>{if(!text.trim()){setInvalid("");onValue(null);return;}try{const n=parseAmount(text,session.currency);if(n<0)throw new Error("Use a nonnegative amount.");setInvalid("");onValue(n);}catch(e){setInvalid((e instanceof Error?e.message:"Invalid amount.")+" Previous saved value is unchanged.");}}}/>{invalid&&<><small role="alert" className="muted">{invalid}</small><button type="button" className="btn-quiet" onClick={()=>{setText(value==null?"":minorToInput(value,session.currency));setInvalid("");}}>Restore previous amount</button></>}</div>;
 }
