@@ -5,6 +5,9 @@ export interface QueuedOp {
   at: number;
   ownerId: string;
   opId?: string;
+  queueId?: string;
+  lastError?: string;
+  manualReview?: boolean;
 }
 
 export function transactionPostPath(path: string): boolean {

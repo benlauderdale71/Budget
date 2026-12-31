@@ -18,14 +18,19 @@ export const CURRENCY_EXPONENTS: Record<string, number> = {
   CHF: 2,
   JPY: 0,
   KRW: 0,
+  VND: 0,
   BHD: 3,
   KWD: 3,
   IQD: 3,
+  OMR: 3,
 };
 
+export function currencyExponent(currency: string): number {
+  return CURRENCY_EXPONENTS[currency.toUpperCase()] ?? 2;
+}
+
 export function minorFactor(currency: string): number {
-  const exp = CURRENCY_EXPONENTS[currency] ?? 2;
-  return 10 ** exp;
+  return 10 ** currencyExponent(currency);
 }
 
 export function assertMinor(value: number, label = "amount"): number {
@@ -90,7 +95,7 @@ export function multiplyDecimalByMinor(quantity: string, priceMinor: number): nu
 export function formatMinor(amountMinor: number, currency: string, locale = "en-US"): string {
   assertMinor(amountMinor, "amount");
   const factor = minorFactor(currency);
-  const exp = CURRENCY_EXPONENTS[currency] ?? 2;
+  const exp = currencyExponent(currency);
   return new Intl.NumberFormat(locale, {
     style: "currency",
     currency,

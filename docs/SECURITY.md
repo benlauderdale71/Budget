@@ -4,7 +4,7 @@ This is a description of what the code does. It is not a certification, a penetr
 
 ## Accounts
 
-Passwords are stored with scrypt. Sessions and API tokens are stored as SHA-256 hashes. The browser sends `Authorization: Bearer`. There is no cookie session. Login of an unknown email still runs a password check so the response time is closer to a real account.
+Passwords are stored with scrypt. Sessions and API tokens are stored as SHA-256 hashes. The browser sends `Authorization: Bearer`. Market Pulse also uses a separate Secure, HttpOnly cookie scoped to /stocks-crypto. It does not authorize ledger requests. Login of an unknown email still runs a password check so the response time is closer to a real account.
 
 TOTP uses the standard 30-second window with one step of skew. Recovery codes are hashed and shown once. Resetting a password revokes sessions.
 
@@ -47,3 +47,11 @@ Uploads are sniffed as JPEG, PNG, or PDF and rejected past 8 MB. The API reads a
 ## What this does not do
 
 There is no external audit, no bug-bounty program, and no claim of PCI or SOC compliance. Bank passwords are never requested because bank aggregation is not connected. Rate limits on register, login, and password reset are in-memory and reset when the process restarts.
+
+## Offline dashboard and exchange history
+
+Browser dashboards use authenticated encryption with a non-exportable key in IndexedDB. The user, household, space and save time are authenticated. The dashboard is eligible for offline display only on transport failure. Legacy plaintext dashboard entries and entries older than seven days are pruned on application start. Clearing browser storage also clears the key. Unsent changes require separate review before clearing data.
+
+This does not prevent a same-origin script from accessing the dashboard or session. Browser bearer tokens, offline profile metadata and waiting edits remain in local storage. A full HttpOnly browser-session transition must include the native bridge and the separately deployed Markets login.
+
+Exchange event payloads use the provider encryption key. The archive contains timestamps and opaque identifiers for ordering and deduplication. A connection replacement or disconnect removes the connection's history. Keep recovery material for the provider key separate from database backups.

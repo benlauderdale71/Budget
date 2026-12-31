@@ -45,8 +45,8 @@ export function OwnershipDashboard() {
   const personId = params.get("personId") ?? "";
   const query = new URLSearchParams({ ownership, ...(personId ? { personId } : {}) }).toString();
   const summary = useLoad(() => api<{ from: string; to: string; incomeMinor: number; spendingMinor: number; reviewCount: number; note: string }>(scoped(session.householdId, `/ownership-summary?${query}`, session.spaceId)), [session.householdId, session.spaceId, session.tick, query]);
-  return <section className="card ownership-summary" aria-labelledby="ownership-heading">
-    <h2 id="ownership-heading">Household ownership activity</h2>
+  return <details className="card ownership-summary" open={ownership !== "all" || Boolean(summary.error || people.error)}>
+    <summary>Income &amp; spending by owner</summary>
     <div className="row"><OwnershipFilter people={people.data?.people ?? []} /></div>
     <p className="muted">Mine and Yours use the transaction's ownership label. Ours means shared ownership. Labels keep existing account permissions.</p>
     {people.error ? <ErrorNote message={people.error} onRetry={session.bump} /> : null}
@@ -56,5 +56,5 @@ export function OwnershipDashboard() {
       <p className="muted">{summary.data.note} The cards below show the full visible plan.</p>
       <Link to={`/activity?${query}`}>Open this activity view</Link>
     </>}
-  </section>;
+  </details>;
 }

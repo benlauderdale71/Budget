@@ -150,3 +150,19 @@ it("keeps unavailable signing configuration closed and bounds potentially paid l
   }
   expect(f.calls).toHaveLength(6);
 });
+
+it("binds favorites reads and writes to the signed-in user across the Budget proxy", async()=>{
+  const f=await fixture(), path="/api/market/intraday-pilot/account/favorites";
+  for (const method of ["GET","POST"]) {
+    const response=await f.app.request("https://budgethqpro.com/stocks-crypto"+path,{
+      method,headers:{cookie:f.cookie,origin:"https://budgethqpro.com","content-type":"application/json"},
+      body:method==="POST"?JSON.stringify({id:randomUUID(),op:"clear",items:[],at:Date.now()}):undefined});
+    expect(response.status).toBe(200);
+    const forwarded=f.calls.at(-1)!;
+    const payload=forwarded.headers.get("x-budgethq-assertion")!.split(".")[0];
+    expect(JSON.parse(Buffer.from(payload,"base64url").toString())).toMatchObject({sub:f.userId,method,path});
+    expect(forwarded.headers.has("cookie")).toBe(false);
+  }
+  expect((await f.app.request("https://budgethqpro.com/stocks-crypto"+path,{method:"POST",headers:{cookie:f.cookie,origin:"https://other.invalid"}})).status).toBe(403);
+  expect(f.calls).toHaveLength(2);
+});

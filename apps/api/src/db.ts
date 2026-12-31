@@ -96,7 +96,7 @@ export async function openMemoryDatabase(): Promise<Database> {
   return db;
 }
 
-function wrapPglite(pg: PGlite): Database {
+export function wrapPglite(pg: PGlite): Database {
   let chain: Promise<unknown> = Promise.resolve();
   const enqueue = <T>(fn: () => Promise<T>): Promise<T> => {
     const run = chain.then(fn, fn);

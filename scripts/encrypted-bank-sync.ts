@@ -13,10 +13,23 @@ type Profile={origin:string;token:string;recovery:string;bank:string;bankKind:"s
 const directory=dirname(fileURLToPath(import.meta.url)),root=dirname(directory);
 const taskName="Budget HQ Pro Encrypted Bank Sync";
 
+// PowerShell 7 can pass its own module search path to Windows PowerShell 5.1.
+// Use the inbox modules for DPAPI and Task Scheduler in both interactive and unattended flows.
+function windowsPowerShell() {
+  const root=process.env.SystemRoot;
+  if(!root)throw new Error("Windows PowerShell is unavailable.");
+  const folder=join(root,"System32","WindowsPowerShell","v1.0");
+  const env={...process.env};
+  for(const k of Object.keys(env))if(k.toLowerCase()==="psmodulepath")delete env[k];
+  env.PSModulePath=join(folder,"Modules");
+  return {executable:join(folder,"powershell.exe"),env};
+}
+
 function powershell(command:string,value:string) {
   const utf8="[Console]::InputEncoding = [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); ";
-  const result=spawnSync("powershell.exe",["-NoProfile","-NonInteractive","-WindowStyle","Hidden","-Command",utf8+command],
-    {input:value,encoding:"utf8",windowsHide:true,timeout:30_000,maxBuffer:200_000});
+  const {executable,env}=windowsPowerShell();
+  const result=spawnSync(executable,["-NoProfile","-NonInteractive","-WindowStyle","Hidden","-Command",utf8+command],
+    {env,input:value,encoding:"utf8",windowsHide:true,timeout:30_000,maxBuffer:200_000});
   if(result.status!==0) throw new Error("Windows could not access this user's encrypted profile or scheduled task.");
   return result.stdout.trim();
 }
@@ -81,12 +94,24 @@ async function run() {
   const profilePath=join(process.env.LOCALAPPDATA,"BudgetHQPro","EncryptedBankSync","profile.json");
   const command=process.argv[2]??"help";
   if(command==="help") {
-    console.log("Encrypted bank sync commands: configure, renew, list, authorize, clear-rules, once, schedule, unschedule");
+    console.log("Encrypted bank sync commands: self-test, configure, renew, list, authorize, clear-rules, once, schedule, unschedule");
+    return;
+  }
+  if(command==="self-test") {
+    const sample=crypto.randomUUID();
+    const protectedSample=protect(sample);
+    const data=JSON.parse(powershell(dpapiOpen,JSON.stringify({
+      token:protectedSample,recovery:protectedSample,bank:protectedSample,rules:protect("[]")
+    })));
+    if(data.token!==sample || data.recoveryKey!==sample || data.access!==sample || data.rules!=="[]")
+      throw new Error("The encrypted device self-test failed.");
+    console.log("Windows profile protection passed. No profile was changed and no bank connection was used.");
     return;
   }
   if(command==="configure"||command==="renew") {
-    const result=spawnSync("powershell.exe",["-NoProfile","-File",join(directory,"encrypted-bank-profile.ps1"),
-      "-ProfilePath",profilePath,"-Mode",command==="renew"?"Renew":"Configure"],{stdio:"inherit",windowsHide:true});
+    const {executable,env}=windowsPowerShell();
+    const result=spawnSync(executable,["-NoProfile","-File",join(directory,"encrypted-bank-profile.ps1"),
+      "-ProfilePath",profilePath,"-Mode",command==="renew"?"Renew":"Configure"],{env,stdio:"inherit",windowsHide:true});
     if(result.status!==0) throw new Error("The encrypted profile could not be saved.");
     console.log("Encrypted profile saved for this Windows user.");
     return;

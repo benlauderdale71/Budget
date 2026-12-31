@@ -3,7 +3,7 @@ import { allows } from "@budgetcents/domain/access";
 import { createContext, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { followAppearance } from "./appearance.js";
 import { ApiError, api, clearLocalSession, flushQueue, queuedCount, setQueueOwner } from "./api.js";
-import { clearDashboardCaches } from "./offline-cache.js";
+import { clearDashboardCaches, pruneDashboardCaches } from "./offline-cache.js";
 import type { HouseholdRow, User } from "./types.js";
 
 interface SessionValue {
@@ -35,13 +35,16 @@ const SessionContext = createContext<SessionValue | null>(null);
 const PROFILE = "budgetcents.profile";
 
 function writeProfile(user: User, households: HouseholdRow[], householdId: string, spaceId?: string) {
-  localStorage.setItem(PROFILE, JSON.stringify({ user, households, householdId, spaceId }));
+  localStorage.setItem(PROFILE, JSON.stringify({ user, households, householdId, spaceId, savedAt: Date.now() }));
 }
 
 function readProfile(): { user: User; households: HouseholdRow[]; householdId: string; spaceId?: string } | null {
   try {
-    const parsed = JSON.parse(localStorage.getItem(PROFILE) || "null") as { user?: User; households?: HouseholdRow[]; householdId?: string; spaceId?: string } | null;
-    if (!parsed?.user?.id || !parsed.households || !parsed.householdId) return null;
+    const parsed = JSON.parse(localStorage.getItem(PROFILE) || "null") as { savedAt?: number; user?: User; households?: HouseholdRow[]; householdId?: string; spaceId?: string } | null;
+    if (!parsed?.user?.id || !parsed.households || !parsed.householdId || !Number.isFinite(parsed.savedAt)
+      || parsed.savedAt! > Date.now() || Date.now()-parsed.savedAt! > 7*86400000
+      || parsed.user.id !== localStorage.getItem("budgetcents.userId")
+      || !parsed.households.some(row=>row.id===parsed.householdId)) return null;
     return { user: parsed.user, households: parsed.households, householdId: parsed.householdId, spaceId: parsed.spaceId };
   } catch {
     return null;
@@ -100,7 +103,9 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     }
     setHouseholdId(next);
     deviceHousehold(next);
-    const storedSpace = localStorage.getItem(`budgetcents.space.${next}`) ?? undefined;
+    const lastProfile = readProfile();
+    const defaultSpace = lastProfile?.user.id===data.user.id && lastProfile.householdId===next ? lastProfile.spaceId : undefined;
+    const storedSpace = localStorage.getItem(`budgetcents.space.${next}`) ?? defaultSpace;
     localStorage.setItem("budgetcents.household", next);
     setSpaceId(storedSpace);
     writeProfile(data.user, data.households, next, storedSpace);
@@ -115,12 +120,19 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     setUser(cached.user);
     setHouseholds(cached.households);
     setHouseholdId(cached.householdId);
-    setSpaceId(cached.spaceId);
+    setSpaceId(localStorage.getItem(`budgetcents.space.${cached.householdId}`) ?? cached.spaceId);
     setQueueOwner(cached.user.id);
     return true;
   }
 
   useEffect(() => {
+    try { pruneDashboardCaches(localStorage); } catch { /* Cache is optional. */ }
+    const onStorage = (e: StorageEvent) => {
+      if (!deviceOwner() && (e.key === "budgetcents.token" || e.key === null) && e.oldValue !== e.newValue) {
+        window.location.reload();
+      }
+    };
+    window.addEventListener("storage",onStorage);
     const onAuth = () => { setUser(null); setHouseholdId(""); setQueueOwner(null); };
     const onOff = () => setOffline(true);
     const onOn = () => {
@@ -150,12 +162,13 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     else {
       refresh().catch((error: unknown) => {
         const denied = error instanceof ApiError && error.status === 401;
-        if (!denied && error instanceof ApiError && restoreProfile()) return;
+        if (!denied && error instanceof ApiError && error.status === 0 && restoreProfile()) return;
         localStorage.removeItem("budgetcents.token");
         localStorage.removeItem(PROFILE);
       }).finally(() => setReady(true));
     }
     return () => {
+      window.removeEventListener("storage",onStorage);
       window.removeEventListener("budgetcents-unauthorized", onAuth);
       window.removeEventListener("budgetcents-access", onAccess);
       window.removeEventListener("offline", onOff);
@@ -237,9 +250,18 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     chooseSpace: (id) => {
       if (householdId) localStorage.setItem(`budgetcents.space.${householdId}`, id);
       setSpaceId(id);
+      if (user && householdId && !offline) writeProfile(user,households,householdId,id);
       setTick((item) => item + 1);
     },
-    adoptSpace: (id) => setSpaceId((current) => current ?? id),
+    adoptSpace: (id) => {
+      if (spaceId || !id || !user || !householdId) return;
+      setSpaceId(current=>current ?? id);
+      // Persist only the exact space returned by the server. Otherwise a new
+      // tab has no way to select the correct encrypted dashboard when offline.
+      if (localStorage.getItem("budgetcents.userId")===user.id &&
+          localStorage.getItem("budgetcents.household")===householdId)
+        writeProfile(user,households,householdId,id);
+    },
     patchMe: async (body) => {
       const owner = userIdRef.current;
       const gen = sessionGen.current;

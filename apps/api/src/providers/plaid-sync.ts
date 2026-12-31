@@ -13,15 +13,23 @@ export type BankRow={id:string;date:string;payee:string;originalDescription:stri
 type Page={source:{currency:string|null;type:string};rows:BankRow[];total:number};
 export type SyncInsert=(uid:string,hid:string,spaceId:string)=>Promise<(row:BankRow,accountId:string,type:"income"|"expense")=>Promise<unknown>>;
 type Hooks={accounts:(link:Link)=>Promise<{id:string;type:string}[]>;connection:(hid:string,uid:string,id:string)=>Promise<Link>;page:(link:Link,externalId:string,start:string,end:string,offset:number)=>Promise<Page>;prepare:SyncInsert};
-type Existing={date:string;amount_minor:number;account_id:string;counter_account_id:string|null;provider_transaction_id:string|null;deleted:number};
+type Existing={date:string;amount_minor:number;account_id:string;counter_account_id:string|null;provider_transaction_id:string|null;deleted:number;payee?:string|null;original_description?:string|null};
 export function syncDecision(row:BankRow,accountId:string,currency:string,opening:string,existing:Existing[]):"duplicate"|"hold"|"pending"|"income"|"expense"{
  if(row.pending)return "pending";
  const exact=existing.filter(t=>t.provider_transaction_id===row.id||t.provider_transaction_id?.endsWith(":"+row.id));
- if(exact.length)return exact.some(t=>t.account_id===accountId)?"duplicate":"hold";
+ if(exact.length)return exact.every(t=>t.account_id===accountId&&(Number(t.deleted)||Number(t.amount_minor)===row.amountMinor&&t.date===row.date))?"duplicate":"hold";
  if(!row.currency||row.currency!==currency||!row.amountMinor||!Number.isSafeInteger(row.amountMinor)||row.date<=opening)return "hold";
  const cat=row.bankCategory??"", text=row.payee+" "+row.originalDescription;
  if(/^(TRANSFER_|LOAN_PAYMENTS)/.test(cat)||/\b(transfer|xfer|refund|reimbursement|credit card payment|card payment|payment thank you|loan payment|cash advance|reversal)\b/i.test(text))return "hold";
- if(existing.some(t=>!Number(t.deleted)&&(t.account_id===accountId||t.counter_account_id===accountId)&&Math.abs(t.amount_minor)===Math.abs(row.amountMinor)&&Math.abs(Date.parse(t.date)-Date.parse(row.date))<=2*86400000&&!t.provider_transaction_id?.includes(":plaid:")&&!t.provider_transaction_id?.startsWith("plaid:")))return "hold";
+ const merchant=(value:string)=>value.toLowerCase().replace(/[^a-z0-9]+/g," ").trim();
+ const labels=[row.payee,row.originalDescription].map(merchant).filter(Boolean);
+ if(existing.some(t=>{
+   if(Number(t.deleted)||!(t.account_id===accountId||t.counter_account_id===accountId)||Math.abs(Date.parse(t.date)-Date.parse(row.date))>2*86400000||t.provider_transaction_id?.includes(":plaid:")||t.provider_transaction_id?.startsWith("plaid:"))return false;
+   const signed=t.account_id===accountId?Number(t.amount_minor):-Number(t.amount_minor);
+   if(signed!==row.amountMinor)return false;
+   const known=[t.payee,t.original_description].filter((v):v is string=>Boolean(v)).map(merchant).filter(Boolean);
+   return !known.length||!labels.length||known.some(a=>labels.some(b=>a===b||a.includes(b)||b.includes(a)));
+ }))return "hold";
  if(row.amountMinor>0)return /^INCOME_/.test(cat)||/\b(payroll|salary|direct deposit)\b/i.test(text)?"income":"hold";
  return "expense";
 }
@@ -71,16 +79,26 @@ export function mountPlaidSync(app:Hono,db:Database,actor:(c:Context)=>Promise<A
        if(dest.currency!==sourceCurrency)throw new ApiError(400,"Bank and budget account currencies differ.");
        const [opening]=await db.query<{date:string}>("SELECT date FROM transactions WHERE household_id=$1 AND account_id=$2 AND type='opening' AND deleted=0 ORDER BY date DESC LIMIT 1",[link.household_id,target.account_id]);
        const rawIds=posted.flatMap(r=>[r.id,"csv:"+target.account_id+":"+r.id]);
-       const existing=await db.query<Existing>("SELECT date,amount_minor,account_id,counter_account_id,provider_transaction_id,deleted FROM transactions WHERE household_id=$1 AND ((((account_id=$2 OR counter_account_id=$2) OR provider_transaction_id LIKE 'csv:%:plaid:%') AND date BETWEEN $3 AND $4) OR provider_transaction_id=ANY($5::text[]))",[link.household_id,target.account_id,addDays(start,-2),addDays(end,2),rawIds]);
+       const existing=await db.query<Existing>("SELECT date,amount_minor,account_id,counter_account_id,provider_transaction_id,deleted,payee,original_description FROM transactions WHERE household_id=$1 AND ((((account_id=$2 OR counter_account_id=$2) OR provider_transaction_id LIKE 'csv:%:plaid:%') AND date BETWEEN $3 AND $4) OR provider_transaction_id=ANY($5::text[]))",[link.household_id,target.account_id,addDays(start,-2),addDays(end,2),rawIds]);
        let imported=0,held=0,duplicates=0;
        const insert=await hooks.prepare(link.user_id,link.household_id,target.space_id);
        for(const row of posted){
          const choice=syncDecision(row,target.account_id,dest.currency,opening?.date??"",existing);
-         if(choice==="duplicate"){duplicates++;continue;}
-         if(choice==="hold"||choice==="pending"||row.date<start||row.date>end){held++;continue;}
+         if(choice==="duplicate"){duplicates++;await db.query("DELETE FROM plaid_sync_held WHERE target_id=$1 AND provider_id=$2",[target.id,row.id]);continue;}
+         if(choice==="hold"||choice==="pending"||row.date<start||row.date>end){
+           await db.query(`INSERT INTO plaid_sync_held(target_id,provider_id,row_json,posted_date,first_seen_at,last_seen_at)
+             VALUES($1,$2,$3,$4,$5,$5) ON CONFLICT(target_id,provider_id) DO UPDATE SET
+             row_json=EXCLUDED.row_json,posted_date=EXCLUDED.posted_date,last_seen_at=EXCLUDED.last_seen_at,
+             dismissed_at=CASE WHEN plaid_sync_held.row_json=EXCLUDED.row_json THEN plaid_sync_held.dismissed_at ELSE NULL END`,
+             [target.id,row.id,JSON.stringify(row),row.date,at]);
+           continue;
+         }
          await insert(row,target.account_id,choice);imported++;
-         existing.push({date:row.date,amount_minor:row.amountMinor,account_id:target.account_id,counter_account_id:null,provider_transaction_id:"csv:"+target.account_id+":"+row.id,deleted:0});
+         await db.query("DELETE FROM plaid_sync_held WHERE target_id=$1 AND provider_id=$2",[target.id,row.id]);
+         existing.push({date:row.date,amount_minor:row.amountMinor,account_id:target.account_id,counter_account_id:null,provider_transaction_id:"csv:"+target.account_id+":"+row.id,deleted:0,payee:row.payee,original_description:row.originalDescription});
        }
+       const [reviewCount]=await db.query<{count:number}>("SELECT count(*)::int AS count FROM plaid_sync_held WHERE target_id=$1 AND dismissed_at IS NULL",[target.id]);
+       held=Number(reviewCount?.count??0);
        const latestPosted=posted.map(r=>r.date).sort().at(-1)??null,latestPending=pending.map(r=>r.date).sort().at(-1)??null;
        await db.query("UPDATE plaid_sync_targets SET last_success_at=$1,next_attempt_at=$2,latest_posted=$3,latest_pending=$4,pending_count=$5,imported_count=$6,held_count=$7,last_error=NULL WHERE id=$8",[at,new Date(now.getTime()+SIX_HOURS).toISOString(),latestPosted,latestPending,pending.length,imported,held,target.id]);
        return {status:"synced",imported,duplicates,held,pending:pending.length,latestPosted,latestPending};
@@ -149,6 +167,34 @@ export function mountPlaidSync(app:Hono,db:Database,actor:(c:Context)=>Promise<A
  app.delete(base+"/:id/sync-targets/:targetId",async c=>{
    const me=await actor(c),hid=c.req.param("hid")!,link=await hooks.connection(hid,me.id,c.req.param("id")!);
    await db.tx(async()=>{await lockHousehold(db,hid);await hooks.connection(hid,me.id,link.id);await db.query("INSERT INTO plaid_sync_disabled(connection_id,external_account_id) SELECT connection_id,external_account_id FROM plaid_sync_targets WHERE id=$1 AND connection_id=$2 ON CONFLICT DO NOTHING",[c.req.param("targetId"),link.id]);await db.query("DELETE FROM plaid_sync_targets WHERE id=$1 AND connection_id=$2",[c.req.param("targetId"),link.id]);});return c.json({disabled:true});
+ });
+ async function reviewTarget(c:Context) {
+   const me=await actor(c),hid=c.req.param("hid")!,link=await hooks.connection(hid,me.id,c.req.param("id")!);
+   const [t]=await db.query<Target>("SELECT * FROM plaid_sync_targets WHERE id=$1 AND connection_id=$2",[c.req.param("targetId"),link.id]);
+   if(!t)throw new ApiError(404,"Automatic import mapping not found.");
+   await destination(me.id,hid,t.space_id,t.account_id);
+   return t;
+ }
+ app.get(base+"/:id/sync-targets/:targetId/held",async c=>{
+   const t=await reviewTarget(c);
+   const offset=z.coerce.number().int().min(0).max(1000000).parse(c.req.query("offset")??0);
+   const rows=await db.query<{row_json:string;first_seen_at:string;last_seen_at:string}>("SELECT row_json,first_seen_at,last_seen_at FROM plaid_sync_held WHERE target_id=$1 AND dismissed_at IS NULL ORDER BY posted_date DESC,provider_id LIMIT 51 OFFSET $2",[t.id,offset]);
+   return c.json({rows:rows.slice(0,50).map(r=>({...JSON.parse(r.row_json) as BankRow,firstSeen:r.first_seen_at,lastSeen:r.last_seen_at})),nextOffset:rows.length>50?offset+50:null});
+ });
+ app.post(base+"/:id/sync-targets/:targetId/held/dismiss",async c=>{
+   const t=await reviewTarget(c);
+   const b=z.object({providerId:z.string().min(1).max(512),lastSeen:z.string().min(1).max(64),confirm:z.literal(true)}).parse(await c.req.json());
+   await db.tx(async()=>{
+     // Recheck permission and record version in the same locked transaction.
+     const me=await actor(c),hid=c.req.param("hid")!;
+     await lockHousehold(db,hid);
+     await hooks.connection(hid,me.id,c.req.param("id")!);
+     await destination(me.id,hid,t.space_id,t.account_id);
+     const updated=await db.query("UPDATE plaid_sync_held SET dismissed_at=$1 WHERE target_id=$2 AND provider_id=$3 AND last_seen_at=$4 AND dismissed_at IS NULL RETURNING provider_id",[nowIso(),t.id,b.providerId,b.lastSeen]);
+     if(!updated.length)throw new ApiError(409,"This item changed or has already been reviewed. Refresh the list.");
+     await db.query("UPDATE plaid_sync_targets SET held_count=(SELECT count(*)::int FROM plaid_sync_held WHERE target_id=$1 AND dismissed_at IS NULL) WHERE id=$1",[t.id]);
+   });
+   return c.json({dismissed:true});
  });
  app.post(base+"/sync-now",async c=>{
    const me=await actor(c),hid=c.req.param("hid")!;assertWrite(await requireMember(db,me.id,hid));

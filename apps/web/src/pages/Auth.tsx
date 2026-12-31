@@ -16,6 +16,7 @@ export function Auth() {
   const [error, setError] = useState("");
   const [note, setNote] = useState("");
   const [mfa, setMfa] = useState(false);
+  const [submitting,setSubmitting]=useState(false);
   const marketDestination = marketReturnPath(destination);
   useEffect(() => {
     if (!session.ready || !session.user || !marketDestination) return;
@@ -39,6 +40,8 @@ export function Auth() {
 
   async function submit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if(submitting)return;
+    setSubmitting(true);
     setError("");
     setNote("");
     const data = new FormData(event.currentTarget);
@@ -68,7 +71,7 @@ export function Auth() {
       await session.refresh();
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : "Could not sign in.");
-    }
+    } finally {setSubmitting(false);}
   }
 
   return (
@@ -100,8 +103,8 @@ export function Auth() {
         <form onSubmit={submit} style={{ marginTop: 16 }}>
           {mode === "register" || mode === "join" ? <>
             <Field label="Your name"><input name="displayName" required autoComplete="name" /></Field>
-            {mode === "register" ? <Field label="Household name"><input name="householdName" required /></Field> : <p className="muted">This account is only for joining an existing household. It does not create a new one.</p>}
-            <Field label="Currency"><input name="currency" defaultValue="USD" maxLength={3} /></Field>
+            {mode === "register" ? <Field label="Household name"><input name="householdName" required /></Field> : <p className="muted">{destination?.startsWith("/invite/") ? "You will return to your invitation after creating your account. Review and accept it to join." : "Ask your household owner for an invitation. Open the invite link to join; creating an account alone does not create or join a household."}</p>}
+            {mode==="register"&&<Field label="Currency"><input name="currency" defaultValue="USD" maxLength={3} /></Field>}
           </> : null}
           <Field label="Email"><input name="email" type="email" required autoComplete="username" autoCapitalize="none" spellCheck={false} /></Field>
           {mode !== "reset" ? <Field label="Password"><input name="password" type="password" required minLength={mode === "login" ? undefined : 10} autoComplete={mode === "login" ? "current-password" : "new-password"} aria-describedby={mode === "register" || mode === "join" ? "password-help" : undefined} /></Field> : <p className="muted">The same reply is shown whether or not that email has an account. Open the link from the message. {flags.devMail ? <>In development, that message is in <DevMailLink />.</> : null}</p>}
@@ -110,7 +113,7 @@ export function Auth() {
           {mfa ? <Field label="Authentication code"><input name="code" inputMode="numeric" autoComplete="one-time-code" /></Field> : null}
           {error ? <Notice kind="bad">{error}</Notice> : null}
           {note ? <Notice>{note}</Notice> : null}
-          <button className="btn" type="submit">{mode === "register" ? "Create household" : mode === "join" ? "Create account" : mode === "reset" ? "Continue" : "Sign in"}</button>
+          <button className="btn" type="submit" disabled={submitting}>{submitting?"Working…":mode === "register" ? "Create household" : mode === "join" ? "Create account" : mode === "reset" ? "Continue" : "Sign in"}</button>
         </form>
         {flags.federatedLogin ? <button className="btn-secondary" type="button" style={{ marginTop: 12 }} onClick={async () => {
           setError("");

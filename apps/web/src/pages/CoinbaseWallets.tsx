@@ -1,3 +1,4 @@
+import { SavedWalletActivity } from "./SavedWalletActivity.js";
 import { useEffect, useRef, useState } from "react";
 import type { WalletBook } from "@budgetcents/domain/operations";
 import { api } from "../api.js";
@@ -7,7 +8,7 @@ import { ErrorNote, Field, Notice, useFormError, useLoad } from "../ui.js";
 type Amount = { amount: string; currency: string };
 type Balances = { accounts: { id: string; name: string; balance: Amount }[]; next: string | null; observedAt: string };
 type Activity = { activity: { id: string; type: string; status: string; amount: Amount; created_at: string; network?: { hash?: string | null } | null }[]; next: string | null };
-type Connection = { connected: boolean; snapshot: (Balances & { coinbaseActivity?: Record<string, Activity> }) | null; lastSync: string | null; stale?:boolean; nextSync: string | null; error: string | null;
+type Connection = { connected: boolean; snapshot: (Balances & { archived?: boolean; coinbaseActivity?: Record<string, Activity> }) | null; lastSync: string | null; stale?:boolean; overdue?:boolean; nextSync: string | null; error: string | null;
   needsKey: boolean; matches: { exchange_id: string; chain: string; hash: string; quantity: string; observed_at: string }[] };
 
 export function CoinbaseWallets({ bookId, wallets }: { bookId?: string; wallets: WalletBook["wallets"] }) {
@@ -67,6 +68,7 @@ export function CoinbaseWallets({ bookId, wallets }: { bookId?: string; wallets:
     {settings.data?.error && <ErrorNote message={settings.data.error} />}
     {note && <Notice>{note}</Notice>}
     {settings.data && (!settings.data.connected || replace || settings.data.needsKey) && canWrite && <form autoComplete="off" onSubmit={(event) => form.run(event, async () => {
+      if (settings.data?.connected && !window.confirm("Replace this connection? This will remove its saved balances and activity history.")) return;
       const element = event.currentTarget, fields = new FormData(element);
       await run(async () => {
         await api(url(""), { method: "POST", body: JSON.stringify({ name: fields.get("cdp-key-name"), pem: fields.get("cdp-key-pem"), consent: fields.get("consent") === "on" }) }, { queue: false });
@@ -102,11 +104,11 @@ export function CoinbaseWallets({ bookId, wallets }: { bookId?: string; wallets:
       <p><button type="submit" className="btn-secondary" disabled={busy}>{settings.data.connected ? "Replace Coinbase key" : "Connect Coinbase"}</button></p>
     </form>}
     {settings.data?.connected && <>
-      <p>{settings.data.lastSync ? "Last synced " + new Date(settings.data.lastSync).toLocaleString() : "Waiting for first sync"} · refreshes every 15 minutes.</p>{settings.data.stale&&<ErrorNote message="Wallet transaction history has not successfully synced in the last 12 hours."/>}
+      <p>{settings.data.lastSync ? "Last synced " + new Date(settings.data.lastSync).toLocaleString() : "Waiting for first sync"} · scheduled approximately every 15 minutes. {settings.data.nextSync&&<>Next attempt {new Date(settings.data.nextSync).toLocaleString()}.</>}</p><p className="muted">The last refresh is not the date of the last trade. Activity displayed here is an exchange history, not posted household transactions.</p>{settings.data.overdue && <ErrorNote message="Automatic refresh is overdue. Check the connection or refresh now."/>}{settings.data.stale&&<ErrorNote message="Wallet transaction history has not successfully synced in the last 12 hours."/>}
       <button type="button" className="btn-secondary" disabled={busy || !canWrite || settings.data.needsKey} onClick={() => void getBalances()}>Refresh balances</button>{" "}
       {canWrite && !replace && !settings.data.needsKey && <button type="button" className="btn-quiet" onClick={() => setReplace(true)}>Replace key</button>}
       <button type="button" className="btn-quiet" disabled={busy} onClick={() => {
-        if (!window.confirm("Disconnect Coinbase and remove the stored key?")) return;
+        if (!window.confirm("Disconnect Coinbase and remove the stored key and all saved Coinbase history?")) return;
         void run(async () => {
           await api(url(""), { method: "DELETE" }, { queue: false });
           setBalances(undefined); setActivity(undefined); selectTransaction(""); setReplace(false); session.bump();
@@ -122,6 +124,7 @@ export function CoinbaseWallets({ bookId, wallets }: { bookId?: string; wallets:
       </>}
       {shownActivity && <>
         <h3>Exchange activity</h3>
+        {settings.data?.snapshot?.archived && <SavedWalletActivity key={account} provider="coinbase" account={account}/>}
         {shownActivity.activity.length === 0 && <p>No activity was returned.</p>}
         <ul className="workspace-list">{shownActivity.activity.map((row) => <li key={row.id}>
           <span>{row.created_at.slice(0, 10)} · {row.type} · {row.status} · {row.amount.amount} {row.amount.currency}</span>

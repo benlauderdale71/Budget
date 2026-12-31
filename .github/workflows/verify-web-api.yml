@@ -37,6 +37,8 @@ jobs:
       - run: npm run build
       - run: npm run test -w @budgetcents/domain
       - run: npm run test -w @budgetcents/web
+      - name: Isolated authenticated browser smoke
+        run: node scripts/browser-quality-smoke.mjs
       - run: npm run test -w @budgetcents/api -- --silent
       - name: Build the production container
         run: docker build --tag budgethqpro-ci .

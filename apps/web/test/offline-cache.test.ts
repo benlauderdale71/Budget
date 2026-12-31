@@ -27,3 +27,22 @@ test("a dashboard cache stays with its user and household and expires", () => {
   assert.equal(readDashboardCache(store, "owner", "home", now), null);
   assert.equal(readDashboardCache(store, "editor", "home", now), null);
 });
+
+test("dashboard encryption binds user, space and time, prunes legacy data and cancels late writes",async()=>{
+  const {savePrivateDashboard,loadPrivateDashboard,pruneDashboardCaches}=await import("../src/offline-cache.ts");
+  const store=memory(), key=crypto.subtle.generateKey({name:"AES-GCM",length:256},false,["encrypt","decrypt"]);
+  const now=Date.now(), value={payee:"Confidential"};
+  await savePrivateDashboard(store,"owner","h","private",value,()=>false,key,now);
+  assert.equal(store.length,0);
+  await savePrivateDashboard(store,"owner","h","private",value,()=>true,key,now);
+  const raw=store.getItem(store.key(0)!)!;
+  assert.ok(!raw.includes("Confidential"));
+  assert.deepEqual((await loadPrivateDashboard(store,"owner","h","private",key,now))?.dashboard,value);
+  store.setItem(store.key(0)!.replace("private","shared"),raw);
+  assert.equal(await loadPrivateDashboard(store,"owner","h","shared",key,now),null);
+  writeDashboardCache(store,"legacy","h",value,now);
+  pruneDashboardCaches(store,now);
+  assert.equal(store.length,2);
+  pruneDashboardCaches(store,now+8*86400000);
+  assert.equal(store.length,0);
+});

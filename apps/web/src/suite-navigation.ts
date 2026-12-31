@@ -42,4 +42,23 @@ export const suiteGroups = [
     ["/household","Sharing","Household members, roles and spaces"],["/cases","Requests","Track outstanding requests"],["/credit","Credit","Track credit scores"],["/checklists","Checklists","Tax and estate tasks"],["/learn","Learn","Budgeting lessons"],["/help","Help","Find guidance for Budget HQ Pro"],["/setup","Setup","Household setup and onboarding"],["/settings","Settings","Security, appearance, backups and exports"],
   ]},
 ] as const;
-export const mobileTabs = [["/","Home"],["/activity","Activity"],["/physical-assets","Assets"],["/stocks-crypto/","Markets"],["/more","All tools"]] as const;
+export const mobileTabs = [["/","Home"],["/activity","Activity"],["/bills","Recurring"],["/monthly-budget","Budget"],["/more","All tools"]] as const;
+
+export const everydayLinks = [
+  ["/","Dashboard","Home"], ["/activity","Transactions","Activity"],
+  ["/bills","Recurring","Recurring"], ["/spending","Spending","Spending"],
+  ["/monthly-budget","Budget","Budget"], ["/accounts","Accounts","Accounts"],
+  ["/wealth","Net worth","Markets"],
+] as const;
+
+export function findTools(query: string) {
+  const terms = query.toLowerCase().trim().split(/\s+/);
+  return suiteGroups.map(group => ({
+    ...group,
+    tools: group.tools.filter(tool => {
+      const alias = everydayLinks.find(([path]) => path === tool[0])?.[1] ?? "";
+      const text = [group.name, ...tool, alias].join(" ").toLowerCase();
+      return terms.every(term => text.includes(term));
+    }),
+  })).filter(group => group.tools.length);
+}

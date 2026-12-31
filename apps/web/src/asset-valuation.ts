@@ -22,12 +22,18 @@ export function searchDescription(asset: {name:string;brand:string;model:string}
 export function comparableListing(query:string, title:string, vendor:string) {
   const terms=words(query).filter(s=>!unimportant.has(s)), item=words(title), available=new Set([...item,...words(vendor)]);
   if (!terms.length || !terms.every(t=>available.has(t))) return false;
+  // Do not substitute a different capacity, edition, grade or model year.
+  const variant=/^(?:[0-9]+(?:gb|tb|mm|inch|oz|karat)|(?:19|20)[0-9]{2}|psa[0-9]+|ms[0-9]+)$/;
+  if (item.some(t=>variant.test(t) && !terms.includes(t))) return false;
   if (item.some(t=>extras.has(t) && !terms.includes(t))) return false;
   if (/\b(?:for|compatible with|game for)\b/i.test(title) && !/\bfor\b/i.test(query)) return false;
   return true;
 }
 function sourceLink(raw:string, host:string) {
-  try { const u=new URL(raw); return u.protocol==="https:" && u.hostname.replace(/^www\./,"")===host.replace(/^www\./,"") && !u.username && !u.password ? u.href : ""; }
+  try { const u=new URL(raw);
+    u.hash="";
+    for(const k of [...u.searchParams.keys()])if(/^(utm_|gclid$|fbclid$|ref$)/i.test(k))u.searchParams.delete(k);
+    return u.protocol==="https:" && u.hostname.replace(/^www\./,"")===host.replace(/^www\./,"") && !u.username && !u.password ? u.href : ""; }
   catch { return ""; }
 }
 function catalogMatches(source:Source, raw:unknown, term:string, currency:string, condition:string):Comparable[] {
@@ -45,7 +51,7 @@ function catalogMatches(source:Source, raw:unknown, term:string, currency:string
   return items.flatMap(p=>{
     const url=sourceLink(p.onlineStoreUrl,source.host);
     if (!url || !p.availableForSale || !comparableListing(term,p.title,p.vendor)) return [];
-    const variants=(p.variants?.nodes ?? []).filter(v=>v.availableForSale && v.price?.currencyCode===currency);
+    const variants=(p.variants?.nodes ?? []).filter(v=>v.availableForSale && v.price?.currencyCode===currency && comparableListing(term,p.title+" "+v.title,p.vendor));
     const conditionMatches=variants.filter(v=>condition!=="unknown" && words(v.title).includes(condition));
     const prices=(condition==="unknown"?variants:conditionMatches).map(v=>{try { return parseAmount(v.price.amount,currency); } catch { return 0; }})
       .filter(n=>n>0 && n<=999999999999).sort((a,b)=>a-b);

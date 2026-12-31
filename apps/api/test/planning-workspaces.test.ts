@@ -484,7 +484,7 @@ it("refreshes SimpleFIN locally and retries encrypted writes without duplicating
   const config:BankDeviceConfig={recoveryKey,token:"b".repeat(43),access:"https://bank-user:bank-pass@bridge.simplefin.org/simplefin",
     rules:[{externalAccountId:"source-bank",ledgerAccountId:"ledger-account",payee:"utility merchant",direction:"outflow",startsAfter:"2025-12-10"}]};
   const testNow=Date.parse("2025-12-12T12:00:00Z"),posted=Date.parse("2025-12-11T12:00:00Z")/1000;
-  let version=1,puts=0,bankRequests=0;
+  let version=1,puts=0,bankRequests=0,bankAmount="-21.00";
   let envelope=await sealLedger("house","space",initial,recoveryKey,true);
   const stub:typeof fetch=async(input,init)=>{
     const url=new URL(String(input));
@@ -493,7 +493,7 @@ it("refreshes SimpleFIN locally and retries encrypted writes without duplicating
       bankRequests++;
       expect(headers.get("Authorization")).toBe("Basic "+Buffer.from("bank-user:bank-pass").toString("base64"));
       return Response.json({accounts:[{id:"source-bank",name:"Bank",currency:"USD",balance:"0","balance-date":posted,
-        transactions:[{id:"id-1",posted,amount:"-21.00",description:"Utility merchant"}]}]});
+        transactions:[{id:"id-1",posted,amount:bankAmount,description:"Utility merchant"}]}]});
     }
     expect(url.pathname).toBe("/api/encrypted-bank-sync");
     expect(headers.get("Authorization")).toBe("Bearer "+config.token);
@@ -519,6 +519,8 @@ it("refreshes SimpleFIN locally and retries encrypted writes without duplicating
   const opened=readPrivateLedger(await openLedger(envelope,"house","space",recoveryKey));
   expect(privateLedgerEntries(opened).map(row=>row.payee)).toEqual(["Utility merchant","Manual entry"]);
   expect(await refreshEncryptedBank("https://budget.example",config,{request:stub,now:testNow})).toMatchObject({posted:0,held:0});
+  bankAmount="-23.00";
+  expect(await refreshEncryptedBank("https://budget.example",config,{request:stub,now:testNow})).toMatchObject({posted:0,held:1});
   expect(puts).toBe(2);
 });
 
@@ -2428,4 +2430,22 @@ it("previews and applies estimates only in the selected account and preserves co
     expect.objectContaining({ id: purchase.data.id, reviewStatus: "needs_review", tags: ["category-estimate"] }),
     expect.objectContaining({ id: confirmed.data.id, reviewStatus: "reviewed", splits: [expect.objectContaining({ bucketId: groceries })] }),
   ]));
+});
+
+it("binds settled investment cash previews to one account and rejects simulated activity and repeated IDs",async()=>{
+  const f=await fixture(),owner=f.owner.token;
+  const account=async(name:string)=>(await f.call(f.root+"/accounts",owner,{name,kind:"checking",spaceId:f.spaceId,currency:"USD"})).data.id;
+  const cash=await account("Cash"), other=await account("Other");
+  const header="Date,Activity ID,Type,Payee,Amount,Currency,Mode,Status\n";
+  const line=f.today+",ref-1,dividend,Example,12.34,USD,real,settled";
+  const preview=(rows:string)=>f.call(f.root+"/import/preview",owner,{spaceId:f.spaceId,accountId:cash,profile:"market-cash",format:"csv",text:header+rows});
+  for(const invalid of [line.replace("real","paper"),line.replace("dividend","buy"),line.replace("settled","pending"),line+"\n"+line])
+    expect((await preview(invalid)).status).toBe(400);
+  const draft=await preview(line);
+  expect(draft.status).toBe(200);
+  expect(draft.data.groups[0].amountMinor).toBe(1234);
+  const commit=(accountId:string)=>f.call(f.root+"/import/"+draft.data.batchId+"/commit",owner,{accountId,rowNumbers:[2]});
+  expect((await commit(other)).status).toBe(400);
+  expect((await commit(cash)).data.created).toBe(1);
+  expect((await preview(line)).data.groups[0].duplicate).toBe(true);
 });

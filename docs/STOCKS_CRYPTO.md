@@ -28,11 +28,23 @@ Budget offline shell with a market page, login response or market API result.
 The existing market database, collectors, learning records and paper ledger stay
 on their current service. Each verified Budget user receives a distinct server
 paper account; supplying another account identifier does not change ownership.
-Browser watchlists, holdings and preferences are scoped to that verified user
-before the app's stores initialize. Lists remain local to the browser and are
-not synced between devices. Existing unassigned browser values and shared test
-paper accounts are retained without automatically assigning them to a new login.
-No household-ledger transaction synchronization is performed by this integration.
+The account favorites client in Market Pulse uses GET and POST on
+`/stocks-crypto/api/market/intraday-pilot/account/favorites`. Budget signs these
+requests for the authenticated user. The client retains pending changes in
+user-scoped browser storage. Test two signed-in devices and a different user
+before claiming production synchronization. Holdings and preferences have
+separate storage rules.
+
+## Investment cash review
+
+Use Import > CSV > Investment cash activity (USD) for a reviewed cash statement.
+The header must be exactly `Date,Activity ID,Type,Payee,Amount,Currency,Mode,Status`.
+Supply dates as YYYY-MM-DD, a stable source ID, type dividend, interest or fee,
+and a positive amount for income or a negative amount for fees. The last three
+columns must contain USD, real and settled. These are declarations from the file.
+Verify against a real statement before confirming. Reconcile overlapping bank feeds.
+Do not label simulated activity as real. This is a Budget import format. No
+automatic export or live trade feed from Market Pulse is implied.
 
 Validation covers canonical redirects, all proxy path types, query preservation,
 credential isolation, shared session creation and revocation, streamed requests

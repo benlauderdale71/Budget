@@ -49,7 +49,7 @@ export function spendingRows(input: EngineInput, from: string, to: string, keyOf
 export function incomeRows(input: EngineInput, from: string, to: string): ReportRow[] {
   const map = new Map<string, ReportRow>();
   for (const txn of input.transactions) {
-    if (!inRange(txn, from, to) || txn.type !== "income") continue;
+    if (!inRange(txn, from, to) || txn.type !== "income" || !input.accounts.some(a => a.id === txn.accountId)) continue;
     const key = txn.payee || "Income";
     const row = map.get(key) ?? { key, label: key, amountMinor: 0, transactionIds: [] };
     row.amountMinor += Math.abs(txn.amountMinor);
@@ -72,12 +72,15 @@ export function cashFlowSankey(input: EngineInput, from: string, to: string): { 
     return bucket?.group || "Uncategorized";
   });
   const income = incomeRows(input, from, to);
-  for (const row of income) links.push({ source: row.label, target: "Inflow", amountMinor: row.amountMinor });
+  // Prefix source and category names so a merchant called "Spending" cannot create a cycle.
+  for (const row of income) if (row.amountMinor > 0) links.push({ source: "Income: " + row.label, target: "Inflow", amountMinor: row.amountMinor });
   const totalSpend = spending.reduce((s, row) => s + row.amountMinor, 0);
   if (totalSpend > 0) links.push({ source: "Inflow", target: "Spending", amountMinor: totalSpend });
   for (const row of spending) {
-    if (row.amountMinor > 0) links.push({ source: "Spending", target: row.label, amountMinor: row.amountMinor });
+    if (row.amountMinor > 0) links.push({ source: "Spending", target: "Category: " + row.label, amountMinor: row.amountMinor });
+    else if (row.amountMinor < 0) links.push({ source: "Net refund: " + row.label, target: "Spending", amountMinor: -row.amountMinor });
   }
+  if (totalSpend < 0) links.push({ source: "Spending", target: "Remaining refund credit", amountMinor: -totalSpend });
   return { links };
 }
 
