@@ -44,6 +44,15 @@ try {
     if(out.exceptionDetails)throw new Error(out.exceptionDetails.exception?.description??out.exceptionDetails.text);
     return out.result.value;
   }
+  async function selectDashboard(full) {
+    const target = full ? ".dashboard-row" : ".overview-grid";
+    const button = full ? ".home-switch button:last-child" : ".home-switch button:first-child";
+    await until(()=>evaluate(`(() => {
+      if (document.querySelector(${JSON.stringify(target)})) return true;
+      document.querySelector(${JSON.stringify(button)})?.click();
+      return false;
+    })()`),full ? "custom layout" : "overview");
+  }
   async function waitPage(path,expression){
     await cdp("Page.navigate",{url:origin+path});
     await until(()=>evaluate(`location.pathname===${JSON.stringify(path)} && document.readyState==="complete" && (${expression})`),path+" loaded");
@@ -57,10 +66,8 @@ try {
   await evaluate('[...document.querySelectorAll("button")].find(b=>b.textContent.includes("Open the sample household")).click()');
   await until(()=>evaluate('Boolean(document.querySelector(".shell .sidebar"))'),"authenticated demo shell");
   await until(()=>evaluate('!!document.querySelector(".overview-grid")'),"overview");
-  await evaluate('document.querySelector(".home-switch button:last-child").click()');
-  await until(()=>evaluate('!!document.querySelector(".dashboard-row")'),"custom layout");
-  await evaluate('document.querySelector(".home-switch button:first-child").click()');
-  await until(()=>evaluate('!!document.querySelector(".overview-grid")'),"return to overview");
+  await selectDashboard(true);
+  await selectDashboard(false);
   await evaluate('document.getElementById("tool-filter").focus()');
   await cdp("Input.insertText",{text:"monthly budget"});
   await until(()=>evaluate(`document.querySelectorAll('nav[aria-label="Primary"] a').length<10 && document.querySelector('nav[aria-label="Primary"] a[href="/monthly-budget"]')!==null`),"sidebar tool search");
@@ -121,7 +128,7 @@ try {
   await evaluate('document.querySelector("#dash-hide-worth").click()');
   await until(()=>evaluate('document.querySelector("#dash-restore-worth")?.getAttribute("aria-disabled")==="false"'),"saved hidden card");
   await evaluate('document.querySelector(".dialog button").click()');
-  await evaluate('document.querySelector(".home-switch button:first-child").click()');
+  await selectDashboard(false);
   await waitPage("/",'!!document.querySelector(".overview-grid")');
   assert.equal(await evaluate('!!document.querySelector("[data-card-id=worth]")'),false,"hidden card reappeared");
   console.log("Mobile layout preference and hidden card survived reload.");
